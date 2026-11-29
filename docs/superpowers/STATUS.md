@@ -21,7 +21,7 @@ Read this first when resuming in a new session.
 | 2 Provider | done (843a16c) |
 | 3 Tokens | done (92f8ba2) |
 | 4 Tools + permissions | done (03c81ef) |
-| 5 Snapshot | not started |
+| 5 Snapshot | done (58fbed2) |
 | 6 Sessions | not started |
 | 7 Agent loop | not started |
 | 8 UI shell | not started |
