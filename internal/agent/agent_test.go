@@ -2,6 +2,9 @@ package agent
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -370,5 +373,41 @@ func TestNoHiddenTokens(t *testing.T) {
 	}
 	if float64(diff) > 0.10*float64(got) {
 		t.Fatalf("body/4 = %d, estimate = %d (off by more than 10%%)", got, est)
+	}
+}
+
+func TestLoopServerDropKeepsPartial(t *testing.T) {
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n.Add(1) == 1 {
+			w.Write([]byte("data: " + delta("Hel") + "\n\n"))
+			w.(http.Flusher).Flush()
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			conn.Close()
+			return
+		}
+		w.Write([]byte("data: " + delta("fine") + "\n\ndata: " + finish + "\n\ndata: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+	m := testutil.NewMock(t)
+	a, _ := newAgent(t, m, nil)
+	a.Provider = provider.NewOpenAI(srv.URL, "", nil)
+	evs := drain(t, run(context.Background(), a, "first"))
+	d := lastDone(t, evs)
+	if d.Err == nil || !d.Interrupted {
+		t.Fatalf("done = %+v", d)
+	}
+	msgs := a.Session.Messages
+	last := msgs[len(msgs)-1]
+	if last.Role != provider.Assistant || last.Content != "Hel [interrupted]" {
+		t.Fatalf("last = %+v", last)
+	}
+	evs = drain(t, run(context.Background(), a, "second"))
+	if d := lastDone(t, evs); d.Err != nil || d.Interrupted {
+		t.Fatalf("second done = %+v", d)
+	}
+	if n.Load() != 2 {
+		t.Fatalf("requests = %d", n.Load())
 	}
 }

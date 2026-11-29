@@ -151,7 +151,14 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 					prompt = ev.PromptTokens
 				case provider.Done:
 					if ev.Err != nil {
-						return ev.Err, false
+						if text.Len() == 0 {
+							return ev.Err, false
+						}
+						// Keep what the user already saw; drop un-run tool calls.
+						if serr := a.saveInterrupted(text.String()); serr != nil {
+							return serr, false
+						}
+						return ev.Err, true
 					}
 					break stream
 				}
