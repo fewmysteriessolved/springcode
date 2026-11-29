@@ -94,6 +94,12 @@ type Sourcer interface {
 	Source() string
 }
 
+// ReadOnly is implemented by non-built-in tools that only read (the skill
+// tool): plan mode does not make them ask, unlike MCP tools.
+type ReadOnly interface {
+	ReadOnly()
+}
+
 // Source reports where a tool comes from: its Sourcer's answer, else
 // "builtin".
 func (r *Registry) Source(name string) string {

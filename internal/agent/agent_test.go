@@ -16,6 +16,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
+	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/testutil"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
@@ -661,6 +662,29 @@ func TestPlanModeMCPAlwaysAsks(t *testing.T) {
 	}
 	if names := toolNames(t, m.Requests()[0]); !contains(names, "srv_do") {
 		t.Errorf("MCP tool not offered in plan mode: %v", names)
+	}
+}
+
+// The skill tool only reads instructions: plan mode does not make it ask,
+// though it has a source like an MCP tool.
+func TestPlanModeSkillDoesNotAsk(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "skill", `{"name":"s1"}`), finish, "[DONE]"},
+		[]string{delta("ok"), finish, "[DONE]"},
+	)
+	a, _ := newAgent(t, m, nil)
+	a.Tools = tool.NewRegistry(append(tool.Builtins(), skills.NewTool([]skills.Skill{{Name: "s1", Description: "S"}}))...)
+	a.Plan = true
+	ch := run(context.Background(), a, "go")
+	for {
+		e := next(t, ch)
+		if p, ok := e.(PermissionEvent); ok {
+			p.Reply <- false
+			t.Errorf("skill asked in plan mode: %s %s", p.Action, p.Resource)
+		}
+		if _, ok := e.(TurnDoneEvent); ok {
+			break
+		}
 	}
 }
 

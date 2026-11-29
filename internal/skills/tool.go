@@ -31,6 +31,7 @@ func NewTool(list []Skill) tool.Tool {
 
 func (*skillTool) Name() string   { return "skill" }
 func (*skillTool) Source() string { return "skills" }
+func (*skillTool) ReadOnly()      {} // plan mode lets it run without asking
 
 func (t *skillTool) Def() provider.ToolDef {
 	desc := strings.TrimRight(prompts.Tool("skill"), "\n")

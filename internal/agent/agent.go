@@ -398,7 +398,11 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 	decision := a.Rules.Decide(action, resource)
 	// In plan mode shell and MCP tools always ask, whatever the rules or an
 	// earlier "always" say: either can change files or outside state.
-	_, external := t.(tool.Sourcer) // MCP tools; checked by type, not by the source string
+	// MCP tools; checked by type, not by the source string. The skill tool
+	// has a source too but only reads instructions.
+	_, sourced := t.(tool.Sourcer)
+	_, readOnly := t.(tool.ReadOnly)
+	external := sourced && !readOnly
 	if a.Plan && decision == permission.Allow && (action == "shell" || external) {
 		decision = permission.Ask
 	}
