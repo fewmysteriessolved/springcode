@@ -217,7 +217,7 @@ func (a *app) View() string {
 		body = lipgloss.JoinHorizontal(lipgloss.Top, body, a.sidebarView(lipgloss.Height(body)))
 	}
 	if a.statusbarVisible() {
-		body = lipgloss.JoinVertical(lipgloss.Left, body, renderStatusbar(a.state(), a.width))
+		body = lipgloss.JoinVertical(lipgloss.Left, body, renderStatusbar(a.state(), a.statusItems(), a.width))
 	}
 	return body
 }
@@ -342,6 +342,12 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.menu = &cmdMenu{}
 		return a, nil
 	case "esc":
+		// Esc interrupts the turn: thinking and tool processing stop at once.
+		if a.running && !a.cancelled {
+			a.cancelled = true
+			a.cancel()
+			return a, nil
+		}
 		if a.queued {
 			a.queued = false
 			a.note("send cancelled")
@@ -398,6 +404,15 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 		a.chat.ExpandDiffs()
 		a.refresh()
 		return a, nil
+	}
+	// An argument-form slash command ("/statusline show current path") is not
+	// in the slash list (the space closed it), so run it here instead of
+	// sending it to the agent. Unknown "/..." text falls through as a message.
+	if cmd, ok := a.runSlashArgs(text); ok {
+		a.input.Reset()
+		a.slashOff, a.slashSel = "", 0
+		a.layout()
+		return a, cmd
 	}
 	if a.running {
 		return a, nil

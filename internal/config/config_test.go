@@ -141,11 +141,14 @@ func TestLoadSpringDefaults(t *testing.T) {
 	if strings.Join(s.SidebarSections, ",") != "logo,session,model,context,files,mcp" || s.SidebarMinWidth != 100 || s.StatusbarHidden || !s.SidebarLogo {
 		t.Fatalf("got %+v", s)
 	}
+	if got := strings.Join(s.StatusbarItems, ","); got != "mode,model,ctx,speed,files,agents,mcp" {
+		t.Errorf("default statusbar.items = %q", got)
+	}
 }
 
 func TestLoadSpringOverrides(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "springcode.jsonc")
-	writeFile(t, path, `{"sidebar":{"sections":["files"],"minWidth":80},"statusbar":{"hidden":true}, // c
+	writeFile(t, path, `{"sidebar":{"sections":["files"],"minWidth":80},"statusbar":{"hidden":true,"items":["mode","path"]}, // c
 }`)
 	s, err := LoadSpring(path)
 	if err != nil {
@@ -153,6 +156,9 @@ func TestLoadSpringOverrides(t *testing.T) {
 	}
 	if strings.Join(s.SidebarSections, ",") != "files" || s.SidebarMinWidth != 80 || !s.StatusbarHidden {
 		t.Fatalf("got %+v", s)
+	}
+	if got := strings.Join(s.StatusbarItems, ","); got != "mode,path" {
+		t.Errorf("statusbar.items = %q", got)
 	}
 }
 

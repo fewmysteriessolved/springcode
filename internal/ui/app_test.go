@@ -180,3 +180,41 @@ func TestMouseIgnoredWhileDialogOpen(t *testing.T) {
 		t.Error("mouse scrolled the chat while a dialog was open")
 	}
 }
+
+func TestEscInterruptsRunningTurn(t *testing.T) {
+	m := newTestApp(func(ctx context.Context, text string, out chan<- agent.Event) {
+		out <- agent.TextEvent{Text: "partial "}
+		<-ctx.Done()
+		out <- agent.TurnDoneEvent{Interrupted: true}
+	})
+	m = typeText(m, "go")
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	a := m.(*app)
+	if !a.running {
+		t.Fatal("turn not started")
+	}
+
+	// Esc while the turn runs cancels it (like the first ctrl+c), without
+	// quitting and without arming the exit hint.
+	m, quit := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if isQuit(quit) {
+		t.Fatal("esc quit instead of interrupting")
+	}
+	if a.exitArmed {
+		t.Error("esc armed the exit hint while cancelling")
+	}
+	m = pump(t, m, cmd)
+	if a.running {
+		t.Fatal("turn still running after esc")
+	}
+	view := plain(m.View())
+	if !strings.Contains(view, "[interrupted]") {
+		t.Errorf("missing interrupted marker:\n%s", view)
+	}
+
+	// Idle: esc no longer cancels anything and does not arm the exit hint.
+	m, quit = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if isQuit(quit) || a.exitArmed {
+		t.Fatal("idle esc should do nothing")
+	}
+}

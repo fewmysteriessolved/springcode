@@ -245,9 +245,10 @@ the context.
 
 ### Stopping it
 
-Press **ctrl+c** while it is working. The answer so far is kept and marked
-`[interrupted]`, and you can carry on in the same session. Press ctrl+c again
-when it's idle to quit.
+Press **esc** (or **ctrl+c**) while it is working — thinking and tool
+processing stop at once. The answer so far is kept and marked `[interrupted]`,
+and you can carry on in the same session. Press ctrl+c again when it's idle to
+quit.
 
 ### Switching models
 
@@ -304,6 +305,7 @@ it. `up`/`down` move, `tab` completes, `enter` runs, `esc` closes the list.
 | `/build` | switch to BUILD mode |
 | `/sidebar` | show or hide the sidebar for this run |
 | `/statusbar` | show or hide the status bar for this run |
+| `/statusline` | configure which items the bottom bar shows (see below) |
 | `/copy` | copy the last answer to the clipboard (OSC 52) |
 | `/help` | list keys and commands |
 | `/exit` (`/quit`) | quit at once |
@@ -363,6 +365,23 @@ written at all (except `configSource` itself). A symlinked file is written
 at its target, so the link stays: the boxes say `changes last
 this session (configSource: opencode)` and changes apply until you quit.
 
+### /statusline
+
+Configures which items the bottom bar shows, in what order. It works like a
+small tool: type it with arguments and the bar is set up that way.
+
+```
+/statusline show current path   # add the working directory to the bar
+/statusline hide path           # remove an item
+/statusline reset               # back to the default items
+/statusline                     # no args: report what shows + how to change it
+```
+
+Items are matched by name, so `show current path`, `show dir` and `show cwd`
+all add the working directory. The available items are `mode`, `model`, `ctx`,
+`speed`, `files`, `agents`, `mcp` (the default set) plus `path`. Changes apply
+at once and are saved to `statusbar.items` in springcode's file, like `/config`.
+
 ## Modes
 
 `tab` switches between **BUILD** (orange pill) and **PLAN** (sienna pill).
@@ -379,6 +398,7 @@ running, the new mode starts with your next message.
 | `enter` | send the message |
 | `shift+enter` / `alt+enter` | new line |
 | `enter` on an empty input | expand folded diffs |
+| `esc` | stop the running turn (thinking and tools); closes lists and menus when idle |
 | `ctrl+c` | stop the running turn; press twice to quit |
 | `pgup` / `pgdn` | scroll the chat |
 | `ctrl+o` | pick a model |
@@ -436,7 +456,10 @@ For a single run, use `spring --config-source both|opencode|springcode`.
     "logo": true,                                                        // false hides the logo
     "minWidth": 100                                                      // hide the sidebar below this width
   },
-  "statusbar": { "hidden": false }                                       // true hides the bottom bar
+  "statusbar": {
+    "hidden": false,                                                      // true hides the bottom bar
+    "items": ["mode", "model", "ctx", "speed", "files", "agents", "mcp"]  // which items show; /statusline edits this
+  }
 }
 ```
 

@@ -27,6 +27,7 @@ type Spring struct {
 	SidebarLogo     bool // sidebar.logo; false skips the logo section
 	SidebarMinWidth int
 	StatusbarHidden bool
+	StatusbarItems  []string // statusbar.items: which items show, left to right
 	ConfigSource    string
 }
 
@@ -48,6 +49,7 @@ func defaultSpring() Spring {
 		SidebarSections: []string{"logo", "session", "model", "context", "files", "mcp"},
 		SidebarLogo:     true,
 		SidebarMinWidth: 100,
+		StatusbarItems:  []string{"mode", "model", "ctx", "speed", "files", "agents", "mcp"},
 		ConfigSource:    SourceBoth,
 	}
 }
@@ -192,7 +194,8 @@ func springFromTree(tree map[string]any) (Spring, error) {
 			MinWidth *int     `json:"minWidth"`
 		} `json:"sidebar"`
 		Statusbar struct {
-			Hidden bool `json:"hidden"`
+			Hidden bool     `json:"hidden"`
+			Items  []string `json:"items"`
 		} `json:"statusbar"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
@@ -208,5 +211,8 @@ func springFromTree(tree map[string]any) (Spring, error) {
 		s.SidebarMinWidth = *raw.Sidebar.MinWidth
 	}
 	s.StatusbarHidden = raw.Statusbar.Hidden
+	if raw.Statusbar.Items != nil {
+		s.StatusbarItems = raw.Statusbar.Items
+	}
 	return s, nil
 }
