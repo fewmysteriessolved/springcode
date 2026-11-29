@@ -72,7 +72,7 @@ func New(d Deps) tea.Model {
 	if d.Config != nil {
 		ref = d.Config.Model
 	}
-	return &app{
+	a := &app{
 		modelRef:     ref,
 		trackerReady: d.StartTracker == nil,
 		deps:         d,
@@ -83,6 +83,10 @@ func New(d Deps) tea.Model {
 		width:        80,
 		height:       24,
 	}
+	if d.StartTracker == nil {
+		a.filesErr = errNoTracker
+	}
+	return a
 }
 
 func (a *app) Init() tea.Cmd {
@@ -93,8 +97,6 @@ func (a *app) Init() tea.Cmd {
 			t, err := start()
 			return trackerMsg{tracker: t, err: err}
 		})
-	} else {
-		cmds = append(cmds, a.refreshFiles())
 	}
 	if a.deps.Window == 0 && a.deps.Config != nil {
 		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
@@ -216,7 +218,18 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.onListKey(m)
 	}
 	switch m.String() {
+	case "esc":
+		if a.queued {
+			a.queued = false
+			a.note("send cancelled")
+			return a, nil
+		}
 	case "ctrl+c":
+		if a.queued {
+			a.queued = false
+			a.note("send cancelled")
+			return a, nil
+		}
 		if a.running && !a.cancelled {
 			a.cancelled = true
 			a.cancel()
@@ -255,7 +268,10 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 	}
 	if !a.trackerReady {
 		// The baseline must be taken before the agent can edit anything.
-		a.queued = true
+		if !a.queued {
+			a.queued = true
+			a.note("waiting for snapshot…")
+		}
 		return a, nil
 	}
 	a.input.Reset()

@@ -39,12 +39,14 @@ func trackerReason(err error) string {
 var errNoTracker = errors.New("modified files unavailable")
 
 // refreshFiles runs Tracker.Stats (which shells out to git) in a command.
+// With no tracker it returns nil, so the start error (or errNoTracker set in
+// New) stays on screen.
 func (a *app) refreshFiles() tea.Cmd {
 	t := a.tracker
+	if t == nil {
+		return nil
+	}
 	return func() tea.Msg {
-		if t == nil {
-			return filesMsg{err: errNoTracker}
-		}
 		stats, err := t.Stats()
 		return filesMsg{stats: stats, err: err}
 	}

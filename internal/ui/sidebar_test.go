@@ -66,18 +66,54 @@ func TestSidebarAutoHide(t *testing.T) {
 }
 
 func TestFilesRefreshIsCommand(t *testing.T) {
-	a := sized(t, Deps{Spring: spring()}, 140, 30) // nil tracker
-	cmd := a.refreshFiles()
-	if cmd == nil {
-		t.Fatal("no command")
+	a := sized(t, Deps{Spring: spring()}, 140, 30) // no tracker by design
+	if a.filesErr == nil || !strings.Contains(a.filesErr.Error(), "modified files unavailable") {
+		t.Errorf("filesErr = %v", a.filesErr)
 	}
-	msg := cmd().(filesMsg)
-	if msg.err == nil || !strings.Contains(msg.err.Error(), "modified files unavailable") {
-		t.Errorf("err = %v", msg.err)
+	if a.refreshFiles() != nil {
+		t.Error("refresh with no tracker should be a no-op")
 	}
 	m, _ := a.Update(filesMsg{stats: []snapshot.FileStat{{Path: "x.go", Added: 1}}})
 	if got := plain(m.(*app).View()); !strings.Contains(got, "x.go") {
 		t.Errorf("file not shown:\n%s", got)
+	}
+}
+
+func TestTrackerErrorSurvivesTurn(t *testing.T) {
+	a := sized(t, Deps{Spring: spring(), StartTracker: func() (*snapshot.Tracker, error) { return nil, nil }}, 140, 30)
+	a.Update(trackerMsg{err: fmt.Errorf("start: %w", exec.ErrNotFound)})
+	a.Update(agentMsg{ev: agent.ToolEndEvent{}})
+	m, cmd := a.Update(agentMsg{ev: agent.TurnDoneEvent{}})
+	if cmd != nil {
+		if msg, ok := cmd().(filesMsg); ok {
+			m, _ = m.Update(msg)
+		}
+	}
+	a = m.(*app)
+	if a.filesErr == nil || a.filesErr.Error() != "modified files unavailable: git not found" {
+		t.Errorf("filesErr = %v", a.filesErr)
+	}
+	if !strings.Contains(strings.Join(strings.Fields(plain(a.View())), " "), "git not found") {
+		t.Error("git not found no longer shown")
+	}
+}
+
+func TestQueuedSendCanBeCancelled(t *testing.T) {
+	var calls atomic.Int32
+	run := func(ctx context.Context, text string, out chan<- agent.Event) {
+		calls.Add(1)
+		out <- agent.TurnDoneEvent{}
+	}
+	a := sized(t, Deps{Spring: spring(), Run: run, StartTracker: func() (*snapshot.Tracker, error) { return nil, nil }}, 140, 30)
+	a.input.SetValue("hi")
+	a.submit()
+	if !strings.Contains(plain(a.View()), "waiting for snapshot…") {
+		t.Error("no waiting line in chat")
+	}
+	a.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	a.Update(trackerMsg{})
+	if a.running || calls.Load() != 0 {
+		t.Error("cancelled send was still sent")
 	}
 }
 
