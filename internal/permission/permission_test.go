@@ -20,8 +20,26 @@ func TestPermissionOverride(t *testing.T) {
 	if r.Decide("edit", "a") != "deny" {
 		t.Error("edit deny")
 	}
-	if r.Decide("write", "a") != "ask" {
-		t.Error("invalid value falls back to default")
+	if r.Decide("write", "a") != "deny" {
+		t.Error("invalid write value falls back to the edit rule")
+	}
+}
+
+func TestEditGovernsWrite(t *testing.T) {
+	for _, v := range []string{"allow", "deny"} {
+		r := NewRules(map[string]string{"edit": v})
+		if r.Decide("write", "a") != v || r.Decide("edit", "a") != v {
+			t.Errorf("edit=%s should govern write too", v)
+		}
+	}
+	r := NewRules(map[string]string{"edit": "deny", "write": "allow"})
+	if r.Decide("write", "a") != "allow" || r.Decide("edit", "a") != "deny" {
+		t.Error("explicit write key must win")
+	}
+	r = NewRules(nil)
+	r.Allow("write")
+	if r.Decide("edit", "a") != "allow" {
+		t.Error("always on write should cover edit")
 	}
 }
 

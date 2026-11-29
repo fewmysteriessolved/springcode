@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -17,6 +18,27 @@ import (
 const defaultTimeoutMS = 120000
 
 type shellTool struct{}
+
+// pickShell chooses the shell that runs commands. Models write POSIX
+// commands, so $SHELL is used only when it is bash, zsh or sh (not fish or
+// nu); otherwise /bin/bash if it exists, else /bin/sh.
+func pickShell(env string, exists func(string) bool) string {
+	switch filepath.Base(env) {
+	case "bash", "zsh", "sh":
+		if env != "" {
+			return env
+		}
+	}
+	if exists("/bin/bash") {
+		return "/bin/bash"
+	}
+	return "/bin/sh"
+}
+
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
 
 func (shellTool) Name() string          { return "shell" }
 func (shellTool) Def() provider.ToolDef { return def("shell") }
@@ -48,11 +70,7 @@ func (shellTool) Run(c Context, args json.RawMessage) (Result, error) {
 	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Millisecond)
 	defer cancel()
 
-	sh := os.Getenv("SHELL")
-	if sh == "" {
-		sh = "/bin/sh"
-	}
-	cmd := exec.CommandContext(ctx, sh, "-c", a.Command)
+	cmd := exec.CommandContext(ctx, pickShell(os.Getenv("SHELL"), fileExists), "-c", a.Command)
 	cmd.Dir = resolve(c, a.Workdir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }

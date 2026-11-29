@@ -19,7 +19,9 @@ var defaults = map[string]string{
 }
 
 // NewRules layers a config permission map over the defaults. The config key
-// "bash" is an alias for the shell action; invalid values are ignored.
+// "bash" is an alias for the shell action. As in opencode, the "edit" key
+// governs both edit and write; an explicit valid "write" key still wins.
+// Invalid values are ignored.
 func NewRules(cfg map[string]string) Rules {
 	by := make(map[string]string, len(defaults))
 	for k, v := range defaults {
@@ -29,8 +31,13 @@ func NewRules(cfg map[string]string) Rules {
 		if v != Allow && v != Ask && v != Deny {
 			continue
 		}
-		if k == "bash" {
+		switch k {
+		case "bash":
 			k = "shell"
+		case "edit":
+			if w := cfg["write"]; w != Allow && w != Ask && w != Deny {
+				by["write"] = v
+			}
 		}
 		by[k] = v
 	}
@@ -52,4 +59,11 @@ func (r *Rules) Allow(action string) {
 		r.byAction = map[string]string{}
 	}
 	r.byAction[action] = Allow
+	// write and edit share one permission, so "always" on either covers both.
+	switch action {
+	case "edit":
+		r.byAction["write"] = Allow
+	case "write":
+		r.byAction["edit"] = Allow
+	}
 }

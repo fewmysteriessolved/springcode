@@ -285,3 +285,26 @@ func TestReadByteCapHint(t *testing.T) {
 		t.Fatalf("hint %q want %q", lines[len(lines)-1], want)
 	}
 }
+
+func TestPickShell(t *testing.T) {
+	has := func(...string) func(string) bool { return func(p string) bool { return p == "/bin/bash" } }
+	none := func(string) bool { return false }
+	cases := []struct {
+		env    string
+		exists func(string) bool
+		want   string
+	}{
+		{"/bin/zsh", none, "/bin/zsh"},
+		{"/usr/local/bin/bash", none, "/usr/local/bin/bash"},
+		{"/bin/sh", has(), "/bin/sh"},
+		{"/usr/bin/fish", has(), "/bin/bash"},
+		{"/usr/bin/nu", none, "/bin/sh"},
+		{"", has(), "/bin/bash"},
+		{"", none, "/bin/sh"},
+	}
+	for _, c := range cases {
+		if got := pickShell(c.env, c.exists); got != c.want {
+			t.Errorf("pickShell(%q) = %q, want %q", c.env, got, c.want)
+		}
+	}
+}
