@@ -868,3 +868,42 @@ func TestUnarmedPromptKeepsPickersClosed(t *testing.T) {
 		t.Error("@ picker reopened under the prompt")
 	}
 }
+
+// A main-agent request that raced the cancel is answered no at once: no
+// dialog, and the turn's end is still read.
+func TestPermissionAfterCancelIsDenied(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	gate := make(chan struct{})
+	reply := make(chan bool, 1)
+	a.deps.Run = func(ctx context.Context, text string, out chan<- agent.Event) {
+		env.runs = append(env.runs, text)
+		if text != "go" {
+			out <- agent.TurnDoneEvent{}
+			return
+		}
+		<-ctx.Done()
+		<-gate
+		rc := make(chan bool, 1)
+		out <- agent.PermissionEvent{ID: "p", Action: "shell", Resource: "make", Reply: rc}
+		reply <- <-rc
+		out <- agent.TurnDoneEvent{Interrupted: true}
+	}
+	typeText(a, "go")
+	_, turn := press(a, "enter")
+	if _, cmd := press(a, "esc"); cmd != nil {
+		env.drive(t, func() bool { return true }, cmd)
+	}
+	close(gate)
+	env.drive(t, func() bool { return len(reply) == 1 }, turn)
+	if <-reply {
+		t.Error("request after the cancel was allowed")
+	}
+	if a.perm != nil {
+		t.Error("dialog opened after the cancel")
+	}
+	env.drive(t, func() bool { return !a.running }) // the wait issued for it reads TurnDone
+	typeText(a, "next")
+	_, next := press(a, "enter")
+	env.drive(t, func() bool { return !a.running && len(env.runs) == 2 }, next)
+}

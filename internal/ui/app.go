@@ -613,6 +613,12 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 	a.syncTitle()
 	switch e := ev.(type) {
 	case agent.PermissionEvent:
+		if a.cancelled {
+			// It raced the cancel: nobody will answer it, and a dialog
+			// would leave no wait for the turn's end.
+			e.Reply <- false // buffered
+			return a, a.wait(a.events)
+		}
 		// The agent is blocked until the dialog is answered, so no wait is
 		// pending; answerPermission resumes reading events.
 		a.openPermission(e)
