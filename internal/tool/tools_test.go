@@ -228,3 +228,60 @@ func TestPermissionTuples(t *testing.T) {
 		}
 	}
 }
+
+func nLines(n int) string {
+	var sb strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&sb, "l%d\n", i)
+	}
+	return sb.String()
+}
+
+func TestCapExactly2000(t *testing.T) {
+	s := nLines(2000)
+	if Cap(s) != s {
+		t.Fatal("exactly 2000 lines must pass through untouched")
+	}
+}
+
+func TestCap2001(t *testing.T) {
+	out := Cap(nLines(2001))
+	if !strings.HasSuffix(out, "[output truncated: 1 more lines]") || strings.Count(out, "\n") != 2000 {
+		t.Fatalf("tail %q", out[len(out)-60:])
+	}
+}
+
+func TestReadDefaultLimitHint(t *testing.T) {
+	dir := t.TempDir()
+	put(t, dir, "f.txt", nLines(2500))
+	r, err := run(t, "read", dir, m{"path": "f.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(r.Output, "2000: l2000\n") || strings.Contains(r.Output, "2001: ") ||
+		!strings.HasSuffix(r.Output, "[500 more lines; continue with offset 2001]") || strings.Contains(r.Output, "output truncated") {
+		t.Fatalf("tail %q", r.Output[len(r.Output)-80:])
+	}
+}
+
+func TestReadByteCapHint(t *testing.T) {
+	dir := t.TempDir()
+	var sb strings.Builder
+	for i := 0; i < 1000; i++ {
+		sb.WriteString(strings.Repeat("x", 99) + "\n")
+	}
+	put(t, dir, "f.txt", sb.String())
+	r, err := run(t, "read", dir, m{"path": "f.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(r.Output, "\n")
+	shown := len(lines) - 2 // body lines; then blank, then hint
+	if shown >= 1000 || shown < 400 || len(r.Output) > maxBytes+100 {
+		t.Fatalf("shown=%d len=%d", shown, len(r.Output))
+	}
+	want := fmt.Sprintf("[%d more lines; continue with offset %d]", 1000-shown, shown+1)
+	if lines[len(lines)-1] != want {
+		t.Fatalf("hint %q want %q", lines[len(lines)-1], want)
+	}
+}

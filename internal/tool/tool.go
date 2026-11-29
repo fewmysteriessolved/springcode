@@ -74,10 +74,10 @@ const (
 	maxBytes = 50 * 1024
 )
 
-// Cap limits s to 2000 lines or 50 KB and appends a notice when it cut.
+// Cap limits s to 2000 lines or 50 KB and appends a notice only when
+// something was actually dropped.
 func Cap(s string) string {
-	cut := len(s)
-	lines := 0
+	cut, lines := -1, 0
 	for i := 0; i < len(s); i++ {
 		if i >= maxBytes {
 			cut = i
@@ -91,15 +91,23 @@ func Cap(s string) string {
 			}
 		}
 	}
-	if cut >= len(s) {
+	if cut < 0 {
 		return s
 	}
-	more := strings.Count(s[cut:], "\n")
+	rest := s[cut:]
 	if s[cut] == '\n' {
-		more = strings.Count(s[cut+1:], "\n")
-		if !strings.HasSuffix(s, "\n") {
-			more++
+		rest = rest[1:]
+		if rest == "" {
+			return s
 		}
+	} else if idx := strings.IndexByte(rest, '\n'); idx >= 0 {
+		rest = rest[idx+1:]
+	} else {
+		rest = ""
+	}
+	more := strings.Count(rest, "\n")
+	if rest != "" && !strings.HasSuffix(rest, "\n") {
+		more++
 	}
 	return s[:cut] + fmt.Sprintf("\n[output truncated: %d more lines]", more)
 }

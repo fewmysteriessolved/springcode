@@ -51,16 +51,21 @@ func (readTool) Run(c Context, args json.RawMessage) (Result, error) {
 	}
 	end := min(offset-1+limit, len(all))
 	var sb strings.Builder
+	shown := 0
 	for i := offset - 1; i < end; i++ {
-		if st.IsDir() {
-			sb.WriteString(all[i] + "\n")
-		} else {
-			fmt.Fprintf(&sb, "%d: %s\n", i+1, all[i])
+		line := all[i] + "\n"
+		if !st.IsDir() {
+			line = fmt.Sprintf("%d: %s", i+1, line)
 		}
+		if shown > 0 && sb.Len()+len(line) > maxBytes {
+			break
+		}
+		sb.WriteString(line)
+		shown++
 	}
 	out := Cap(sb.String())
-	if end < len(all) && !strings.Contains(out, "[output truncated") {
-		out += fmt.Sprintf("\n[%d more lines; continue with offset %d]", len(all)-end, end+1)
+	if next := offset + shown; next <= len(all) {
+		out += fmt.Sprintf("\n[%d more lines; continue with offset %d]", len(all)-next+1, next)
 	}
 	return Result{Output: out, Title: a.Path}, nil
 }
