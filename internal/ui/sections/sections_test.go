@@ -155,8 +155,8 @@ func TestSessionSection(t *testing.T) {
 	if got != "new session\n/srv/x" {
 		t.Errorf("got %q", got)
 	}
-	got = view("session", panel.State{SessionTitle: "a very long title that does not fit at all", Dir: home + "/projects/deep/nested/lmodels"}, 16)
-	if got != "a very long tit…\n~/…/lmodels" {
+	got = view("session", panel.State{SessionTitle: "a very long title that does not fit at all", Dir: home + "/projects/deep/nested/myapp"}, 16)
+	if got != "a very long tit…\n~/…/nested/myapp" {
 		t.Errorf("got %q", got)
 	}
 	if got := view("session", panel.State{Dir: "/a/b/c/d/e/f/g/hhhhhhhhhh"}, 12); ansi.StringWidth(strings.Split(got, "\n")[1]) > 12 {

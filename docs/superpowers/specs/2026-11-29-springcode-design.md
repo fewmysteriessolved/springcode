@@ -14,7 +14,6 @@ Why:
 - **Find out how a Go agent compares with TypeScript opencode** on speed and resource use.
 - **No context overhead.** The owner runs local models on a remote LM Studio server (lmonster). With Grok build, the context was full after 2–3 prompts, while opencode works well. springcode must stay at least as lean as opencode, and must show where every token goes.
 
-The owner already built `lmodels`, a Go + Bubble Tea TUI for the same LM Studio server, with a charm.land palette (`~/Documents/visual_code/lmodels`). springcode should feel like a sibling of that tool.
 
 ## Goals
 
@@ -70,13 +69,13 @@ To be built across the phases below:
 
 - **Language: Go.** UI built with Charm libraries (Bubble Tea, Lip Gloss, Bubbles, Glamour for markdown). These are MIT-licensed. Don't copy code from Crush (Charm's agent), because its licence is not open source. The archived Go version of opencode (`opencode-ai/opencode`, MIT) may be read for ideas.
 - **Reads the owner's existing opencode config unchanged:**
-  - `~/.config/opencode/opencode.jsonc` (and project `opencode.json`). The owner's file uses a `providers` map with `settings.baseURL`, `settings.apiKey: "{env:LMONSTER_API_KEY}"`, `env`, `package`, and `models: { name: { modelID } }`. The `lmodels` README documents an older `provider` / `options` shape. Both must parse.
+  - `~/.config/opencode/opencode.jsonc` (and project `opencode.json`). The owner's file uses a `providers` map with `settings.baseURL`, `settings.apiKey: "{env:LMONSTER_API_KEY}"`, `env`, `package`, and `models: { name: { modelID } }`. opencode also has an older `provider` / `options` shape. Both must parse.
   - The `mcp` block, including `disabled`. The project-level `opencode.json` uses `mcp.servers.<name>` with `type: "local"`, `command[]` and `cwd`.
   - `~/.config/opencode/agents/*.md`: YAML front matter (`description`, `mode`, `model` as `provider/model`) followed by a markdown prompt body. The owner has `muse.md` (lmonster/muse-glimmer, easy tasks) and `qwen.md` (lmonster/unsloth-qwen3.8-27b, complex tasks), both `mode: all`.
   - The default model comes from the top-level `model` key.
 - **Settings that only springcode has** (which sidebar sections are shown and in what order, hiding the bottom bar) go in `~/.config/springcode/springcode.jsonc`. *Builder's call, approved as a default.*
 - macOS is the main platform (the owner's login shell is fish). Linux should work.
-- The LM Studio server sits behind a Cloudflare tunnel and can return HTTP 530 when it's offline. Show that as one clear line, the same way `lmodels` does.
+- The LM Studio server sits behind a Cloudflare tunnel and can return HTTP 530 when it's offline. Show that as one clear line.
 
 ## Approaches considered
 
@@ -99,7 +98,7 @@ To be built across the phases below:
 
 - **Model loading on lmonster (owner approved the proposal):**
   - springcode **never unloads** a model, because unloading affects everyone using the server.
-  - When an agent needs a model that isn't loaded, springcode asks before loading it, through LM Studio's `/api/v1/models/load` as `lmodels` does. The load keeps already-loaded models ("add" mode).
+  - When an agent needs a model that isn't loaded, springcode asks before loading it, through LM Studio's REST API (`POST /api/v1/models/load`). The load keeps already-loaded models ("add" mode).
   - Until the model is ready, that agent's requests wait in a per-model queue, and the sidebar shows `waiting for model`.
   - When models are already loaded, sub-agents on different models run truly in parallel.
   - On non-LM-Studio providers (OpenRouter and others) there is no loading step.
@@ -110,7 +109,7 @@ To be built across the phases below:
 - **Sub-agent context:** each sub-agent starts fresh, and only its final report returns to the parent.
 - **Counting tokens:** the total "used" figure comes from the `usage` the server reports on each response. The system / tools / chat split is estimated locally with a tokenizer approximation, then scaled so it adds up to the server's total. The context window size comes from the model's config `limit.context` if set, otherwise from LM Studio's `/api/v1/models` (loaded context length). If neither is available, show a percentage of "unknown" rather than guessing.
 - **Narrow terminals:** the sidebar hides itself below a width threshold (about 100 columns). The bottom bar stays.
-- **Colours:** the same charm.land palette as `lmodels`.
+- **Colours:** springcode's own warm palette (see `internal/ui/palette`).
 - **Modified files and undo follow opencode:** changes are tracked by taking a snapshot of the working tree (a separate git object store, so it also works in directories that aren't git repos). Files changed by bash commands count too, not only edits from the write/edit tools. Phase 1 builds the snapshot layer, because phase 4's undo/revert sits on top of it.
 - **Themes and keybinds:** springcode ships its own charm.land-style themes and does not try to render opencode theme JSON. opencode's `keybinds` setting is honoured wherever an action exists in both apps. Theme and keybind settings that only springcode has go in `springcode.jsonc`.
 - **Code Mode runtime:** an embedded pure-Go JavaScript engine (goja), so scripts look like opencode's and nothing extra needs installing. It is built only in phase 4, and its effect on binary size and startup is measured in phase 5. If it breaks the "heavy runtime" anti-goal, Code Mode becomes optional at build time. The tokens of every generated script count in the chat part of the context breakdown.
@@ -133,5 +132,5 @@ Each phase can be used on its own. The design covers all of them; planning start
 - Session storage format (for example SQLite through a pure-Go driver, or JSONL files).
 - How diffs are computed, and how syntax highlighting is done.
 - Which tokenizer approximation to use.
-- Test strategy. Use a mock OpenAI-compatible server, as `lmodels` did for its screenshots.
+- Test strategy. Use a mock OpenAI-compatible server.
 - Exact keybinds, except Tab for switching modes, as in opencode.

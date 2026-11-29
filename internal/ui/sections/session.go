@@ -36,7 +36,7 @@ func truncRight(s string, n int) string {
 }
 
 // shortenPath fits p in n cells by dropping leading directories, e.g.
-// "~/…/lmodels". The root or "~" prefix is kept; a last element that is
+// "~/…/myapp". The root or "~" prefix is kept; a last element that is
 // still too long is cut from the left.
 func shortenPath(p string, n int) string {
 	if len([]rune(p)) <= n {

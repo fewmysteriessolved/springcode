@@ -152,7 +152,7 @@ continues another way.
 │                                            │  code   S P R I N G         │
 │   read  tui/api.go                         │ ╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱ │
 │   edit  tui/api.go +24 -3                  │ add retry with backoff      │
-│   @@ -40,6 +40,27 @@                       │ ~/…/lmodels                 │
+│   @@ -40,6 +40,27 @@                       │ ~/…/myapp                   │
 │   + func withRetry(...) {                  │                             │
 │   shell go test ./...                      │ Model                       │
 │                                            │ qwen3.8-27b                 │
