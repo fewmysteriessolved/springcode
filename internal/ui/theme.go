@@ -22,6 +22,7 @@ var (
 
 var (
 	styleDim      = lipgloss.NewStyle().Foreground(colDim)
+	styleSpin     = lipgloss.NewStyle().Foreground(colAccent)
 	styleToolName = lipgloss.NewStyle().Foreground(colHighlight)
 	styleErr      = lipgloss.NewStyle().Foreground(colRed)
 	styleAdd      = lipgloss.NewStyle().Foreground(colTeal)

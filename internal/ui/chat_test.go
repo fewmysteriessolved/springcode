@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
@@ -121,5 +122,40 @@ func BenchmarkStreamDelta(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		c.Apply(agent.TextEvent{Text: "more "})
 		c.View(80)
+	}
+}
+
+func TestThinkingRow(t *testing.T) {
+	c := &chat{frame: "⠋"}
+	thinking := func() bool { return strings.Contains(plain(c.View(80)), "⠋ thinking") }
+
+	c.AddUser("hi")
+	if !thinking() {
+		t.Fatal("no thinking row after the user message")
+	}
+	c.Apply(agent.TextEvent{Text: "Hel"})
+	if thinking() {
+		t.Fatal("thinking row still shown while text streams")
+	}
+	c.Apply(agent.ToolStartEvent{ID: "1", Name: "read"})
+	if thinking() {
+		t.Fatal("thinking row shown while a tool runs")
+	}
+	c.Apply(agent.ToolEndEvent{ID: "1"})
+	if !thinking() {
+		t.Fatal("no thinking row after the tool finished")
+	}
+	c.Apply(agent.TurnDoneEvent{})
+	if thinking() {
+		t.Fatal("thinking row shown after the turn ended")
+	}
+}
+
+func TestThinkingElapsed(t *testing.T) {
+	c := &chat{frame: "⠋"}
+	c.AddUser("hi")
+	c.waitSince = c.waitSince.Add(-3 * time.Second)
+	if out := plain(c.View(80)); !strings.Contains(out, "thinking… 3s") {
+		t.Fatalf("want elapsed seconds, got:\n%s", out)
 	}
 }

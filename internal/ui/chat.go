@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/glamour"
 
@@ -42,14 +44,41 @@ type item struct {
 // chat is the conversation transcript.
 type chat struct {
 	items []*item
-	frame string // spinner frame shown on running tools
+	frame string // spinner frame shown on running tools and while thinking
+
+	// waiting is true while the model works but nothing streams yet: after a
+	// user message and after each tool finishes. View shows a thinking row.
+	waiting   bool
+	waitSince time.Time
 }
 
 func (c *chat) AddUser(text string) {
 	c.items = append(c.items, &item{kind: itemUser, text: text})
+	c.startWaiting()
+}
+
+func (c *chat) startWaiting() { c.waiting, c.waitSince = true, time.Now() }
+
+func (c *chat) toolRunning() bool {
+	for _, it := range c.items {
+		if it.kind == itemTool && it.running {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *chat) Apply(ev agent.Event) {
+	switch ev.(type) {
+	case agent.TextEvent, agent.ToolStartEvent, agent.TurnDoneEvent:
+		c.waiting = false
+	case agent.ToolEndEvent:
+		defer func() {
+			if !c.toolRunning() {
+				c.startWaiting()
+			}
+		}()
+	}
 	switch e := ev.(type) {
 	case agent.TextEvent:
 		if n := len(c.items); n > 0 && c.items[n-1].kind == itemAssistant && !c.items[n-1].final {
@@ -102,7 +131,20 @@ func (c *chat) View(width int) string {
 	for _, it := range c.items {
 		parts = append(parts, c.render(it, width))
 	}
+	if c.waiting {
+		parts = append(parts, c.thinkingRow())
+	}
 	return strings.Join(parts, "\n\n")
+}
+
+// thinkingRow is "  ⠋ thinking… 12s": spinner in the accent colour, the
+// seconds appear once the wait passes one second.
+func (c *chat) thinkingRow() string {
+	text := "thinking…"
+	if s := int(time.Since(c.waitSince).Seconds()); s >= 1 {
+		text += fmt.Sprintf(" %ds", s)
+	}
+	return "  " + styleSpin.Render(c.frame) + " " + styleDim.Render(text)
 }
 
 func (c *chat) render(it *item, width int) string {
