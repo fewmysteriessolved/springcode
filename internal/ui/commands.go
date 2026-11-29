@@ -40,6 +40,8 @@ func commandList() []command {
 			Run: func(a *app) tea.Cmd { a.openPicker(); return nil }},
 		{Name: "sessions", Desc: "resume a session", Key: "ctrl+s",
 			Run: func(a *app) tea.Cmd { a.openSessions(); return nil }},
+		{Name: "mcp", Desc: "toggle MCP servers",
+			Run: func(a *app) tea.Cmd { a.openMCP(); return nil }},
 		{Name: "new", Desc: "start a new session", Run: (*app).newSession},
 		{Name: "plan", Desc: "plan mode: no file changes",
 			Run: func(a *app) tea.Cmd { a.setMode(modePlan); return nil }},

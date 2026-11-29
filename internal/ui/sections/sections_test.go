@@ -165,6 +165,36 @@ func TestSessionSection(t *testing.T) {
 	}
 }
 
+func TestMCPSection(t *testing.T) {
+	if out := view("mcp", panel.State{}, 29); out != "None" {
+		t.Fatalf("empty = %q", out)
+	}
+	s := panel.State{MCPs: []panel.MCPServer{
+		{Name: "github", Kind: "stdio", Enabled: true, Connected: true, Tools: 5},
+		{Name: "context7", Kind: "remote", Enabled: false},
+		{Name: "fs", Kind: "stdio", Enabled: true, Err: "exec: npx: not found"},
+	}}
+	rows := strings.Split(view("mcp", s, 29), "\n")
+	if len(rows) != 4 {
+		t.Fatalf("want 4 rows (3 servers + error line), got %d:\n%s", len(rows), view("mcp", s, 29))
+	}
+	if !strings.HasPrefix(rows[0], "●") || !strings.Contains(rows[0], "github") || !strings.HasSuffix(rows[0], "stdio · 5 tools") {
+		t.Errorf("connected row: %q", rows[0])
+	}
+	if w := ansi.StringWidth(rows[0]); w != 29 {
+		t.Errorf("row width %d, want 29", w)
+	}
+	if !strings.HasPrefix(rows[1], "○") || !strings.Contains(rows[1], "context7") || !strings.HasSuffix(rows[1], "off") {
+		t.Errorf("disabled row: %q", rows[1])
+	}
+	if !strings.HasPrefix(rows[2], "✗") || !strings.Contains(rows[2], "fs") {
+		t.Errorf("error row: %q", rows[2])
+	}
+	if !strings.Contains(rows[3], "npx: not found") {
+		t.Errorf("error detail missing: %q", rows[3])
+	}
+}
+
 func TestModelSectionLast(t *testing.T) {
 	s := panel.State{ModelName: "m", ProviderName: "p"}
 	if out := view("model", s, 30); strings.Contains(out, "last:") {

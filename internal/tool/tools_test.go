@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/prompts"
 )
 
@@ -210,6 +211,29 @@ func TestDefsMatchPrompts(t *testing.T) {
 		if r.Source(d.Name) != "builtin" {
 			t.Errorf("%s source", d.Name)
 		}
+	}
+}
+
+type stubTool struct{ name string }
+
+func (s stubTool) Name() string                               { return s.name }
+func (stubTool) Def() provider.ToolDef                        { return provider.ToolDef{} }
+func (stubTool) Permission(json.RawMessage) (string, string)  { return "", "" }
+func (stubTool) Run(Context, json.RawMessage) (Result, error) { return Result{}, nil }
+
+func TestCombineDropsCollisions(t *testing.T) {
+	builtins := []Tool{stubTool{"read"}, stubTool{"edit"}, stubTool{"shell"}}
+	mcpTools := []Tool{stubTool{"github_read"}, stubTool{"read"}, stubTool{"shell"}}
+	r, dropped := Combine(builtins, mcpTools)
+	if len(dropped) != 2 || dropped[0] != "read" || dropped[1] != "shell" {
+		t.Fatalf("dropped = %v", dropped)
+	}
+	defs := r.Defs()
+	if len(defs) != 4 { // read, edit, shell, github_read
+		t.Fatalf("%d defs: %v", len(defs), dropped)
+	}
+	if _, ok := r.Get("github_read"); !ok {
+		t.Fatal("mcp tool missing from registry")
 	}
 }
 

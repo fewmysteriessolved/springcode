@@ -14,6 +14,7 @@ import (
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
@@ -24,6 +25,9 @@ type Deps struct {
 	Agent  *agent.Agent
 	Config *config.Config
 	Spring config.Spring
+	// MCP holds the configured MCP servers and their connections; nil in
+	// tests that do not care about them.
+	MCP *mcp.Manager
 	// StartTracker takes the snapshot baseline. It runs off the UI loop; nil
 	// means no tracker. Messages wait until it has finished.
 	StartTracker func() (*snapshot.Tracker, error)

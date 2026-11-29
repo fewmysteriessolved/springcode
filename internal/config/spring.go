@@ -44,7 +44,7 @@ func DefaultSpringPath() string {
 
 func defaultSpring() Spring {
 	return Spring{
-		SidebarSections: []string{"logo", "session", "model", "context", "files"},
+		SidebarSections: []string{"logo", "session", "model", "context", "files", "mcp"},
 		SidebarMinWidth: 100,
 		ConfigSource:    SourceBoth,
 	}

@@ -20,7 +20,7 @@ import (
 )
 
 func spring() config.Spring {
-	return config.Spring{SidebarSections: []string{"logo", "session", "model", "context", "files"}, SidebarMinWidth: 100}
+	return config.Spring{SidebarSections: []string{"logo", "session", "model", "context", "files", "mcp"}, SidebarMinWidth: 100}
 }
 
 func sized(t *testing.T, d Deps, w, h int) *app {
@@ -122,9 +122,19 @@ func TestStatusItems(t *testing.T) {
 		Files: []snapshot.FileStat{{Path: "a", Added: 60, Removed: 1}, {Path: "b", Added: 7, Removed: 3}, {Path: "c"}}}
 	s.Breakdown.Total = 18874
 	got := plain(renderStatusbar(s, 200))
-	want := "BUILD │ qwen3.8-27b │ ctx 57% │ 3 files +67 -4 │ agents 0 │ mcp 0/0"
+	want := "BUILD │ qwen3.8-27b │ ctx 57% │ 3 files +67 -4 │ agents 0"
 	if !strings.Contains(got, want) {
 		t.Errorf("got %q want %q", got, want)
+	}
+	if strings.Contains(got, "mcp") {
+		t.Errorf("mcp item should hide with no servers: %q", got)
+	}
+	s.MCPs = []panel.MCPServer{
+		{Name: "github", Kind: "stdio", Enabled: true, Connected: true, Tools: 5},
+		{Name: "context7", Kind: "remote", Enabled: false},
+	}
+	if got := plain(renderStatusbar(s, 200)); !strings.Contains(got, "mcp 1/2") {
+		t.Errorf("mcp count wrong: %q", got)
 	}
 	s.Window = 0
 	s.Breakdown.Total = 18400
@@ -291,5 +301,25 @@ func TestSidebarLogoHasNoHeading(t *testing.T) {
 	lines := strings.Split(plain(a.sidebarView(40)), "\n")
 	if !strings.Contains(lines[0], "╱╱╱") {
 		t.Errorf("sidebar should open with the logo, got %q", lines[0])
+	}
+}
+
+func TestSidebarTitlesHaveDivider(t *testing.T) {
+	a := sized(t, Deps{Spring: spring()}, 140, 40)
+	lines := strings.Split(plain(a.sidebarView(40)), "\n")
+	for _, title := range []string{"Model", "Context", "Modified files"} {
+		var found bool
+		for _, l := range lines {
+			if !strings.Contains(l, title) {
+				continue
+			}
+			found = true
+			if !strings.Contains(l, "─") {
+				t.Errorf("title %q has no divider: %q", title, l)
+			}
+		}
+		if !found {
+			t.Errorf("title %q not found in sidebar", title)
+		}
 	}
 }

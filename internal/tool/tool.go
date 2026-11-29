@@ -55,6 +55,26 @@ func NewRegistry(tools ...Tool) *Registry {
 	return r
 }
 
+// Combine merges groups of tools, in order, into one registry. A later tool
+// whose name an earlier group already took is skipped; the dropped names are
+// returned so the caller can report them.
+func Combine(groups ...[]Tool) (*Registry, []string) {
+	seen := map[string]bool{}
+	var all []Tool
+	var dropped []string
+	for _, g := range groups {
+		for _, t := range g {
+			if seen[t.Name()] {
+				dropped = append(dropped, t.Name())
+				continue
+			}
+			seen[t.Name()] = true
+			all = append(all, t)
+		}
+	}
+	return NewRegistry(all...), dropped
+}
+
 func (r *Registry) Defs() []provider.ToolDef {
 	defs := make([]provider.ToolDef, len(r.order))
 	for i, t := range r.order {

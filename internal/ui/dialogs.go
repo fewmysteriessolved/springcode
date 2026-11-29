@@ -13,9 +13,11 @@ import (
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
 
 // permDialog is the open permission request.
@@ -27,6 +29,7 @@ type dialogKind int
 const (
 	dlgModels dialogKind = iota
 	dlgSessions
+	dlgMCP
 )
 
 // listDialog is the model picker or the session list.
@@ -48,6 +51,14 @@ func (p pickItem) FilterValue() string { return p.ref }
 type sessionItem struct{ meta session.Meta }
 
 func (s sessionItem) FilterValue() string { return s.meta.Title }
+
+// mcpItem is one configured MCP server in the /mcp dialog.
+type mcpItem struct {
+	name string
+	st   mcp.Status
+}
+
+func (i mcpItem) FilterValue() string { return i.name }
 
 // windowMsg carries a context-window lookup result.
 type windowMsg struct {
@@ -76,6 +87,18 @@ func (listDelegate) Render(w io.Writer, m list.Model, index int, it list.Item) {
 			title = "(untitled)"
 		}
 		row = title + "  " + styleDim.Render(v.meta.Updated.Format("2006-01-02 15:04"))
+	case mcpItem:
+		var dot, detail string
+		switch {
+		case !v.st.Enabled:
+			dot, detail = lipgloss.NewStyle().Foreground(colDim).Render("○ "), "off"
+		case !v.st.Connected:
+			dot, detail = styleErr.Render("✗ "), v.st.Err
+		default:
+			dot, detail = lipgloss.NewStyle().Foreground(colTeal).Render("● "),
+				fmt.Sprintf("%s · %d tools", v.st.Kind, v.st.Tools)
+		}
+		row = dot + v.name + "  " + styleDim.Render(detail)
 	}
 	cursor := "  "
 	if index == m.Index() {
@@ -262,6 +285,56 @@ func (a *app) openSessions() {
 	a.dlg = newListDialog(dlgSessions, "Sessions", items, w, h)
 }
 
+// openMCP lists the configured MCP servers; enter on one toggles it.
+func (a *app) openMCP() {
+	if a.deps.MCP == nil || a.deps.MCP.Len() == 0 {
+		a.note("no MCP servers configured")
+		return
+	}
+	w, h := a.dialogSize()
+	a.dlg = newListDialog(dlgMCP, "MCP servers", mcpItems(a.deps.MCP), w, h)
+}
+
+func mcpItems(m *mcp.Manager) []list.Item {
+	sts := m.Statuses()
+	items := make([]list.Item, len(sts))
+	for i, st := range sts {
+		items[i] = mcpItem{name: st.Name, st: st}
+	}
+	return items
+}
+
+// toggleMCP flips one server's tools and rebuilds the agent's registry. The
+// config file is not touched; the state lasts this run only. While a turn
+// runs the registry must stay stable, so the toggle waits for it to end.
+func (a *app) toggleMCP(name string) {
+	if a.running {
+		a.note("busy: wait for the turn to finish before toggling MCP servers")
+		return
+	}
+	m := a.deps.MCP
+	var st mcp.Status
+	for _, s := range m.Statuses() {
+		if s.Name == name {
+			st = s
+			break
+		}
+	}
+	m.SetEnabled(name, !st.Enabled)
+	if ag := a.deps.Agent; ag != nil {
+		var dropped []string
+		ag.Tools, dropped = tool.Combine(tool.Builtins(), m.Tools())
+		for _, d := range dropped {
+			a.note("tool name collision: " + d + " skipped")
+		}
+		a.usage = a.estimateUsage()
+	}
+	if a.dlg != nil && a.dlg.kind == dlgMCP {
+		a.dlg.list.SetItems(mcpItems(m)) // stay open, showing the new state
+	}
+	a.layout()
+}
+
 func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	l := &a.dlg.list
 	filtering := l.FilterState() == list.Filtering
@@ -295,6 +368,8 @@ func (a *app) chooseListItem() (tea.Model, tea.Cmd) {
 	case sessionItem:
 		a.dlg = nil
 		a.resume(v.meta.ID)
+	case mcpItem:
+		a.toggleMCP(v.name) // the dialog stays open to show the new state
 	}
 	return a, nil
 }

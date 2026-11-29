@@ -36,13 +36,17 @@ type Model struct {
 	Context       int
 }
 
-// MCPServer is parsed and kept; it is not used until phase 3.
+// MCPServer is one configured MCP server: a local command (stdio) or a remote
+// url (streamable HTTP). Environment and Headers apply to the spawned process
+// and the HTTP requests respectively.
 type MCPServer struct {
-	Type     string
-	Command  []string
-	Cwd      string
-	URL      string
-	Disabled bool
+	Type        string
+	Command     []string
+	Cwd         string
+	URL         string
+	Environment map[string]string
+	Headers     map[string]string
+	Disabled    bool
 }
 
 // SyntaxError reports a JSONC syntax problem with its location.
@@ -203,12 +207,14 @@ type rawProvider struct {
 }
 
 type rawMCP struct {
-	Type     string   `json:"type"`
-	Command  []string `json:"command"`
-	Cwd      string   `json:"cwd"`
-	URL      string   `json:"url"`
-	Disabled bool     `json:"disabled"`
-	Enabled  *bool    `json:"enabled"`
+	Type        string            `json:"type"`
+	Command     []string          `json:"command"`
+	Cwd         string            `json:"cwd"`
+	URL         string            `json:"url"`
+	Environment map[string]string `json:"environment"`
+	Headers     map[string]string `json:"headers"`
+	Disabled    bool              `json:"disabled"`
+	Enabled     *bool             `json:"enabled"`
 }
 
 type rawConfig struct {
@@ -261,6 +267,7 @@ func normalize(tree map[string]any) (*Config, error) {
 			return nil, fmt.Errorf("config: mcp %q: %w", name, err)
 		}
 		cfg.MCP[name] = MCPServer{Type: s.Type, Command: s.Command, Cwd: s.Cwd, URL: s.URL,
+			Environment: s.Environment, Headers: s.Headers,
 			Disabled: s.Disabled || (s.Enabled != nil && !*s.Enabled)}
 	}
 	return cfg, nil

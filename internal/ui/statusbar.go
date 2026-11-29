@@ -51,7 +51,18 @@ func init() {
 			return styleDim.Render(fmt.Sprintf("%d files +%d -%d", len(s.Files), add, del))
 		}},
 		{"agents", func(panel.State) string { return styleDim.Render("agents 0") }}, // phase 2
-		{"mcp", func(panel.State) string { return styleDim.Render("mcp 0/0") }},     // phase 3
+		{"mcp", func(s panel.State) string {
+			if len(s.MCPs) == 0 {
+				return ""
+			}
+			on := 0
+			for _, m := range s.MCPs {
+				if m.Enabled && m.Connected {
+					on++
+				}
+			}
+			return styleDim.Render(fmt.Sprintf("mcp %d/%d", on, len(s.MCPs)))
+		}},
 	} {
 		panel.RegisterItem(i)
 	}

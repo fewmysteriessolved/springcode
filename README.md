@@ -156,21 +156,24 @@ continues another way.
 │   edit  tui/api.go +24 -3                  │ add retry with backoff      │
 │   @@ -40,6 +40,27 @@                       │ ~/…/myapp                   │
 │   + func withRetry(...) {                  │                             │
-│   shell go test ./...                      │ Model                       │
+│   shell go test ./...                      │ Model ──────────────────────│
 │                                            │ qwen3.8-27b                 │
 │ Added withRetry() with backoff.            │ LMonster (LM Studio)        │
 │ The tests pass.                            │                             │
-│                                            │ Context                     │
+│                                            │ Context ────────────────────│
 │                                            │ 18.4k / 32.8k           56% │
 │                                            │ ███████████████░░░░░░░░░░░░ │
 │                                            │ system                 1.1k │
 │                                            │ tools                  2.3k │
 │ ╭────────────────────────────────────────╮ │ chat                  15.0k │
 │ │ › Type a message…                      │ │                             │
-│ ╰────────────────────────────────────────╯ │ Modified files              │
+│ ╰────────────────────────────────────────╯ │ Modified files ─────────────│
 │                                            │ tui/api.go           +24 -3 │
+│                                            │                             │
+│                                            │ MCPs ───────────────────────│
+│                                            │ ● github     stdio · 5 tools│
 ├────────────────────────────────────────────┴─────────────────────────────┤
-│ BUILD │ qwen3.8-27b │ ctx 56% │ 1 files +24 -3 │ agents 0 │ mcp 0/0      │
+│ BUILD │ qwen3.8-27b │ ctx 56% │ 1 files +24 -3 │ agents 0 │ mcp 1/1      │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -194,6 +197,9 @@ continues another way.
   - **Modified files:** every file changed in this session, with lines added and
     removed. It includes changes made by shell commands, not only by the edit
     tool.
+  - **MCPs:** your configured MCP servers. A teal dot means connected (with its
+    transport and tool count), a dim ring means switched off for this run, and
+    a red cross with the reason below it means the connection failed.
 - **Bottom bar:** a one-line summary that is always visible, even when the
   sidebar is hidden. While the model streams, the `tok/s` item after `ctx`
   shows its live speed (estimated from the text so far); when idle it shows
@@ -280,6 +286,7 @@ it. `up`/`down` move, `tab` completes, `enter` runs, `esc` closes the list.
 | --- | --- |
 | `/model` (`/models`) | pick a model (`ctrl+o`) |
 | `/sessions` | open a session (`ctrl+s`) |
+| `/mcp` | list the MCP servers and switch their tools on or off |
 | `/new` | start a new session |
 | `/plan` | switch to PLAN mode |
 | `/build` | switch to BUILD mode |
@@ -377,6 +384,50 @@ it per model:
 "models": { "qwen3.8-27b": { "modelID": "qwen/qwen3.8-27b", "limit": { "context": 32768 } } }
 ```
 
+### MCP servers
+
+springcode connects to every server in your `mcp` config when it starts and adds
+their tools to the agent, like opencode does. A local server is a command that
+speaks MCP over stdin/stdout; a remote one is a streamable-HTTP url:
+
+```jsonc
+{
+  "mcp": {
+    // stdio: springcode runs this command and talks to it on stdin/stdout
+    "github": {
+      "command": ["npx", "-y", "@modelcontextprotocol/server-github"],
+      "environment": { "GITHUB_TOKEN": "{env:GITHUB_TOKEN}" },  // extra variables for the process
+      "cwd": "~/projects/github-mcp"                            // optional working directory
+    },
+    // remote: springcode speaks streamable HTTP to this url
+    "context7": {
+      "type": "remote",
+      "url": "https://mcp.context7.com/mcp",
+      "headers": { "Authorization": "Bearer {env:CONTEXT7_KEY}" }  // sent with every request
+    },
+    "broken": { "command": ["npx", "-y", "some-server"], "disabled": true }  // skip this one
+  }
+}
+```
+
+A server that fails to connect does not stop springcode; it shows up as `✗` in
+the sidebar and `/mcp`, with the reason.
+
+Tools are named `<server>_<tool>` (for example `github_search_repos`), and each
+one is its own permission action, so you can allow or deny them individually:
+
+```jsonc
+{ "permission": { "github_search_repos": "allow" } }
+```
+
+By default every MCP tool asks before it runs. `/mcp` lists the servers with
+their state — `● github  stdio · 5 tools`, `○ name  off`, `✗ name  error` — and
+enter on one switches its tools on or off for this run without touching your
+config file. The sidebar's **MCPs** section and the status bar's `mcp n/m` item
+show the same state at a glance; the item hides itself when no servers are
+configured. In `--print` mode, MCP tools that would ask are refused like
+everything else — allow them in `permission` to use them there.
+
 ## Customising the sidebar
 
 Every sidebar section is one small Go file in `internal/ui/sections`. To add your
@@ -429,11 +480,9 @@ Coming up:
 1. **Agents:** your opencode `agents/*.md` files, `@muse <task>` to hand a task
    to another model while your main chat stays on qwen, sub-agents running in
    the background, and build/plan modes.
-2. **MCP servers:** from your config, switchable on and off while you work, with
-   each server's token cost shown in the context breakdown.
-3. **The rest of opencode:** context compaction, undo, custom commands,
+2. **The rest of opencode:** context compaction, undo, custom commands,
    `AGENTS.md`, webfetch, todo, themes and keybinds, LSP and Code Mode.
-4. **Benchmark:** springcode vs opencode on the same model and task (startup,
+3. **Benchmark:** springcode vs opencode on the same model and task (startup,
    memory, tokens).
 
 ### Baseline

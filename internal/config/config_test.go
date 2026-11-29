@@ -137,7 +137,7 @@ func TestLoadSpringDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(s.SidebarSections, ",") != "logo,session,model,context,files" || s.SidebarMinWidth != 100 || s.StatusbarHidden {
+	if strings.Join(s.SidebarSections, ",") != "logo,session,model,context,files,mcp" || s.SidebarMinWidth != 100 || s.StatusbarHidden {
 		t.Fatalf("got %+v", s)
 	}
 }
@@ -158,18 +158,18 @@ func TestLoadSpringOverrides(t *testing.T) {
 func TestMCPFlatShape(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "opencode.json"), `{"mcp":{
-		"hexstrike-ai":{"type":"local","command":["hexstrike","--x"],"disabled":true},
-		"remote":{"type":"remote","url":"https://e.x/mcp","enabled":false},
+		"hexstrike-ai":{"type":"local","command":["hexstrike","--x"],"disabled":true,"cwd":"/tmp","environment":{"KEY":"v"}},
+		"remote":{"type":"remote","url":"https://e.x/mcp","enabled":false,"headers":{"Authorization":"Bearer x"}},
 		"on":{"type":"local","command":["a"]}}}`)
 	cfg, err := Load(filepath.Join(dir, "none.json"), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := cfg.MCP["hexstrike-ai"]
-	if !h.Disabled || h.Type != "local" || len(h.Command) != 2 {
+	if !h.Disabled || h.Type != "local" || len(h.Command) != 2 || h.Cwd != "/tmp" || h.Environment["KEY"] != "v" {
 		t.Fatalf("hexstrike: %+v", h)
 	}
-	if r := cfg.MCP["remote"]; !r.Disabled || r.URL != "https://e.x/mcp" {
+	if r := cfg.MCP["remote"]; !r.Disabled || r.URL != "https://e.x/mcp" || r.Headers["Authorization"] != "Bearer x" {
 		t.Fatalf("remote: %+v", r)
 	}
 	if cfg.MCP["on"].Disabled {

@@ -94,6 +94,62 @@ func TestPrintEndToEnd(t *testing.T) {
 	}
 }
 
+// fakeserverBin builds the mcp package's fake stdio server for e2e tests.
+func fakeserverBin(t *testing.T) string {
+	t.Helper()
+	src := filepath.Join("..", "..", "internal", "mcp", "testdata", "fakeserver", "main.go")
+	bin := filepath.Join(t.TempDir(), "fakeserver")
+	if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
+		t.Fatalf("building fakeserver: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// TestPrintMCPTool runs the real binary in --print mode against a real MCP
+// subprocess: the model calls fake_echo, which is allowed by config, and its
+// result must reach the second request.
+func TestPrintMCPTool(t *testing.T) {
+	bin := build(t)
+	fs := fakeserverBin(t)
+	args, _ := json.Marshal(map[string]string{"text": "print-mode"})
+	call, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{
+		"tool_calls": []any{map[string]any{"index": 0, "id": "c1", "type": "function",
+			"function": map[string]any{"name": "fake_echo", "arguments": string(args)}}}}}}})
+	mock := testutil.NewMock(t,
+		[]string{string(call), `{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`, "[DONE]"},
+		[]string{`{"choices":[{"delta":{"content":"done"}}]}`, `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, "[DONE]"},
+	)
+	cfg := filepath.Join(t.TempDir(), "opencode.jsonc")
+	body := `{
+  "model": "mock/m",
+  "provider": {"mock": {"npm": "@ai-sdk/openai-compatible", "name": "Mock",
+    "options": {"baseURL": "` + mock.URL + `", "apiKey": "k"},
+    "models": {"m": {"name": "M", "limit": {"context": 8000}}}}},
+  "permission": {"fake_echo": "allow"},
+  "mcp": {"fake": {"type": "local", "command": ["` + fs + `"]}}
+}`
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := runSpring(t, bin, t.TempDir(), cfg, "--print", "echo it")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+	if strings.TrimSpace(stdout) != "done" {
+		t.Errorf("stdout = %q", stdout)
+	}
+	if !strings.Contains(stderr, "fake_echo") || !strings.Contains(stderr, "print-mode") {
+		t.Errorf("stderr = %q, want a fake_echo row with the echoed text", stderr)
+	}
+	reqs := mock.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("got %d requests, want 2", len(reqs))
+	}
+	if !strings.Contains(string(reqs[1]), "print-mode") {
+		t.Errorf("second request lacks the MCP result: %s", reqs[1])
+	}
+}
+
 func TestBadConfigExit2(t *testing.T) {
 	bin := build(t)
 	p := filepath.Join(t.TempDir(), "opencode.jsonc")

@@ -86,6 +86,14 @@ func (a *app) state() panel.State {
 	if a.deps.Agent != nil {
 		s.Dir = a.deps.Agent.Dir
 	}
+	if a.deps.MCP != nil {
+		for _, st := range a.deps.MCP.Statuses() {
+			s.MCPs = append(s.MCPs, panel.MCPServer{
+				Name: st.Name, Kind: st.Kind, Enabled: st.Enabled,
+				Connected: st.Connected, Tools: st.Tools, Err: st.Err,
+			})
+		}
+	}
 	return s
 }
 
@@ -118,7 +126,11 @@ func (a *app) sidebarView(height int) string {
 	for _, sec := range panel.Sections(a.deps.Spring.SidebarSections) {
 		body := sec.View(s, inner)
 		if t := sec.Title(); t != "" {
-			body = lipgloss.NewStyle().Foreground(colHighlight).Bold(true).Render(t) + "\n" + body
+			title := lipgloss.NewStyle().Foreground(colHighlight).Bold(true).Render(t)
+			if rest := inner - lipgloss.Width(t); rest > 1 { // dim rule after the title
+				title += " " + styleDim.Render(strings.Repeat("─", rest-1))
+			}
+			body = title + "\n" + body
 		}
 		blocks = append(blocks, body)
 	}
