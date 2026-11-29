@@ -253,7 +253,8 @@ func (a *app) toggleMode() tea.Cmd {
 // slashQuery reports the text after "/" and whether the slash list is open.
 func (a *app) slashQuery() (string, bool) {
 	v := a.input.Value()
-	if !strings.HasPrefix(v, "/") || strings.ContainsAny(v, " \t\n") || v == a.slashOff {
+	// Under a prompt the list stays closed: keys typed there are text.
+	if a.perm != nil || !strings.HasPrefix(v, "/") || strings.ContainsAny(v, " \t\n") || v == a.slashOff {
 		return "", false
 	}
 	return v[1:], true

@@ -318,6 +318,21 @@ func (a *app) dropStale() {
 	}
 }
 
+// parentPermPending reports whether a main-agent request shows or waits
+// in the queue.
+func (a *app) parentPermPending() bool {
+	isParent := func(p *permDialog) bool { return p != nil && p.sub == "" && p.load == nil }
+	if isParent(a.perm) {
+		return true
+	}
+	for _, p := range a.permQ {
+		if isParent(p) {
+			return true
+		}
+	}
+	return false
+}
+
 // dropParentPerms answers no to main-agent requests left when its turn
 // ended; nobody waits for them.
 func (a *app) dropParentPerms() {

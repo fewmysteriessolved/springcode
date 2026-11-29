@@ -776,3 +776,95 @@ func TestInvisibleAtPickerKeepsEsc(t *testing.T) {
 		t.Fatal("esc did not reach the running turn")
 	}
 }
+
+// cancellableAskRun is a main-agent turn like agent.Run's: it asks once,
+// waits for the answer or cancellation, then offers TurnDoneEvent for 1 s.
+func cancellableAskRun(env *agentsEnv, reply chan bool) func(context.Context, string, chan<- agent.Event) {
+	return func(ctx context.Context, text string, out chan<- agent.Event) {
+		env.runs = append(env.runs, text)
+		if text != "go" {
+			out <- agent.TurnDoneEvent{}
+			return
+		}
+		rc := make(chan bool, 1)
+		out <- agent.PermissionEvent{ID: "p", Action: "shell", Resource: "make", Reply: rc}
+		select {
+		case r := <-rc:
+			reply <- r
+		case <-ctx.Done():
+		}
+		select {
+		case out <- agent.TurnDoneEvent{Interrupted: ctx.Err() != nil}:
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func TestEscWithUnarmedMainPromptFinishesTurn(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	reply := make(chan bool, 1)
+	a.deps.Run = cancellableAskRun(env, reply)
+	typeText(a, "go")
+	_, turn := press(a, "enter")
+	a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("ca")}) // typing: the prompt comes unarmed
+	env.drive(t, func() bool { return a.perm != nil }, turn)
+	if a.perm.armed {
+		t.Fatal("prompt armed while typing")
+	}
+	_, cmd := press(a, "esc")
+	env.drive(t, func() bool { return !a.running }, cmd)
+	if a.perm != nil {
+		t.Error("main prompt still shown after the turn ended")
+	}
+	_, next := press(a, "enter")
+	env.drive(t, func() bool { return !a.running && len(env.runs) == 2 }, next)
+	if env.runs[1] != "ca" {
+		t.Errorf("new message not sent: runs %q", env.runs)
+	}
+}
+
+func TestEscWithMainPromptQueuedBehindSubPrompt(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	reply := make(chan bool, 1)
+	a.deps.Run = cancellableAskRun(env, reply)
+	typeText(a, "go")
+	_, turn := press(a, "enter")
+	a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("ca")})
+	a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
+	sub := make(chan bool, 1)
+	a.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "edit", Resource: "a.go", Reply: sub}))
+	env.drive(t, func() bool { return len(a.permQ) == 1 }, turn)
+	_, cmd := press(a, "ctrl+c")
+	env.drive(t, func() bool { return !a.running }, cmd)
+	if len(a.permQ) != 0 || a.perm == nil || a.perm.sub != "s1" {
+		t.Fatalf("sub prompt not kept alone: perm=%+v queue=%d", a.perm, len(a.permQ))
+	}
+	select {
+	case r := <-sub:
+		t.Fatalf("sub prompt answered by the cancel: %v", r)
+	default:
+	}
+	_, next := press(a, "enter")
+	env.drive(t, func() bool { return !a.running && len(env.runs) == 2 }, next)
+	if env.runs[1] != "ca" {
+		t.Errorf("new message not sent: runs %q", env.runs)
+	}
+}
+
+func TestUnarmedPromptKeepsPickersClosed(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	typeText(a, "/")
+	a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
+	a.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "edit", Resource: "a.go", Reply: make(chan bool, 1)}))
+	typeText(a, "m")
+	if _, open := a.slashCmds(); open {
+		t.Error("slash list reopened under the prompt")
+	}
+	a.input.SetValue("@mu")
+	if _, open := a.atMatches(); open {
+		t.Error("@ picker reopened under the prompt")
+	}
+}

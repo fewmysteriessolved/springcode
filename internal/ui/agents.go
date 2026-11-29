@@ -344,7 +344,7 @@ func (a *app) atDefs() []agents.Def {
 // input is "@" plus a name being typed.
 func (a *app) atMatches() ([]agents.Def, bool) {
 	v := a.input.Value()
-	if a.deps.Runner == nil || !strings.HasPrefix(v, "@") || strings.ContainsAny(v, " \t\n") || v == a.atOff {
+	if a.deps.Runner == nil || a.perm != nil || !strings.HasPrefix(v, "@") || strings.ContainsAny(v, " \t\n") || v == a.atOff {
 		return nil, false
 	}
 	q := strings.ToLower(v[1:])

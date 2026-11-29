@@ -446,9 +446,7 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		// Esc interrupts the turn: thinking and tool processing stop at once.
 		if a.running && !a.cancelled {
-			a.cancelled, a.stopped = true, true
-			a.cancel()
-			return a, nil
+			return a, a.cancelTurn()
 		}
 		// When idle, esc first clears a selected chat row.
 		if a.chat.ClearCursor() {
@@ -470,9 +468,7 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if a.running && !a.cancelled {
-			a.cancelled, a.stopped = true, true
-			a.cancel()
-			return a, nil
+			return a, a.cancelTurn()
 		}
 		if !a.running && !a.exitArmed && a.cancelModelSubs() {
 			return a, nil
@@ -592,6 +588,20 @@ func (a *app) startSpin() tea.Cmd {
 	}
 	a.spinning = true
 	return a.spin.Tick
+}
+
+// cancelTurn stops the running main-agent turn. A main-agent prompt still
+// showing unarmed, or queued behind a sub-agent's, is answered no: its
+// answer is what resumes reading the turn's events, so without it the
+// turn's end would never be read. Sub-agent and load prompts stay.
+func (a *app) cancelTurn() tea.Cmd {
+	a.cancelled, a.stopped = true, true
+	a.cancel()
+	if !a.parentPermPending() {
+		return nil // a wait on the turn's events is pending
+	}
+	a.dropParentPerms()
+	return a.wait(a.events)
 }
 
 // wait reads one event from the turn's channel.
