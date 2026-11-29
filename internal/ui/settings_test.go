@@ -1,0 +1,506 @@
+package ui
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/tailscale/hujson"
+
+	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/mcp"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
+)
+
+// springFile points SPRINGCODE_CONFIG at a temp file holding content ("" for
+// none) and returns its path.
+func springFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "springcode.jsonc")
+	t.Setenv("SPRINGCODE_CONFIG", path)
+	if content != "" {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+// readJSON parses the springcode file as plain JSON.
+func readJSON(t *testing.T, path string) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	std, err := hujson.Standardize(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(std, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// at walks object keys.
+func at(m map[string]any, keys ...string) any {
+	var cur any = m
+	for _, k := range keys {
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur = obj[k]
+	}
+	return cur
+}
+
+func kp(s string) tea.KeyMsg {
+	switch s {
+	case "enter":
+		return tea.KeyMsg{Type: tea.KeyEnter}
+	case "esc":
+		return tea.KeyMsg{Type: tea.KeyEsc}
+	case "space":
+		return tea.KeyMsg{Type: tea.KeySpace, Runes: []rune{' '}}
+	case "down":
+		return tea.KeyMsg{Type: tea.KeyDown}
+	case "up":
+		return tea.KeyMsg{Type: tea.KeyUp}
+	}
+	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
+}
+
+// settingsApp builds an app over a fake MCP manager with these servers and
+// the springcode file at SPRINGCODE_CONFIG.
+func settingsApp(t *testing.T, sp config.Spring, cfgs map[string]config.MCPServer) (*app, *fakeMCP, *agent.Agent) {
+	t.Helper()
+	f := newFakeMCP()
+	for name := range cfgs {
+		f.sessions[name] = newUISession(mcp.ToolInfo{Name: "t1"}, mcp.ToolInfo{Name: "t2"})
+	}
+	m := mcp.New(cfgs, mcp.Options{Dial: f.dial})
+	t.Cleanup(m.Close)
+	cfg := testConfig()
+	cfg.MCP = cfgs
+	ag := &agent.Agent{Dir: "/tmp", Tools: tool.NewRegistry(tool.Builtins()...), Extra: m.Tools, Rules: permission.NewRules(nil)}
+	a := sized(t, Deps{Spring: sp, Agent: ag, MCP: m, Config: cfg, SpringPath: config.DefaultSpringPath()}, 140, 40)
+	a.Init()
+	want := map[string]bool{}
+	for name, c := range cfgs {
+		if !c.Disabled {
+			want[name] = true
+		}
+	}
+	for len(want) > 0 {
+		msg := a.waitMCP()()
+		a.Update(msg)
+		if mm, ok := msg.(mcpMsg); ok && mm.st.State == mcp.StateRunning {
+			delete(want, mm.st.Name)
+		}
+	}
+	return a, f, ag
+}
+
+// selectMCP moves the /mcp selection to server name.
+func selectMCP(t *testing.T, a *app, name string) {
+	t.Helper()
+	for i, st := range a.deps.MCP.Statuses() {
+		if st.Name == name {
+			a.mcpv.sel = i
+			return
+		}
+	}
+	t.Fatalf("no server %q", name)
+}
+
+func TestMcpCommandAndMenu(t *testing.T) {
+	cmds := matchCommands("mcp")
+	if len(cmds) != 1 || cmds[0].Desc != "MCP servers" {
+		t.Fatalf("mcp = %+v", cmds)
+	}
+	cmds = matchCommands("config")
+	if len(cmds) != 1 || cmds[0].Desc != "settings" {
+		t.Fatalf("config = %+v", cmds)
+	}
+}
+
+func TestMcpViewEmpty(t *testing.T) {
+	springFile(t, "")
+	a, _, _ := settingsApp(t, spring(), nil)
+	a.openMCP()
+	if got := plain(a.View()); !strings.Contains(got, `no MCP servers configured — add them under "mcp" in springcode.jsonc`) {
+		t.Errorf("empty view:\n%s", got)
+	}
+	a.Update(kp("q"))
+	if a.mcpv != nil {
+		t.Error("q did not close")
+	}
+}
+
+func TestMcpViewRows(t *testing.T) {
+	springFile(t, "")
+	a, _, _ := settingsApp(t, spring(), map[string]config.MCPServer{
+		"github":   {Command: []string{"gh"}},
+		"context7": {URL: "https://c7/mcp", Disabled: true},
+	})
+	a.openMCP()
+	got := plain(a.View())
+	for _, want := range []string{"● github", "local", "2 tools", "running", "○ context7", "remote", "off"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("view missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestMcpViewToggleSaves(t *testing.T) {
+	path := springFile(t, "{\n  // mine\n  \"model\": \"lmonster/other\"\n}\n")
+	a, _, ag := settingsApp(t, spring(), map[string]config.MCPServer{"github": {Command: []string{"gh"}}})
+	a.openMCP()
+	selectMCP(t, a, "github")
+
+	a.Update(kp("space"))
+	if mcpState(a, "github") != "off" || hasTool(ag, "github_t1") {
+		t.Fatalf("not stopped: %s", mcpState(a, "github"))
+	}
+	if got := at(readJSON(t, path), "mcp", "github", "enabled"); got != false {
+		t.Fatalf("enabled = %v", got)
+	}
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "// mine") {
+		t.Error("comment lost")
+	}
+
+	a.Update(kp("enter"))
+	pumpMCP(t, a, "github", "running")
+	if !hasTool(ag, "github_t1") {
+		t.Fatal("tools not back")
+	}
+	if got := at(readJSON(t, path), "mcp", "github", "enabled"); got != true {
+		t.Fatalf("enabled = %v", got)
+	}
+	a.Update(kp("esc"))
+	if a.mcpv != nil {
+		t.Error("esc did not close")
+	}
+}
+
+// A server from the opencode config gets an override entry; loading the
+// merged config applies it.
+func TestMcpToggleOpencodeServerOverride(t *testing.T) {
+	path := springFile(t, "")
+	a, _, _ := settingsApp(t, spring(), map[string]config.MCPServer{"oc": {Command: []string{"x"}, FromOpencode: true}})
+	a.openMCP()
+	selectMCP(t, a, "oc")
+	a.Update(kp("space"))
+	if got := at(readJSON(t, path), "mcp", "oc"); len(got.(map[string]any)) != 1 || at(readJSON(t, path), "mcp", "oc", "enabled") != false {
+		t.Fatalf("override = %v", got)
+	}
+}
+
+func TestMcpRemoveConfirm(t *testing.T) {
+	path := springFile(t, `{"mcp": {"mine": {"command": ["m"]}, "other": {"command": ["o"]}}}`)
+	a, _, _ := settingsApp(t, spring(), map[string]config.MCPServer{
+		"mine": {Command: []string{"m"}}, "other": {Command: []string{"o"}}})
+	a.openMCP()
+	selectMCP(t, a, "mine")
+	a.Update(kp("d"))
+	if got := plain(a.View()); !strings.Contains(got, "remove mine? y/n") {
+		t.Fatalf("no confirm:\n%s", got)
+	}
+	a.Update(kp("n"))
+	if a.deps.MCP.Len() != 2 || at(readJSON(t, path), "mcp", "mine") == nil {
+		t.Fatal("n removed the server")
+	}
+	if strings.Contains(plain(a.View()), "remove mine?") {
+		t.Error("confirm still shown after n")
+	}
+	a.Update(kp("d"))
+	a.Update(kp("y"))
+	if a.deps.MCP.Len() != 1 || a.deps.MCP.Statuses()[0].Name != "other" {
+		t.Fatalf("not removed: %+v", a.deps.MCP.Statuses())
+	}
+	if at(readJSON(t, path), "mcp", "mine") != nil || at(readJSON(t, path), "mcp", "other") == nil {
+		t.Fatalf("file = %v", readJSON(t, path))
+	}
+	if _, ok := a.deps.Config.MCP["mine"]; ok {
+		t.Error("still in the in-memory config")
+	}
+}
+
+func TestMcpRemoveOpencodeDefinedRefused(t *testing.T) {
+	path := springFile(t, "")
+	a, _, _ := settingsApp(t, spring(), map[string]config.MCPServer{"oc": {Command: []string{"x"}, FromOpencode: true}})
+	a.openMCP()
+	selectMCP(t, a, "oc")
+	a.Update(kp("d"))
+	got := plain(a.View())
+	if !strings.Contains(got, "defined in opencode config — use space to turn it off") || strings.Contains(got, "remove oc?") {
+		t.Fatalf("view:\n%s", got)
+	}
+	a.Update(kp("y"))
+	if a.deps.MCP.Len() != 1 || mcpState(a, "oc") != "running" {
+		t.Fatal("opencode-defined server removed")
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("file written")
+	}
+}
+
+func TestMcpReauthWritesHeader(t *testing.T) {
+	t.Setenv("TOK", "s3cret")
+	path := springFile(t, "")
+	a, f, _ := settingsApp(t, spring(), map[string]config.MCPServer{
+		"remote": {URL: "https://r/mcp", AuthRef: "Bearer {env:OLD}", Headers: map[string]string{"Authorization": "Bearer old"}},
+	})
+	a.openMCP()
+	selectMCP(t, a, "remote")
+	a.Update(kp("r"))
+	got := plain(a.View())
+	for _, want := range []string{"API key or header for remote (value or {env:NAME}):", "tip: {env:NAME} keeps keys out of the file"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q:\n%s", want, got)
+		}
+	}
+	if v := a.mcpv.input.Value(); v != "{env:OLD}" {
+		t.Errorf("prefill = %q, want the env reference", v)
+	}
+	a.mcpv.input.SetValue("")
+	for _, r := range "{env:TOK}" {
+		a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	a.Update(kp("enter"))
+	if got := at(readJSON(t, path), "mcp", "remote", "headers", "Authorization"); got != "Bearer {env:TOK}" {
+		t.Fatalf("saved header = %v", got)
+	}
+	pumpMCP(t, a, "remote", "running")
+	f.mu.Lock()
+	h := f.cfgs["remote"].Headers["Authorization"]
+	f.mu.Unlock()
+	if h != "Bearer s3cret" {
+		t.Errorf("restart dialled with header %q", h)
+	}
+
+	// A value with a space is used as given; esc cancels.
+	a.Update(kp("r"))
+	a.mcpv.input.SetValue("Token abc")
+	a.Update(kp("enter"))
+	if got := at(readJSON(t, path), "mcp", "remote", "headers", "Authorization"); got != "Token abc" {
+		t.Fatalf("saved header = %v", got)
+	}
+	a.Update(kp("r"))
+	if v := a.mcpv.input.Value(); v != "" {
+		t.Errorf("literal secret prefilled: %q", v)
+	}
+	a.Update(kp("esc"))
+	if a.mcpv == nil || a.mcpv.input != nil {
+		t.Fatal("esc should close the input only")
+	}
+}
+
+// r restarts a local server without asking for a key.
+func TestMcpRestartLocal(t *testing.T) {
+	springFile(t, "")
+	a, f, _ := settingsApp(t, spring(), map[string]config.MCPServer{"github": {Command: []string{"gh"}}})
+	first := f.session("github")
+	a.openMCP()
+	a.Update(kp("r"))
+	if a.mcpv.input != nil {
+		t.Fatal("local restart asked for a key")
+	}
+	pumpMCP(t, a, "github", "running")
+	if f.session("github") == first {
+		t.Fatal("not redialled")
+	}
+}
+
+func TestMcpOpencodeSourceSessionOnly(t *testing.T) {
+	path := springFile(t, "")
+	sp := spring()
+	sp.ConfigSource = config.SourceOpencode
+	a, _, _ := settingsApp(t, sp, map[string]config.MCPServer{"github": {Command: []string{"gh"}}})
+	a.openMCP()
+	if got := plain(a.View()); !strings.Contains(got, "changes last this session (configSource: opencode)") {
+		t.Errorf("no session-only line:\n%s", got)
+	}
+	a.Update(kp("space"))
+	if mcpState(a, "github") != "off" {
+		t.Fatal("change not applied in memory")
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Fatal("file written with configSource opencode")
+	}
+}
+
+// configApp is an app for /config tests.
+func configApp(t *testing.T) (*app, *agent.Agent) {
+	t.Helper()
+	a, _, ag := settingsApp(t, spring(), nil)
+	return a, ag
+}
+
+func selectConfig(t *testing.T, a *app, label string) {
+	t.Helper()
+	for i, r := range a.configRows() {
+		if r.label == label {
+			a.cfgv.sel = i
+			return
+		}
+	}
+	t.Fatalf("no row %q", label)
+}
+
+func TestConfigToggleLogo(t *testing.T) {
+	path := springFile(t, "")
+	a, _ := configApp(t)
+	if first := strings.Split(plain(a.sidebarView(40)), "\n")[0]; !strings.Contains(first, "╱") {
+		t.Fatalf("setup: no logo: %q", first)
+	}
+	a.openConfig()
+	selectConfig(t, a, "Show logo")
+	a.Update(kp("enter"))
+	if first := strings.Split(plain(a.sidebarView(40)), "\n")[0]; strings.Contains(first, "╱") {
+		t.Errorf("logo still shown: %q", first)
+	}
+	if got := at(readJSON(t, path), "sidebar", "logo"); got != false {
+		t.Errorf(`file has logo = %v, want false`, got)
+	}
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), `"logo": false`) {
+		t.Errorf("file:\n%s", b)
+	}
+}
+
+func TestConfigCyclePermission(t *testing.T) {
+	path := springFile(t, "")
+	a, ag := configApp(t)
+	a.openConfig()
+	selectConfig(t, a, "Approve bash")
+	if ag.Rules.Decide("shell", "") != permission.Ask {
+		t.Fatal("setup: shell should ask")
+	}
+	a.Update(kp("enter"))
+	if got := ag.Rules.Decide("shell", ""); got != permission.Deny {
+		t.Errorf("shell = %s, want deny", got)
+	}
+	if got := at(readJSON(t, path), "permission", "bash"); got != "deny" {
+		t.Errorf("file bash = %v", got)
+	}
+	a.Update(kp("enter"))
+	if got := ag.Rules.Decide("shell", ""); got != permission.Allow {
+		t.Errorf("shell = %s, want allow", got)
+	}
+	selectConfig(t, a, "Approve write")
+	a.Update(kp("space")) // ask → deny
+	if got := ag.Rules.Decide("write", ""); got != permission.Deny {
+		t.Errorf("write = %s", got)
+	}
+	if got := at(readJSON(t, path), "permission", "write"); got != "deny" {
+		t.Errorf("file write = %v", got)
+	}
+}
+
+func TestConfigSectionToggle(t *testing.T) {
+	path := springFile(t, `{"sidebar": {"sections": ["logo", "model", "files", "clock"]}}`)
+	sp := spring()
+	sp.SidebarSections = []string{"logo", "model", "files", "clock"}
+	a, _, _ := settingsApp(t, sp, nil)
+	a.openConfig()
+	selectConfig(t, a, "Section: files")
+	a.Update(kp("enter"))
+	if got := strings.Join(a.deps.Spring.SidebarSections, ","); got != "logo,model,clock" {
+		t.Errorf("sections = %s", got)
+	}
+	if strings.Contains(plain(a.sidebarView(40)), "Modified files") {
+		t.Error("files section still shown")
+	}
+	a.Update(kp("enter"))
+	if got := strings.Join(a.deps.Spring.SidebarSections, ","); got != "logo,model,files,clock" {
+		t.Errorf("sections after re-enable = %s", got)
+	}
+	selectConfig(t, a, "Section: session")
+	a.Update(kp("enter"))
+	if got := strings.Join(a.deps.Spring.SidebarSections, ","); got != "logo,session,model,files,clock" {
+		t.Errorf("session inserted at %s", got)
+	}
+	sp2, err := config.LoadSpring(path)
+	if err != nil || strings.Join(sp2.SidebarSections, ",") != "logo,session,model,files,clock" {
+		t.Errorf("file sections = %v, %v", sp2.SidebarSections, err)
+	}
+}
+
+func TestConfigSourceNeedsRestart(t *testing.T) {
+	path := springFile(t, "")
+	a, _ := configApp(t)
+	a.openConfig()
+	selectConfig(t, a, "Config source")
+	a.Update(kp("enter"))
+	got := plain(a.View())
+	if !strings.Contains(got, "restart to apply") || !strings.Contains(got, "opencode") {
+		t.Errorf("view:\n%s", got)
+	}
+	if v := at(readJSON(t, path), "configSource"); v != "opencode" {
+		t.Errorf("file configSource = %v", v)
+	}
+	if a.deps.Spring.ConfigSource == config.SourceOpencode {
+		t.Error("config source applied before restart")
+	}
+}
+
+func TestConfigMinWidthAndBar(t *testing.T) {
+	path := springFile(t, "")
+	a, _ := configApp(t)
+	a.openConfig()
+	selectConfig(t, a, "Sidebar min width")
+	a.Update(kp("enter"))
+	if a.deps.Spring.SidebarMinWidth != 120 || at(readJSON(t, path), "sidebar", "minWidth") != float64(120) {
+		t.Errorf("min width = %d", a.deps.Spring.SidebarMinWidth)
+	}
+	selectConfig(t, a, "Bottom bar")
+	a.Update(kp("enter"))
+	if a.statusbarVisible() || at(readJSON(t, path), "statusbar", "hidden") != true {
+		t.Error("bottom bar not hidden")
+	}
+}
+
+func TestConfigDefaultModel(t *testing.T) {
+	path := springFile(t, "")
+	a, ag := configApp(t)
+	a.openConfig()
+	selectConfig(t, a, "Default model")
+	a.Update(kp("enter"))
+	if a.dlg == nil || a.dlg.kind != dlgModels {
+		t.Fatal("picker not open")
+	}
+	for i, it := range a.dlg.list.Items() {
+		if p, ok := it.(pickItem); ok && p.ref == "lmonster/muse-glimmer" {
+			a.dlg.list.Select(i)
+		}
+	}
+	a.Update(kp("enter"))
+	if ag.Model != "meta/muse-glimmer" || a.deps.Config.Model != "lmonster/muse-glimmer" {
+		t.Errorf("model = %q, config %q", ag.Model, a.deps.Config.Model)
+	}
+	if got := at(readJSON(t, path), "model"); got != "lmonster/muse-glimmer" {
+		t.Errorf("file model = %v", got)
+	}
+	if a.cfgv == nil {
+		t.Error("/config not shown again after picking")
+	}
+}
+
+func TestConfigOpensMCP(t *testing.T) {
+	springFile(t, "")
+	a, _ := configApp(t)
+	a.openConfig()
+	selectConfig(t, a, "MCP servers")
+	a.Update(kp("enter"))
+	if a.mcpv == nil || a.cfgv != nil {
+		t.Fatal("enter on MCP servers did not open /mcp")
+	}
+}

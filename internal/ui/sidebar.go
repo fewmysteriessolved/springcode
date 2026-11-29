@@ -123,6 +123,9 @@ func (a *app) sidebarView(height int) string {
 	s := a.state()
 	var blocks []string
 	for _, sec := range panel.Sections(a.deps.Spring.SidebarSections) {
+		if sec.ID() == "logo" && !a.deps.Spring.SidebarLogo {
+			continue
+		}
 		body := sec.View(s, inner)
 		if t := sec.Title(); t != "" {
 			title := styleDim.Render(t)

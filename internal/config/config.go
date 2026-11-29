@@ -47,6 +47,12 @@ type MCPServer struct {
 	Environment map[string]string
 	Headers     map[string]string
 	Disabled    bool
+	// FromOpencode is set when an opencode config file defines the server;
+	// springcode then only overrides it and never removes it.
+	FromOpencode bool
+	// AuthRef is the Authorization header as written, before {env:...}
+	// expansion.
+	AuthRef string
 }
 
 // SyntaxError reports a JSONC syntax problem with its location.
@@ -128,9 +134,24 @@ func syntaxError(path string, err error) *SyntaxError {
 	return se
 }
 
-// readTree parses a JSONC file into a generic tree with {env:VAR} expanded.
-// A missing file yields (nil, nil).
+// readTree parses a JSONC file into a generic tree with {env:VAR} expanded
+// and MCP paths resolved. A missing file yields (nil, nil).
 func readTree(path string) (map[string]any, error) {
+	tree, err := readRawTree(path)
+	if tree == nil || err != nil {
+		return nil, err
+	}
+	tree = expandEnv(tree).(map[string]any)
+	resolveMCPPaths(tree, filepath.Dir(path))
+	return tree, nil
+}
+
+// readRawTree parses a JSONC file as written. A missing file (or an empty
+// path) yields (nil, nil).
+func readRawTree(path string) (map[string]any, error) {
+	if path == "" {
+		return nil, nil
+	}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -146,8 +167,9 @@ func readTree(path string) (map[string]any, error) {
 	if err := json.Unmarshal(std, &tree); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	tree = expandEnv(tree).(map[string]any)
-	resolveMCPPaths(tree, filepath.Dir(path))
+	if tree == nil {
+		tree = map[string]any{}
+	}
 	return tree, nil
 }
 
@@ -172,6 +194,75 @@ func mcpEntries(tree map[string]any) map[string]map[string]any {
 		}
 	}
 	return out
+}
+
+// mcpServers merges the server entries of both shapes into fresh maps: the
+// nested {"servers": {...}} ones first, flat entries of the same name over
+// them, so an override in one shape applies to a server defined in the other.
+func mcpServers(tree map[string]any) map[string]map[string]any {
+	out := map[string]map[string]any{}
+	mcp, _ := tree["mcp"].(map[string]any)
+	if nested, ok := mcp["servers"].(map[string]any); ok {
+		for n, e := range nested {
+			if m, ok := e.(map[string]any); ok {
+				out[n] = mergeMaps(map[string]any{}, m)
+			}
+		}
+	}
+	for n, e := range mcp {
+		m, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, nestedShape := mcp["servers"].(map[string]any); n == "servers" && nestedShape {
+			continue
+		}
+		if out[n] == nil {
+			out[n] = map[string]any{}
+		}
+		out[n] = mergeMaps(out[n], m)
+	}
+	return out
+}
+
+// markMCP sets FromOpencode for servers that one of ocFiles defines and
+// AuthRef from the unexpanded Authorization headers in files.
+func markMCP(cfg *Config, files, ocFiles []string) error {
+	for _, p := range ocFiles {
+		tree, err := readRawTree(p)
+		if err != nil {
+			return err
+		}
+		for name := range mcpServers(tree) {
+			if s, ok := cfg.MCP[name]; ok {
+				s.FromOpencode = true
+				cfg.MCP[name] = s
+			}
+		}
+	}
+	raw := map[string]any{}
+	for _, p := range files {
+		if p == "" {
+			continue
+		}
+		tree, err := readRawTree(p)
+		if err != nil {
+			return err
+		}
+		if tree != nil {
+			raw = mergeMaps(raw, tree)
+		}
+	}
+	for name, e := range mcpServers(raw) {
+		h, _ := e["headers"].(map[string]any)
+		if ref, ok := h["Authorization"].(string); ok {
+			if s, ok := cfg.MCP[name]; ok {
+				s.AuthRef = ref
+				cfg.MCP[name] = s
+			}
+		}
+	}
+	return nil
 }
 
 // resolveMCPPaths fixes the paths of the MCP servers one file defines: a
@@ -207,6 +298,9 @@ func expandHome(p string) string {
 }
 
 var envRef = regexp.MustCompile(`\{env:([^}]*)\}`)
+
+// ExpandEnv replaces each {env:NAME} in s with that environment variable.
+func ExpandEnv(s string) string { return expandEnv(s).(string) }
 
 func expandEnv(v any) any {
 	switch t := v.(type) {
@@ -278,10 +372,8 @@ type rawConfig struct {
 	Model       string                 `json:"model"`
 	ProvidersV2 map[string]rawProvider `json:"providers"`
 	ProvidersV1 map[string]rawProvider `json:"provider"`
-	// MCP is either {"servers": {name: server}} or flat {name: server}.
-	MCP        map[string]json.RawMessage `json:"mcp"`
-	Permission json.RawMessage            `json:"permission"`
-	Keybinds   map[string]any             `json:"keybinds"`
+	Permission  json.RawMessage        `json:"permission"`
+	Keybinds    map[string]any         `json:"keybinds"`
 }
 
 func normalize(tree map[string]any) (*Config, error) {
@@ -305,27 +397,24 @@ func normalize(tree map[string]any) (*Config, error) {
 			cfg.Providers[id] = buildProvider(id, rp)
 		}
 	}
-	servers := map[string]json.RawMessage{}
-	for name, msg := range raw.MCP {
-		if name == "servers" {
-			var nested map[string]json.RawMessage
-			if json.Unmarshal(msg, &nested) == nil {
-				for n, m := range nested {
-					servers[n] = m
-				}
-				continue
-			}
+	for name, entry := range mcpServers(tree) {
+		b, err := json.Marshal(entry)
+		if err != nil {
+			return nil, err
 		}
-		servers[name] = msg
-	}
-	for name, msg := range servers {
 		var s rawMCP
-		if err := json.Unmarshal(msg, &s); err != nil {
+		if err := json.Unmarshal(b, &s); err != nil {
 			return nil, fmt.Errorf("config: mcp %q: %w", name, err)
 		}
+		if s.Type == "" && len(s.Command) == 0 && s.URL == "" {
+			continue // an override (say {"enabled": false}) of nothing
+		}
+		disabled := s.Disabled
+		if s.Enabled != nil {
+			disabled = !*s.Enabled // enabled, as springcode writes it, wins
+		}
 		cfg.MCP[name] = MCPServer{Type: s.Type, Command: s.Command, Cwd: s.Cwd, URL: s.URL,
-			Environment: s.Environment, Headers: s.Headers,
-			Disabled: s.Disabled || (s.Enabled != nil && !*s.Enabled)}
+			Environment: s.Environment, Headers: s.Headers, Disabled: disabled}
 	}
 	return cfg, nil
 }

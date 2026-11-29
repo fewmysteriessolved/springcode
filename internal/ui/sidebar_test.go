@@ -23,7 +23,7 @@ import (
 )
 
 func spring() config.Spring {
-	return config.Spring{SidebarSections: []string{"logo", "session", "model", "context", "files", "mcp"}, SidebarMinWidth: 100}
+	return config.Spring{SidebarSections: []string{"logo", "session", "model", "context", "files", "mcp"}, SidebarLogo: true, SidebarMinWidth: 100}
 }
 
 func sized(t *testing.T, d Deps, w, h int) *app {

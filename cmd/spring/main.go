@@ -183,6 +183,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Config:       cfg,
 		Spring:       spring,
 		MCP:          mgr,
+		SpringPath:   config.DefaultSpringPath(),
 		StartTracker: func() (*snapshot.Tracker, error) { return snapshot.Start(cwd, data) },
 		Store:        store,
 		Window:       model.Context,

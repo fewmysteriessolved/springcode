@@ -28,6 +28,9 @@ type Deps struct {
 	// MCP holds the configured MCP servers and their connections; nil in
 	// tests that do not care about them.
 	MCP *mcp.Manager
+	// SpringPath is the global springcode file /mcp and /config write; ""
+	// writes nothing.
+	SpringPath string
 	// StartTracker takes the snapshot baseline. It runs off the UI loop; nil
 	// means no tracker. Messages wait until it has finished.
 	StartTracker func() (*snapshot.Tracker, error)
@@ -84,6 +87,11 @@ type app struct {
 	queued       bool // a message is waiting for the tracker
 
 	collisions map[string]bool // MCP tool names already reported as skipped
+
+	mcpv         *mcpView          // open /mcp box
+	cfgv         *configView       // open /config box
+	pickDefault  bool              // the model picker chooses the default model
+	pendingRules map[string]string // /config permission changes waiting for the turn to end
 
 	// sessionTitle is copied from the agent's session on the UI goroutine
 	// (on load and on each agent event), never read from the session while a
@@ -299,6 +307,10 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.onPermissionKey(m)
 	case a.dlg != nil:
 		return a.onListKey(m)
+	case a.mcpv != nil:
+		return a.onMCPViewKey(m)
+	case a.cfgv != nil:
+		return a.onConfigKey(m)
 	case a.menu != nil:
 		return a.onMenuKey(m)
 	}
@@ -426,6 +438,7 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 			a.cancel = nil
 		}
 		a.applyMode()
+		a.applyPendingRules()
 		a.refresh()
 		return a, a.refreshFiles()
 	case agent.ReasoningEvent:

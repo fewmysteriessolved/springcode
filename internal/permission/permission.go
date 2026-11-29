@@ -67,3 +67,15 @@ func (r *Rules) Allow(action string) {
 		r.byAction["edit"] = Allow
 	}
 }
+
+// Set gives an action a decision ("bash" means shell), for this Rules value
+// and any copy sharing its map. /config uses it.
+func (r *Rules) Set(action, decision string) {
+	if r.byAction == nil {
+		r.byAction = map[string]string{}
+	}
+	if action == "bash" {
+		action = "shell"
+	}
+	r.byAction[action] = decision
+}

@@ -18,7 +18,6 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
-	"github.com/fewmysteriessolved/springcode/internal/ui/sections"
 )
 
 // permDialog is the open permission request.
@@ -30,7 +29,6 @@ type dialogKind int
 const (
 	dlgModels dialogKind = iota
 	dlgSessions
-	dlgMCP
 )
 
 // listDialog is the model picker or the session list.
@@ -52,14 +50,6 @@ func (p pickItem) FilterValue() string { return p.ref }
 type sessionItem struct{ meta session.Meta }
 
 func (s sessionItem) FilterValue() string { return s.meta.Title }
-
-// mcpItem is one configured MCP server in the /mcp dialog.
-type mcpItem struct {
-	name string
-	st   mcp.Status
-}
-
-func (i mcpItem) FilterValue() string { return i.name }
 
 // windowMsg carries a context-window lookup result.
 type windowMsg struct {
@@ -88,16 +78,6 @@ func (listDelegate) Render(w io.Writer, m list.Model, index int, it list.Item) {
 			title = "(untitled)"
 		}
 		row = title + "  " + styleDim.Render(v.meta.Updated.Format("2006-01-02 15:04"))
-	case mcpItem:
-		icon, style := sections.MCPIcon(string(v.st.State))
-		detail := string(v.st.State)
-		switch v.st.State {
-		case mcp.StateRunning:
-			detail = fmt.Sprintf("%s · %d tools", v.st.Kind, v.st.Tools)
-		case mcp.StateFailed:
-			detail = v.st.Reason
-		}
-		row = style.Render(icon+" ") + v.name + "  " + styleDim.Render(detail)
 	}
 	cursor := "  "
 	if index == m.Index() {
@@ -138,6 +118,10 @@ func (a *app) dialogView() string {
 	switch {
 	case a.dlg != nil:
 		box = styleDialog.Render(a.dlg.list.View())
+	case a.mcpv != nil:
+		box = a.mcpViewBox()
+	case a.cfgv != nil:
+		box = a.configViewBox()
 	case a.menu != nil:
 		box = a.menuView()
 	default:
@@ -191,7 +175,7 @@ var stylePermBox = lipgloss.NewStyle().
 // openPermission shows the permission box for ev and makes room for it.
 func (a *app) openPermission(ev agent.PermissionEvent) {
 	// The agent is waiting: close anything else that would hide the box.
-	a.menu = nil
+	a.menu, a.mcpv, a.cfgv = nil, nil, nil
 	a.slashOff = a.input.Value()
 	a.exitArmed = false
 	a.perm = &permDialog{ev: ev}
@@ -284,50 +268,11 @@ func (a *app) openSessions() {
 	a.dlg = newListDialog(dlgSessions, "Sessions", items, w, h)
 }
 
-// openMCP lists the configured MCP servers; enter on one toggles it.
-func (a *app) openMCP() {
-	if a.deps.MCP == nil || a.deps.MCP.Len() == 0 {
-		a.note("no MCP servers configured")
-		return
-	}
-	w, h := a.dialogSize()
-	a.dlg = newListDialog(dlgMCP, "MCP servers", mcpItems(a.deps.MCP), w, h)
-}
-
-func mcpItems(m *mcp.Manager) []list.Item {
-	sts := m.Statuses()
-	items := make([]list.Item, len(sts))
-	for i, st := range sts {
-		items[i] = mcpItem{name: st.Name, st: st}
-	}
-	return items
-}
-
-// toggleMCP stops a running or starting server and starts any other. The
-// agent reads MCP tools per request, so this is safe while a turn runs.
-func (a *app) toggleMCP(name string) {
-	m := a.deps.MCP
-	for _, s := range m.Statuses() {
-		if s.Name != name {
-			continue
-		}
-		if s.State == mcp.StateRunning || s.State == mcp.StateStarting {
-			m.Stop(name)
-		} else {
-			m.Start(name)
-		}
-	}
-	a.mcpChanged()
-}
-
-// mcpChanged follows a change of MCP servers: the dialog and, between turns,
-// the context estimate.
+// mcpChanged follows a change of MCP servers: between turns the context
+// estimate is redone (the server's usage replaces it after a request).
 func (a *app) mcpChanged() {
 	if !a.running {
 		a.usage = a.estimateUsage()
-	}
-	if a.dlg != nil && a.dlg.kind == dlgMCP {
-		a.dlg.list.SetItems(mcpItems(a.deps.MCP)) // stay open, showing the new state
 	}
 	a.layout()
 }
@@ -377,11 +322,11 @@ func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	filtering := l.FilterState() == list.Filtering
 	switch m.String() {
 	case "ctrl+c":
-		a.dlg = nil
+		a.closeList()
 		return a, nil
 	case "esc":
 		if !filtering {
-			a.dlg = nil
+			a.closeList()
 			return a, nil
 		}
 	case "enter":
@@ -394,6 +339,15 @@ func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return a, cmd
 }
 
+// closeList closes the list dialog; a default-model pick returns to /config.
+func (a *app) closeList() {
+	a.dlg = nil
+	if a.pickDefault {
+		a.pickDefault = false
+		a.openConfig()
+	}
+}
+
 func (a *app) chooseListItem() (tea.Model, tea.Cmd) {
 	switch v := a.dlg.list.SelectedItem().(type) {
 	case pickItem:
@@ -401,12 +355,14 @@ func (a *app) chooseListItem() (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.dlg = nil
-		return a, a.switchModel(v.ref)
+		cmd := a.switchModel(v.ref)
+		if a.pickDefault {
+			a.chooseDefault(v.ref)
+		}
+		return a, cmd
 	case sessionItem:
 		a.dlg = nil
 		a.resume(v.meta.ID)
-	case mcpItem:
-		a.toggleMCP(v.name) // the dialog stays open to show the new state
 	}
 	return a, nil
 }
