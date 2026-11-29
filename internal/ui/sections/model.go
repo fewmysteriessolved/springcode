@@ -5,18 +5,16 @@ package sections
 import (
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/fewmysteriessolved/springcode/internal/ui/palette"
 	"github.com/fewmysteriessolved/springcode/internal/ui/panel"
 )
 
-// Palette mirrors internal/ui/theme.go (this package cannot import ui).
 var (
-	dim    = lipgloss.NewStyle().Foreground(lipgloss.Color("#8C86B8"))
-	pink   = lipgloss.NewStyle().Foreground(lipgloss.Color("#FF80E3"))
-	teal   = lipgloss.NewStyle().Foreground(lipgloss.Color("#45F7F5"))
-	red    = lipgloss.NewStyle().Foreground(lipgloss.Color("#FF5F87"))
-	cream  = lipgloss.NewStyle().Foreground(lipgloss.Color("#FFFDF5"))
-	violet = "#6B50FF"
-	pinkHx = "#FF80E3"
+	dim       = lipgloss.NewStyle().Foreground(palette.Dim)
+	highlight = lipgloss.NewStyle().Foreground(palette.Highlight)
+	teal      = lipgloss.NewStyle().Foreground(palette.Teal)
+	red       = lipgloss.NewStyle().Foreground(palette.Red)
+	cream     = lipgloss.NewStyle().Foreground(palette.Cream)
 )
 
 // spread puts left and right on one line, right-aligned in width.

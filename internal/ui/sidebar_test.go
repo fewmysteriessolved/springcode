@@ -20,7 +20,7 @@ import (
 )
 
 func spring() config.Spring {
-	return config.Spring{SidebarSections: []string{"model", "context", "files"}, SidebarMinWidth: 100}
+	return config.Spring{SidebarSections: []string{"logo", "session", "model", "context", "files"}, SidebarMinWidth: 100}
 }
 
 func sized(t *testing.T, d Deps, w, h int) *app {
@@ -283,5 +283,13 @@ func TestTrackerTooLargeReleasesQueuedSend(t *testing.T) {
 	}
 	if a.filesErr == nil || a.filesErr.Error() != "modified files unavailable: project too large" {
 		t.Errorf("filesErr = %v", a.filesErr)
+	}
+}
+
+func TestSidebarLogoHasNoHeading(t *testing.T) {
+	a := sized(t, Deps{Spring: spring()}, 140, 40)
+	lines := strings.Split(plain(a.sidebarView(40)), "\n")
+	if !strings.Contains(lines[0], "╱╱╱") {
+		t.Errorf("sidebar should open with the logo, got %q", lines[0])
 	}
 }

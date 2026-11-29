@@ -81,6 +81,10 @@ func (a *app) state() panel.State {
 		Busy:         a.running,
 	}
 	s.ProviderName, s.ModelName = a.modelNames()
+	s.SessionTitle = a.sessionTitle
+	if a.deps.Agent != nil {
+		s.Dir = a.deps.Agent.Dir
+	}
 	return s
 }
 
@@ -111,8 +115,11 @@ func (a *app) sidebarView(height int) string {
 	s := a.state()
 	var blocks []string
 	for _, sec := range panel.Sections(a.deps.Spring.SidebarSections) {
-		title := lipgloss.NewStyle().Foreground(colMagenta).Bold(true).Render(sec.Title())
-		blocks = append(blocks, title+"\n"+sec.View(s, inner))
+		body := sec.View(s, inner)
+		if t := sec.Title(); t != "" {
+			body = lipgloss.NewStyle().Foreground(colHighlight).Bold(true).Render(t) + "\n" + body
+		}
+		blocks = append(blocks, body)
 	}
 	style := lipgloss.NewStyle().
 		Width(sidebarWidth-1).
@@ -120,6 +127,6 @@ func (a *app) sidebarView(height int) string {
 		MaxHeight(height).
 		Padding(0, 1).
 		Border(lipgloss.NormalBorder(), false, false, false, true).
-		BorderForeground(colDeep)
+		BorderForeground(colBorder)
 	return style.Render(strings.Join(blocks, "\n\n"))
 }

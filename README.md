@@ -56,12 +56,19 @@ snapshots live under `$XDG_DATA_HOME/springcode` (default
 ```jsonc
 {
   "sidebar": {
-    "sections": ["model", "context", "files"], // order of sidebar sections
+    "sections": ["logo", "session", "model", "context", "files"], // order of sidebar sections
     "minWidth": 100                            // hide the sidebar below this width
   },
   "statusbar": { "hidden": false }
 }
 ```
+
+The default sidebar starts with the `logo` section (a gradient SPRING banner,
+no heading; it falls back to the word `spring` when the sidebar is narrower
+than 29 columns) and a `session` section (session title and working
+directory, with `~` for `$HOME`). The whole UI uses a warm palette: orange
+accent, coffee borders, honey highlights and sienna user bars. The colours
+live in `internal/ui/palette`.
 
 ## Adding a sidebar section
 
@@ -80,7 +87,7 @@ func init() { panel.RegisterSection(clock{}) }
 ```
 
 Then list its ID in `sidebar.sections` in `springcode.jsonc`, for example
-`["model", "clock", "context", "files"]`.
+`["logo", "session", "model", "clock", "context", "files"]`.
 
 ## Baseline
 

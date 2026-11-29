@@ -2,10 +2,13 @@ package sections
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
@@ -96,5 +99,67 @@ func TestSectionOrder(t *testing.T) {
 	got := panel.Sections([]string{"files", "nope", "model"})
 	if len(got) != 2 || got[0].ID() != "files" || got[1].ID() != "model" {
 		t.Errorf("got %v", got)
+	}
+}
+
+const wantLogo = `╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱
+ code
+█▀▀▀ █▀▀█ █▀▀█ ▀█▀ █▄ █ █▀▀▀
+▀▀▀█ █▀▀▀ █▀█▀  █  █ ▀█ █ ▀█
+▀▀▀▀ ▀    ▀  ▀ ▀▀▀ ▀  ▀ ▀▀▀▀
+╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱`
+
+func TestLogoArt(t *testing.T) {
+	if got := view("logo", panel.State{}, 32); got != wantLogo {
+		t.Errorf("got:\n%s\nwant:\n%s", got, wantLogo)
+	}
+	for _, sec := range panel.Sections([]string{"logo"}) {
+		if sec.Title() != "" {
+			t.Errorf("logo title = %q, want none", sec.Title())
+		}
+	}
+}
+
+func TestLogoNarrow(t *testing.T) {
+	if got := view("logo", panel.State{}, 20); got != "spring" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestLogoGradient(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prev)
+	var raw string
+	for _, sec := range panel.Sections([]string{"logo"}) {
+		raw = sec.View(panel.State{}, 32)
+	}
+	rows := strings.Split(raw, "\n")
+	row := rows[2]
+	i := strings.Index(row, "█")     // first letter column
+	j := strings.LastIndex(row, "▀") // last letter column
+	// The escape sequence just before each glyph carries its colour.
+	colour := func(row string, at int) string { return row[strings.LastIndex(row[:at], "\x1b["):at] }
+	if a, b := colour(row, i), colour(row, j); a == b || a == "" || b == "" {
+		t.Errorf("first and last columns share a colour: %q %q", a, b)
+	}
+}
+
+func TestSessionSection(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	got := view("session", panel.State{SessionTitle: "fix the bug", Dir: home + "/code/app"}, 29)
+	if got != "fix the bug\n~/code/app" {
+		t.Errorf("got %q", got)
+	}
+	got = view("session", panel.State{Dir: "/srv/x"}, 29)
+	if got != "new session\n/srv/x" {
+		t.Errorf("got %q", got)
+	}
+	got = view("session", panel.State{SessionTitle: "a very long title that does not fit at all", Dir: home + "/projects/deep/nested/lmodels"}, 16)
+	if got != "a very long tit…\n~/…/lmodels" {
+		t.Errorf("got %q", got)
+	}
+	if got := view("session", panel.State{Dir: "/a/b/c/d/e/f/g/hhhhhhhhhh"}, 12); ansi.StringWidth(strings.Split(got, "\n")[1]) > 12 {
+		t.Errorf("path too wide: %q", got)
 	}
 }

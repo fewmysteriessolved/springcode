@@ -79,7 +79,7 @@ func (listDelegate) Render(w io.Writer, m list.Model, index int, it list.Item) {
 	}
 	cursor := "  "
 	if index == m.Index() {
-		cursor = lipgloss.NewStyle().Foreground(colPink).Render("> ")
+		cursor = lipgloss.NewStyle().Foreground(colAccent).Render("> ")
 	}
 	fmt.Fprint(w, cursor+row)
 }
@@ -90,13 +90,13 @@ func newListDialog(kind dialogKind, title string, items []list.Item, w, h int) *
 	l.SetShowStatusBar(false)
 	l.SetShowHelp(false)
 	l.SetFilteringEnabled(true)
-	l.Styles.Title = lipgloss.NewStyle().Foreground(colMagenta).Bold(true)
+	l.Styles.Title = lipgloss.NewStyle().Foreground(colHighlight).Bold(true)
 	return &listDialog{kind: kind, list: l}
 }
 
 var styleDialog = lipgloss.NewStyle().
 	Border(lipgloss.RoundedBorder()).
-	BorderForeground(colViolet).
+	BorderForeground(colBorder).
 	Padding(1, 2)
 
 func (a *app) dialogSize() (w, h int) {
@@ -161,7 +161,7 @@ func truncate(s string, width int) string { return ansi.Truncate(s, width, "…"
 
 var stylePermBox = lipgloss.NewStyle().
 	Border(lipgloss.RoundedBorder()).
-	BorderForeground(colPink).
+	BorderForeground(colBorder).
 	Padding(0, 1)
 
 // openPermission shows the permission box for ev and makes room for it.
@@ -329,6 +329,13 @@ func (a *app) resume(id string) {
 	a.refresh()
 }
 
+// syncTitle copies the session title for the sidebar.
+func (a *app) syncTitle() {
+	if ag := a.deps.Agent; ag != nil && ag.Session != nil {
+		a.sessionTitle = ag.Session.Meta.Title
+	}
+}
+
 // showSession rebuilds the chat from the agent's session and replaces the
 // context meter with a local estimate. It serves startup (-c, -s) and resume
 // alike; the server's usage replaces the estimate after the next request.
@@ -337,6 +344,7 @@ func (a *app) showSession() {
 	if ag == nil || ag.Session == nil {
 		return
 	}
+	a.syncTitle()
 	a.chat = chat{items: itemsFromMessages(ag.Session.Messages)}
 	a.usage = a.estimateUsage()
 	a.follow = true

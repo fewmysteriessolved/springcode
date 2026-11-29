@@ -108,9 +108,9 @@ func (c *chat) View(width int) string {
 func (c *chat) render(it *item, width int) string {
 	switch it.kind {
 	case itemUser:
-		return bar(styleUserText.Render(wrap(it.text, width-2)), colTeal)
+		return bar(styleUserText.Render(wrap(it.text, width-2)), colSienna)
 	case itemAssistant:
-		return bar(strings.TrimRight(it.markdown(width-2), "\n "), colViolet)
+		return bar(strings.TrimRight(it.markdown(width-2), "\n "), colAccent)
 	case itemNote:
 		return styleDim.Render(it.text)
 	}

@@ -1,25 +1,28 @@
 // Package ui is the Bubble Tea front end: chat, input and (later) sidebar.
 package ui
 
-import "github.com/charmbracelet/lipgloss"
+import (
+	"github.com/charmbracelet/lipgloss"
 
-// Palette.
+	"github.com/fewmysteriessolved/springcode/internal/ui/palette"
+)
+
+// Palette (see internal/ui/palette).
 var (
-	colViolet  = lipgloss.Color("#6B50FF")
-	colDeep    = lipgloss.Color("#4A30D9")
-	colPink    = lipgloss.Color("#FF80E3")
-	colMagenta = lipgloss.Color("#B84FF6")
-	colTeal    = lipgloss.Color("#45F7F5")
-	colCream   = lipgloss.Color("#FFFDF5")
-	colInk     = lipgloss.Color("#181736")
-	colYellow  = lipgloss.Color("#FFD866")
-	colDim     = lipgloss.Color("#8C86B8")
-	colRed     = lipgloss.Color("#FF5F87")
+	colAccent    = palette.Accent
+	colBorder    = palette.Border
+	colHighlight = palette.Highlight
+	colSienna    = palette.Sienna
+	colTeal      = palette.Teal
+	colCream     = palette.Cream
+	colInk       = palette.Ink
+	colDim       = palette.Dim
+	colRed       = palette.Red
 )
 
 var (
 	styleDim      = lipgloss.NewStyle().Foreground(colDim)
-	styleToolName = lipgloss.NewStyle().Foreground(colYellow)
+	styleToolName = lipgloss.NewStyle().Foreground(colHighlight)
 	styleErr      = lipgloss.NewStyle().Foreground(colRed)
 	styleAdd      = lipgloss.NewStyle().Foreground(colTeal)
 	styleDel      = lipgloss.NewStyle().Foreground(colRed)
@@ -27,7 +30,7 @@ var (
 	styleUserText = lipgloss.NewStyle().Foreground(colCream)
 	styleInputBox = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colViolet).
+			BorderForeground(colAccent).
 			Padding(0, 1)
 )
 

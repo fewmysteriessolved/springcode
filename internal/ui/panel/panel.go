@@ -21,10 +21,12 @@ type State struct {
 	FilesPending            bool // the snapshot baseline is still being taken
 	Mode                    string
 	Busy                    bool
+	SessionTitle            string // empty until the first message
+	Dir                     string // working directory
 }
 
 // Section is one block of the sidebar. View returns the body only; the
-// sidebar draws the title. width is the usable column width.
+// sidebar draws the title (none when Title is empty). width is the usable column width.
 type Section interface {
 	ID() string
 	Title() string
@@ -59,7 +61,7 @@ var (
 //	func init() { panel.RegisterSection(clock{}) }
 //
 // Then list its ID in the sidebar.sections setting of springcode.jsonc
-// (for example ["model", "clock", "context", "files"]).
+// (for example ["logo", "session", "model", "clock", "context", "files"]).
 func RegisterSection(s Section) {
 	mu.Lock()
 	defer mu.Unlock()

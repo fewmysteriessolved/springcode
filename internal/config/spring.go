@@ -29,7 +29,7 @@ func DefaultSpringPath() string {
 
 // LoadSpring reads path; a missing file yields defaults.
 func LoadSpring(path string) (Spring, error) {
-	s := Spring{SidebarSections: []string{"model", "context", "files"}, SidebarMinWidth: 100}
+	s := Spring{SidebarSections: []string{"logo", "session", "model", "context", "files"}, SidebarMinWidth: 100}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return s, nil

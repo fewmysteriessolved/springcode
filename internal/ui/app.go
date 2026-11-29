@@ -65,6 +65,11 @@ type app struct {
 	tracker      *snapshot.Tracker
 	trackerReady bool // StartTracker finished (or there is none)
 	queued       bool // a message is waiting for the tracker
+
+	// sessionTitle is copied from the agent's session on the UI goroutine
+	// (on load and on each agent event), never read from the session while a
+	// turn may be writing it.
+	sessionTitle string
 }
 
 // New returns the root model.
@@ -318,6 +323,7 @@ func (a *app) wait(out <-chan agent.Event) tea.Cmd {
 }
 
 func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
+	a.syncTitle()
 	switch e := ev.(type) {
 	case agent.PermissionEvent:
 		// The agent is blocked until the dialog is answered, so no wait is

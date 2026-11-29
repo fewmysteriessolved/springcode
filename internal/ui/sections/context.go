@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/ui/palette"
 	"github.com/fewmysteriessolved/springcode/internal/ui/panel"
 )
 
@@ -22,7 +23,7 @@ func (contextSection) View(s panel.State, width int) string {
 	limit, right := "?", ""
 	if known {
 		limit = tokens.Fmt(s.Window)
-		right = pink.Render(strconv.Itoa(pct) + "%")
+		right = highlight.Render(strconv.Itoa(pct) + "%")
 	}
 	head := spread(tokens.Fmt(b.Total)+" / "+limit, right, width)
 	row := func(label string, n int) string { return dim.Render(spread(label, tokens.Fmt(n), width)) }
@@ -31,7 +32,7 @@ func (contextSection) View(s panel.State, width int) string {
 }
 
 // gradientBar is width cells; used/window of them are filled with a
-// violet-to-pink gradient. An unknown window leaves it empty.
+// honey-orange-sienna gradient. An unknown window leaves it empty.
 func gradientBar(used, window, width int) string {
 	if width < 1 {
 		return ""
@@ -49,10 +50,26 @@ func gradientBar(used, window, width int) string {
 		if width > 1 {
 			t = float64(i) / float64(width-1)
 		}
-		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(lerpHex(violet, pinkHx, t))).Render("█"))
+		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(gradientAt(barStops, t))).Render("█"))
 	}
 	sb.WriteString(dim.Render(strings.Repeat("░", width-filled)))
 	return sb.String()
+}
+
+var barStops = []string{palette.HighlightHex, palette.AccentHex, palette.SiennaHex}
+
+// gradientAt returns the colour at t (0..1) along stops, interpolating
+// between neighbouring stops.
+func gradientAt(stops []string, t float64) string {
+	if len(stops) == 1 || t <= 0 {
+		return stops[0]
+	}
+	if t >= 1 {
+		return stops[len(stops)-1]
+	}
+	pos := t * float64(len(stops)-1)
+	i := int(pos)
+	return lerpHex(stops[i], stops[i+1], pos-float64(i))
 }
 
 func lerpHex(a, b string, t float64) string {
