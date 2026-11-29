@@ -86,14 +86,14 @@ func TestSpeedEstimated(t *testing.T) {
 
 func TestSpeedStatusItem(t *testing.T) {
 	a, clk := speedApp(t)
-	if s := plain(renderStatusbar(a.state(), 120)); strings.Contains(s, "tok/s") {
+	if s := plain(renderStatusbar(a.state(), defaultStatusItems, 120)); strings.Contains(s, "tok/s") {
 		t.Fatalf("speed before first request: %s", s)
 	}
 	clk.add(time.Second)
 	feed(a, agent.TextEvent{Text: "a"})
 	clk.add(2 * time.Second)
 	feed(a, agent.TextEvent{Text: strings.Repeat("x", 400)}) // 100 est tokens over 2 s
-	s := plain(renderStatusbar(a.state(), 120))
+	s := plain(renderStatusbar(a.state(), defaultStatusItems, 120))
 	if !strings.Contains(s, "ctx") || !strings.Contains(s, "50 tok/s") {
 		t.Fatalf("live speed: %s", s)
 	}
@@ -101,7 +101,7 @@ func TestSpeedStatusItem(t *testing.T) {
 		t.Fatalf("speed not after ctx: %s", s)
 	}
 	feed(a, agent.UsageEvent{CompletionTokens: 200}, agent.TurnDoneEvent{})
-	if s := plain(renderStatusbar(a.state(), 120)); !strings.Contains(s, "100 tok/s") {
+	if s := plain(renderStatusbar(a.state(), defaultStatusItems, 120)); !strings.Contains(s, "100 tok/s") {
 		t.Fatalf("idle speed should show last request: %s", s)
 	}
 	if v := plain(a.sidebarView(30)); !strings.Contains(v, "last: 1.0s · 100.0 tok/s") {
