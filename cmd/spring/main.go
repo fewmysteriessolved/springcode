@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -282,12 +283,30 @@ func resolver(cfg *config.Config) func(string) (provider.Provider, string, error
 
 // ensureModel makes sure a sub-agent's model is loaded. Only LM Studio
 // providers are checked; a model that is not loaded is loaded after ask
-// says yes. A model is never unloaded.
+// says yes. A model is never unloaded. Checks of one model run one at a
+// time, so sub-agents starting together on it get one prompt and one
+// load: the others wait, then find it loaded (ruling A16).
 func ensureModel(cfg *config.Config, ask func(ctx context.Context, model, provider string) error) func(context.Context, string) error {
+	var mu sync.Mutex
+	locks := map[string]chan struct{}{} // per server and model; a token is the lock
 	return func(ctx context.Context, ref string) error {
 		p, m, err := cfg.Resolve(ref)
 		if err != nil {
 			return err
+		}
+		key := lmstudio.Root(p.BaseURL) + "\x00" + m.ModelID
+		mu.Lock()
+		lock, ok := locks[key]
+		if !ok {
+			lock = make(chan struct{}, 1)
+			locks[key] = lock
+		}
+		mu.Unlock()
+		select {
+		case lock <- struct{}{}:
+			defer func() { <-lock }()
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 		if !lmstudio.IsLMStudio(ctx, p.BaseURL, p.APIKey) {
 			return nil
