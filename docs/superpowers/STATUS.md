@@ -26,5 +26,5 @@ Read this first when resuming in a new session.
 | 7 Agent loop | done (8ec3045) |
 | 8 UI shell | done (f215734) |
 | 9 Sidebar + status bar | done (c6edf8d) |
-| 10 Dialogs | not started |
+| 10 Dialogs | done (686d74b) |
 | 11 Binary + E2E + README | not started |
