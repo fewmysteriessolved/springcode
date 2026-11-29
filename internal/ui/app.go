@@ -59,6 +59,9 @@ type app struct {
 	files    []snapshot.FileStat
 	filesErr error
 
+	filesBusy  bool // a Tracker.Stats command is in flight
+	filesDirty bool // another refresh was requested meanwhile
+
 	tracker      *snapshot.Tracker
 	trackerReady bool // StartTracker finished (or there is none)
 	queued       bool // a message is waiting for the tracker
@@ -186,7 +189,14 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, tea.Batch(cmds...)
 	case filesMsg:
-		a.files, a.filesErr = m.stats, m.err
+		a.filesBusy = false
+		if m.err == nil {
+			a.files, a.filesErr = m.stats, nil
+		} // a failed Stats keeps the last good list
+		if a.filesDirty {
+			a.filesDirty = false
+			return a, a.refreshFiles()
+		}
 		return a, nil
 	case agentMsg:
 		return a.onAgent(m.ev)

@@ -4,6 +4,7 @@ package snapshot
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -14,7 +15,16 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+// ErrTooLarge is returned by Start when the baseline cannot be taken in
+// reasonable time: the project is $HOME or /, or git ran past baselineTimeout.
+var ErrTooLarge = errors.New("project too large")
+
+// baselineTimeout bounds every git command Start runs. Tests shorten it.
+var baselineTimeout = 10 * time.Second
 
 // FileStat is the added/removed line count for one changed file.
 // Binary files report 0/0.
@@ -25,6 +35,7 @@ type FileStat struct {
 
 // Tracker diffs the working tree against a baseline commit held in a shadow repo.
 type Tracker struct {
+	mu       sync.Mutex // serialises Stats: they share one index file
 	gitDir   string
 	workTree string
 	baseline string
@@ -40,14 +51,26 @@ func Start(projectDir, dataDir string) (*Tracker, error) {
 	if err != nil {
 		return nil, err
 	}
+	if isHugeRoot(wt) {
+		return nil, ErrTooLarge
+	}
 	sum := sha1.Sum([]byte(wt))
 	gd := filepath.Join(dataDir, "snapshot", hex.EncodeToString(sum[:])[:12])
 	if err := os.MkdirAll(gd, 0o755); err != nil {
 		return nil, err
 	}
 	t := &Tracker{gitDir: gd, workTree: wt}
+	ctx, cancel := context.WithTimeout(context.Background(), baselineTimeout)
+	defer cancel()
+	git := func(args ...string) (string, error) {
+		out, err := t.git(ctx, args...)
+		if err != nil && ctx.Err() == context.DeadlineExceeded {
+			return "", ErrTooLarge
+		}
+		return out, err
+	}
 	if _, err := os.Stat(filepath.Join(gd, "HEAD")); err != nil {
-		if _, err := t.git("init", "-q"); err != nil {
+		if _, err := git("init", "-q"); err != nil {
 			return nil, err
 		}
 	}
@@ -62,13 +85,14 @@ func Start(projectDir, dataDir string) (*Tracker, error) {
 	if err := os.Remove(t.indexFile()); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	if _, err := t.git("add", "-A"); err != nil {
+	pruneOldIndexes(gd)
+	if _, err := git("add", "-A"); err != nil {
 		return nil, err
 	}
-	if _, err := t.git("commit", "-q", "--allow-empty", "--no-verify", "-m", "baseline"); err != nil {
+	if _, err := git("commit", "-q", "--allow-empty", "--no-verify", "-m", "baseline"); err != nil {
 		return nil, err
 	}
-	out, err := t.git("rev-parse", "HEAD")
+	out, err := git("rev-parse", "HEAD")
 	if err != nil {
 		return nil, err
 	}
@@ -82,10 +106,13 @@ func (t *Tracker) Baseline() string { return t.baseline }
 // Stats returns per-file line changes from the baseline to the current work
 // tree, including untracked files, sorted by path.
 func (t *Tracker) Stats() ([]FileStat, error) {
-	if _, err := t.git("add", "-A"); err != nil {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	ctx := context.Background()
+	if _, err := t.git(ctx, "add", "-A"); err != nil {
 		return nil, err
 	}
-	out, err := t.git("diff", "--cached", "--numstat", "--no-renames", "-z", t.baseline)
+	out, err := t.git(ctx, "diff", "--cached", "--numstat", "--no-renames", "-z", t.baseline)
 	if err != nil {
 		return nil, err
 	}
@@ -106,9 +133,43 @@ func (t *Tracker) Stats() ([]FileStat, error) {
 	return stats, nil
 }
 
-func (t *Tracker) indexFile() string { return filepath.Join(t.gitDir, "springcode-index") }
+// indexFile is per process, so two springcode processes in one project do
+// not fight over one index lock.
+func (t *Tracker) indexFile() string {
+	return filepath.Join(t.gitDir, "springcode-index-"+strconv.Itoa(os.Getpid()))
+}
 
-func (t *Tracker) git(args ...string) (string, error) {
+// pruneOldIndexes removes index files left behind by processes that ended.
+func pruneOldIndexes(gitDir string) {
+	old, _ := filepath.Glob(filepath.Join(gitDir, "springcode-index-*"))
+	for _, f := range old {
+		if st, err := os.Stat(f); err == nil && time.Since(st.ModTime()) > 24*time.Hour {
+			os.Remove(f)
+		}
+	}
+}
+
+// isHugeRoot reports whether dir is the home directory or the filesystem
+// root, where a whole-tree baseline would be unreasonable.
+func isHugeRoot(dir string) bool {
+	if dir == string(filepath.Separator) {
+		return true
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return false
+	}
+	a, b := dir, home
+	if r, err := filepath.EvalSymlinks(a); err == nil {
+		a = r
+	}
+	if r, err := filepath.EvalSymlinks(b); err == nil {
+		b = r
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func (t *Tracker) git(ctx context.Context, args ...string) (string, error) {
 	full := append([]string{
 		"--git-dir", t.gitDir, "--work-tree", t.workTree,
 		"-c", "core.hooksPath=" + os.DevNull,
@@ -116,7 +177,8 @@ func (t *Tracker) git(args ...string) (string, error) {
 		"-c", "core.excludesFile=" + os.DevNull,
 		"-c", "commit.gpgsign=false",
 	}, args...)
-	cmd := exec.Command("git", full...)
+	cmd := exec.CommandContext(ctx, "git", full...)
+	cmd.WaitDelay = 500 * time.Millisecond
 	cmd.Dir = t.workTree
 	cmd.Env = append(os.Environ(),
 		"GIT_INDEX_FILE="+t.indexFile(),

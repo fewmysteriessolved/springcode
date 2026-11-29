@@ -1,11 +1,17 @@
 package snapshot
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func write(t *testing.T, path, content string) {
@@ -148,5 +154,64 @@ func TestFreshBaselinePerStart(t *testing.T) {
 	}
 	if tr1.Baseline() == tr2.Baseline() {
 		t.Fatal("baseline reused")
+	}
+}
+
+func TestStatsConcurrent(t *testing.T) {
+	proj := t.TempDir()
+	write(t, filepath.Join(proj, "a.go"), "one\n")
+	tr := start(t, proj)
+	write(t, filepath.Join(proj, "a.go"), "one\ntwo\n")
+	var wg sync.WaitGroup
+	errs := make(chan error, 10)
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := tr.Stats()
+			if err == nil && len(got) != 1 {
+				err = fmt.Errorf("got %v", got)
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestIndexFileIsPerProcess(t *testing.T) {
+	tr := start(t, t.TempDir())
+	if !strings.HasSuffix(tr.indexFile(), "-"+strconv.Itoa(os.Getpid())) {
+		t.Errorf("index file %q lacks the pid", tr.indexFile())
+	}
+}
+
+func TestStartRefusesHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if _, err := Start(home, t.TempDir()); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("home: err = %v, want ErrTooLarge", err)
+	}
+	if _, err := Start("/", t.TempDir()); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("/: err = %v, want ErrTooLarge", err)
+	}
+	sub := filepath.Join(home, "proj")
+	write(t, filepath.Join(sub, "a"), "x")
+	if _, err := Start(sub, t.TempDir()); err != nil {
+		t.Errorf("a project under home must work: %v", err)
+	}
+}
+
+func TestStartBaselineTimeout(t *testing.T) {
+	old := baselineTimeout
+	baselineTimeout = time.Nanosecond
+	defer func() { baselineTimeout = old }()
+	if _, err := Start(t.TempDir(), t.TempDir()); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("err = %v, want ErrTooLarge", err)
 	}
 }

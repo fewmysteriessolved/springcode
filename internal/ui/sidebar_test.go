@@ -236,3 +236,52 @@ func TestWindowLookupAsync(t *testing.T) {
 		t.Fatalf("window msg = %+v, hits = %d", got, hits.Load())
 	}
 }
+
+func TestFilesRefreshCoalesced(t *testing.T) {
+	a := sized(t, Deps{Spring: spring()}, 140, 30)
+	a.tracker = &snapshot.Tracker{} // never run: the commands are not executed
+	if a.refreshFiles() == nil {
+		t.Fatal("first refresh should start a command")
+	}
+	for i := 0; i < 5; i++ {
+		if a.refreshFiles() != nil {
+			t.Fatal("refresh while one is in flight must not start another")
+		}
+	}
+	_, cmd := a.Update(filesMsg{stats: []snapshot.FileStat{{Path: "x.go", Added: 1}}})
+	if cmd == nil {
+		t.Fatal("the pending refresh should run once the first finishes")
+	}
+	_, cmd = a.Update(filesMsg{stats: []snapshot.FileStat{{Path: "x.go", Added: 2}}})
+	if cmd != nil || a.filesBusy {
+		t.Fatal("exactly one pending refresh expected")
+	}
+}
+
+func TestFailedStatsKeepsLastGoodList(t *testing.T) {
+	a := sized(t, Deps{Spring: spring()}, 140, 30)
+	a.Update(filesMsg{stats: []snapshot.FileStat{{Path: "x.go", Added: 1}}})
+	a.Update(filesMsg{err: fmt.Errorf("fatal: Unable to create index.lock")})
+	got := plain(a.View())
+	if !strings.Contains(got, "x.go") || strings.Contains(got, "fatal") {
+		t.Errorf("last good list not kept:\n%s", got)
+	}
+}
+
+func TestTrackerTooLargeReleasesQueuedSend(t *testing.T) {
+	var calls atomic.Int32
+	run := func(ctx context.Context, text string, out chan<- agent.Event) {
+		calls.Add(1)
+		out <- agent.TurnDoneEvent{}
+	}
+	a := sized(t, Deps{Spring: spring(), Run: run, StartTracker: func() (*snapshot.Tracker, error) { return nil, nil }}, 140, 30)
+	a.input.SetValue("hi")
+	a.submit()
+	a.Update(trackerMsg{err: snapshot.ErrTooLarge})
+	if !a.running {
+		t.Fatal("queued send was not released")
+	}
+	if a.filesErr == nil || a.filesErr.Error() != "modified files unavailable: project too large" {
+		t.Errorf("filesErr = %v", a.filesErr)
+	}
+}

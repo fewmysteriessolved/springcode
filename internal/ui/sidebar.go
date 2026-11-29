@@ -30,6 +30,9 @@ type trackerMsg struct {
 
 // trackerReason is a short, one-line reason a tracker failed to start.
 func trackerReason(err error) string {
+	if errors.Is(err, snapshot.ErrTooLarge) {
+		return snapshot.ErrTooLarge.Error()
+	}
 	if errors.Is(err, exec.ErrNotFound) {
 		return "git not found"
 	}
@@ -41,11 +44,19 @@ var errNoTracker = errors.New("modified files unavailable")
 // refreshFiles runs Tracker.Stats (which shells out to git) in a command.
 // With no tracker it returns nil, so the start error (or errNoTracker set in
 // New) stays on screen.
+//
+// Refreshes are coalesced: at most one runs at a time, and requests made
+// meanwhile collapse into one more run when it finishes.
 func (a *app) refreshFiles() tea.Cmd {
 	t := a.tracker
 	if t == nil {
 		return nil
 	}
+	if a.filesBusy {
+		a.filesDirty = true
+		return nil
+	}
+	a.filesBusy = true
 	return func() tea.Msg {
 		stats, err := t.Stats()
 		return filesMsg{stats: stats, err: err}
