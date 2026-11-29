@@ -639,6 +639,11 @@ func itemsFromMessages(msgs []provider.Message) []*item {
 	for _, m := range msgs {
 		switch m.Role {
 		case provider.User:
+			if name, ok := backgroundResult(m.Content); ok {
+				// A sub-agent's result handed to the model, not typed.
+				out = append(out, &item{kind: itemNote, text: "◆ " + name + " result"})
+				continue
+			}
 			out = append(out, &item{kind: itemUser, text: m.Content})
 		case provider.Assistant:
 			for _, c := range m.ToolCalls {
@@ -658,4 +663,15 @@ func itemsFromMessages(msgs []provider.Message) []*item {
 		}
 	}
 	return out
+}
+
+// backgroundResult reports whether a stored user message is a sub-agent's
+// <background-result>, and the agent's name.
+func backgroundResult(content string) (string, bool) {
+	const prefix = `<background-result agent="`
+	if !strings.HasPrefix(content, prefix) {
+		return "", false
+	}
+	name, _, ok := strings.Cut(content[len(prefix):], `"`)
+	return name, ok
 }
