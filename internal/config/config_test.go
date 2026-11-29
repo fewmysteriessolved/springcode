@@ -1,0 +1,156 @@
+package config
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadV2(t *testing.T) {
+	t.Setenv("LMONSTER_API_KEY", "k1")
+	cfg, err := Load("testdata/v2.jsonc", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.Providers["lmonster"]
+	if p.APIKey != "k1" || p.BaseURL != "https://lmonster.iawiki.org/v1" || !p.Supported {
+		t.Fatalf("bad provider: %+v", p)
+	}
+	if got := p.Models["unsloth-qwen3.8-27b"].Context; got != 32768 {
+		t.Fatalf("context = %d", got)
+	}
+	if cfg.Model != "lmonster/unsloth-qwen3.8-27b" {
+		t.Fatalf("model = %q", cfg.Model)
+	}
+}
+
+func TestLoadV1(t *testing.T) {
+	cfg, err := Load("testdata/v1.json", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Providers["openrouter"].Supported {
+		t.Error("openrouter should be supported")
+	}
+	if cfg.Providers["claude"].Supported {
+		t.Error("claude should not be supported")
+	}
+	m := cfg.Providers["openrouter"].Models["qwen/qwen3-coder"]
+	if m.ModelID != "qwen/qwen3-coder" || m.Context != 262144 {
+		t.Errorf("bad model: %+v", m)
+	}
+	if got := cfg.Providers["claude"].Models["sonnet"].ModelID; got != "claude-sonnet-4" {
+		t.Errorf("v1 id = %q", got)
+	}
+}
+
+func TestProjectOverrides(t *testing.T) {
+	dir := t.TempDir()
+	copyFile(t, "testdata/project.json", filepath.Join(dir, "opencode.json"))
+	cfg, err := Load("testdata/v2.jsonc", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model != "openrouter/qwen/qwen3-coder" {
+		t.Fatalf("model = %q", cfg.Model)
+	}
+	if !cfg.MCP["hexstrike-ai"].Disabled {
+		t.Fatal("mcp not disabled")
+	}
+	if _, ok := cfg.Providers["lmonster"]; !ok {
+		t.Fatal("global provider lost in merge")
+	}
+}
+
+func TestResolve(t *testing.T) {
+	t.Setenv("LMONSTER_API_KEY", "k")
+	cfg, err := Load("testdata/v2.jsonc", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, m, err := cfg.Resolve("lmonster/muse-glimmer")
+	if err != nil || m.ModelID != "meta/muse-glimmer" {
+		t.Fatalf("got %+v, %v", m, err)
+	}
+	cfg2, err := Load("testdata/v1.json", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, m, err := cfg2.Resolve("openrouter/qwen/qwen3-coder")
+	if err != nil || p.ID != "openrouter" || m.ModelID != "qwen/qwen3-coder" {
+		t.Fatalf("got %+v %+v, %v", p, m, err)
+	}
+	_, _, err = cfg.Resolve("nope/x")
+	if err == nil || !strings.Contains(err.Error(), `unknown provider "nope"`) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, _, err = cfg.Resolve("lmonster/zzz"); err == nil {
+		t.Fatal("expected unknown model error")
+	}
+	if _, _, err = cfg.Resolve("noslash"); err == nil {
+		t.Fatal("expected format error")
+	}
+}
+
+func TestEnvMissing(t *testing.T) {
+	t.Setenv("LMONSTER_API_KEY", "")
+	cfg, err := Load("testdata/v2.jsonc", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Providers["lmonster"].APIKey != "" {
+		t.Fatal("expected empty key")
+	}
+}
+
+func TestConfigSyntaxError(t *testing.T) {
+	_, err := Load("testdata/bad.jsonc", t.TempDir())
+	var se *SyntaxError
+	if !errors.As(err, &se) {
+		t.Fatalf("err = %v (%T)", err, err)
+	}
+	if se.Line != 4 || !strings.HasSuffix(se.File, "bad.jsonc") {
+		t.Fatalf("got %+v", se)
+	}
+	if !strings.HasPrefix(se.Error(), se.File+":4: ") {
+		t.Fatalf("message = %q", se.Error())
+	}
+}
+
+func TestMissingGlobalIsOK(t *testing.T) {
+	cfg, err := Load(filepath.Join(t.TempDir(), "none.json"), t.TempDir())
+	if err != nil || cfg == nil {
+		t.Fatalf("got %v, %v", cfg, err)
+	}
+}
+
+func TestDefaultGlobalPathEnv(t *testing.T) {
+	t.Setenv("OPENCODE_CONFIG", "/x/y.json")
+	if got := DefaultGlobalPath(); got != "/x/y.json" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestLoadSpringDefaults(t *testing.T) {
+	s, err := LoadSpring(filepath.Join(t.TempDir(), "missing.jsonc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(s.SidebarSections, ",") != "model,context,files" || s.SidebarMinWidth != 100 || s.StatusbarHidden {
+		t.Fatalf("got %+v", s)
+	}
+}
+
+func TestLoadSpringOverrides(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "springcode.jsonc")
+	writeFile(t, path, `{"sidebar":{"sections":["files"],"minWidth":80},"statusbar":{"hidden":true}, // c
+}`)
+	s, err := LoadSpring(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(s.SidebarSections, ",") != "files" || s.SidebarMinWidth != 80 || !s.StatusbarHidden {
+		t.Fatalf("got %+v", s)
+	}
+}
