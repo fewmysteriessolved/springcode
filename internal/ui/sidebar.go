@@ -1,0 +1,99 @@
+package ui
+
+import (
+	"errors"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/fewmysteriessolved/springcode/internal/snapshot"
+	"github.com/fewmysteriessolved/springcode/internal/ui/panel"
+	_ "github.com/fewmysteriessolved/springcode/internal/ui/sections" // registers the built-in sections
+)
+
+// sidebarWidth is the sidebar's total width including its left border.
+const sidebarWidth = 32
+
+// filesMsg carries the result of a Tracker.Stats call run off the UI loop.
+type filesMsg struct {
+	stats []snapshot.FileStat
+	err   error
+}
+
+var errNoTracker = errors.New("modified files unavailable")
+
+// refreshFiles runs Tracker.Stats (which shells out to git) in a command.
+func (a *app) refreshFiles() tea.Cmd {
+	t := a.deps.Tracker
+	return func() tea.Msg {
+		if t == nil {
+			return filesMsg{err: errNoTracker}
+		}
+		stats, err := t.Stats()
+		return filesMsg{stats: stats, err: err}
+	}
+}
+
+func (a *app) sidebarVisible() bool {
+	return a.width >= a.deps.Spring.SidebarMinWidth && a.width > sidebarWidth+20
+}
+
+func (a *app) statusbarVisible() bool { return !a.deps.Spring.StatusbarHidden }
+
+// state builds the snapshot handed to sections and status items.
+func (a *app) state() panel.State {
+	s := panel.State{
+		Window:    a.deps.Window,
+		Breakdown: a.usage,
+		Files:     a.files,
+		FilesErr:  a.filesErr,
+		Mode:      "BUILD",
+		Busy:      a.running,
+	}
+	s.ProviderName, s.ModelName = a.modelNames()
+	return s
+}
+
+// modelNames resolves the active model's provider and model display names.
+func (a *app) modelNames() (provider, model string) {
+	c := a.deps.Config
+	if c == nil {
+		if a.deps.Agent != nil {
+			return "", a.deps.Agent.Model
+		}
+		return "", ""
+	}
+	refs := []string{c.Model}
+	if a.deps.Agent != nil {
+		refs = append([]string{a.deps.Agent.Model}, refs...)
+	}
+	for _, ref := range refs {
+		if p, m, err := c.Resolve(ref); err == nil {
+			return p.Name, m.Name
+		}
+	}
+	if a.deps.Agent != nil {
+		return "", a.deps.Agent.Model
+	}
+	return "", ""
+}
+
+// sidebarView renders the configured sections, height rows tall.
+func (a *app) sidebarView(height int) string {
+	inner := sidebarWidth - 1 - 2 // border + padding
+	s := a.state()
+	var blocks []string
+	for _, sec := range panel.Sections(a.deps.Spring.SidebarSections) {
+		title := lipgloss.NewStyle().Foreground(colMagenta).Bold(true).Render(sec.Title())
+		blocks = append(blocks, title+"\n"+sec.View(s, inner))
+	}
+	style := lipgloss.NewStyle().
+		Width(sidebarWidth-1).
+		Height(height).
+		MaxHeight(height).
+		Padding(0, 1).
+		Border(lipgloss.NormalBorder(), false, false, false, true).
+		BorderForeground(colDeep)
+	return style.Render(strings.Join(blocks, "\n\n"))
+}

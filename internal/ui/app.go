@@ -14,6 +14,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
+	"github.com/fewmysteriessolved/springcode/internal/tokens"
 )
 
 // Deps is everything the UI needs from the rest of the program.
@@ -45,6 +46,10 @@ type app struct {
 	cancelled bool
 	cancel    context.CancelFunc
 	events    chan agent.Event
+
+	usage    tokens.Breakdown
+	files    []snapshot.FileStat
+	filesErr error
 }
 
 // New returns the root model.
@@ -62,17 +67,30 @@ func New(d Deps) tea.Model {
 	}
 }
 
-func (a *app) Init() tea.Cmd { return textarea.Blink }
+func (a *app) Init() tea.Cmd { return tea.Batch(textarea.Blink, a.refreshFiles()) }
 
 // chatWidth is the width available to the chat column.
-func (a *app) chatWidth() int { return a.width }
+func (a *app) chatWidth() int {
+	if a.sidebarVisible() {
+		return a.width - sidebarWidth
+	}
+	return a.width
+}
+
+// statusHeight is the rows the status bar takes.
+func (a *app) statusHeight() int {
+	if a.statusbarVisible() {
+		return 1
+	}
+	return 0
+}
 
 func (a *app) layout() {
 	w := a.chatWidth()
 	a.input.SetWidth(max(w-styleInputBox.GetHorizontalFrameSize(), 10))
 	inputH := inputHeight + styleInputBox.GetVerticalFrameSize()
 	a.view.Width = w
-	a.view.Height = max(a.height-inputH, 1)
+	a.view.Height = max(a.height-inputH-a.statusHeight(), 1)
 	a.refresh()
 }
 
@@ -90,13 +108,25 @@ func (a *app) mainView() string {
 	return lipgloss.JoinVertical(lipgloss.Left, a.view.View(), styleInputBox.Render(a.input.View()))
 }
 
-func (a *app) View() string { return a.mainView() }
+func (a *app) View() string {
+	body := a.mainView()
+	if a.sidebarVisible() {
+		body = lipgloss.JoinHorizontal(lipgloss.Top, body, a.sidebarView(lipgloss.Height(body)))
+	}
+	if a.statusbarVisible() {
+		body = lipgloss.JoinVertical(lipgloss.Left, body, renderStatusbar(a.state(), a.width))
+	}
+	return body
+}
 
 func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
 		a.layout()
+		return a, nil
+	case filesMsg:
+		a.files, a.filesErr = m.stats, m.err
 		return a, nil
 	case agentMsg:
 		return a.onAgent(m.ev)
@@ -193,7 +223,14 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 			a.cancel = nil
 		}
 		a.refresh()
-		return a, nil
+		return a, a.refreshFiles()
+	case agent.UsageEvent:
+		a.usage = e.Breakdown
+		a.chat.Apply(ev)
+	case agent.ToolEndEvent:
+		a.chat.Apply(ev)
+		a.refresh()
+		return a, tea.Batch(a.wait(a.events), a.refreshFiles())
 	default:
 		a.chat.Apply(ev)
 	}
