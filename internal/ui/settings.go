@@ -1,0 +1,654 @@
+package ui
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/tailscale/hujson"
+
+	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/mcp"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/ui/sections"
+)
+
+const sessionOnlyLine = "changes last this session (configSource: opencode)"
+
+// sessionOnly reports whether settings changes stay in memory: with
+// configSource opencode the springcode file is not written.
+func (a *app) sessionOnly() bool { return a.deps.Spring.ConfigSource == config.SourceOpencode }
+
+// saveSpring patches the global springcode file, unless changes are
+// session-only or there is no file (tests without SpringPath).
+func (a *app) saveSpring(patch func(v *hujson.Value) error) error {
+	if a.sessionOnly() || a.deps.SpringPath == "" {
+		return nil
+	}
+	return config.SaveSpring(a.deps.SpringPath, patch)
+}
+
+// saveErr turns a save error into the view's note line.
+func saveErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, config.ErrUnsafeEdit) {
+		return "✗ " + err.Error() // the change still applies for this session
+	}
+	return "✗ not saved: " + oneLine(err.Error())
+}
+
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// ---- /mcp ----
+
+// mcpView is the open /mcp box.
+type mcpView struct {
+	sel      int
+	confirm  string           // server awaiting "remove? y/n"
+	input    *textinput.Model // open key/header input for inputFor
+	inputFor string
+	msg      string // one-line note under the rows
+}
+
+const mcpEmpty = `no MCP servers configured — add them under "mcp" in springcode.jsonc`
+
+func (a *app) openMCP() {
+	a.cfgv, a.dlg, a.menu = nil, nil, nil
+	a.mcpv = &mcpView{}
+}
+
+func (a *app) mcpStatuses() []mcp.Status {
+	if a.deps.MCP == nil {
+		return nil
+	}
+	return a.deps.MCP.Statuses()
+}
+
+// mcpSelected is the selected server, clamped; false when there is none.
+func (a *app) mcpSelected() (mcp.Status, bool) {
+	sts := a.mcpStatuses()
+	if len(sts) == 0 {
+		return mcp.Status{}, false
+	}
+	a.mcpv.sel = max(min(a.mcpv.sel, len(sts)-1), 0)
+	return sts[a.mcpv.sel], true
+}
+
+func (a *app) onMCPViewKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	v := a.mcpv
+	k := m.String()
+	switch {
+	case v.input != nil:
+		switch k {
+		case "enter":
+			a.submitAuth()
+		case "esc", "ctrl+c":
+			v.input = nil
+		default:
+			in, cmd := v.input.Update(m)
+			setEcho(&in)
+			v.input = &in
+			return a, cmd
+		}
+		return a, nil
+	case v.confirm != "":
+		switch k {
+		case "y":
+			a.removeMCP(v.confirm)
+			v.confirm = ""
+		case "n", "esc", "ctrl+c":
+			v.confirm = ""
+		}
+		return a, nil
+	}
+	n := len(a.mcpStatuses())
+	switch k {
+	case "esc", "q", "ctrl+c":
+		a.mcpv = nil
+	case "up":
+		if n > 0 {
+			v.sel = (v.sel + n - 1) % n
+		}
+	case "down":
+		if n > 0 {
+			v.sel = (v.sel + 1) % n
+		}
+	case " ", "enter":
+		if st, ok := a.mcpSelected(); ok {
+			a.toggleMCP(st)
+		}
+	case "r":
+		if st, ok := a.mcpSelected(); ok {
+			a.restartMCP(st)
+		}
+	case "d":
+		if st, ok := a.mcpSelected(); ok {
+			if a.deps.MCP.Config(st.Name).FromOpencode {
+				v.msg = "defined in opencode config — use space to turn it off"
+			} else {
+				v.msg, v.confirm = "", st.Name
+			}
+		}
+	}
+	return a, nil
+}
+
+// toggleMCP stops a running or starting server and starts any other, and
+// saves "enabled" for it. The agent reads MCP tools per request, so this is
+// safe while a turn runs.
+func (a *app) toggleMCP(st mcp.Status) {
+	m := a.deps.MCP
+	on := st.State != mcp.StateRunning && st.State != mcp.StateStarting
+	cfg := m.Config(st.Name)
+	cfg.Disabled = !on
+	m.SetConfig(st.Name, cfg)
+	a.setMCPConfig(st.Name, cfg)
+	if on {
+		m.Start(st.Name)
+	} else {
+		m.Stop(st.Name)
+	}
+	a.mcpv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error {
+		return config.SetPath(v, on, append(config.MCPPath(v, st.Name), "enabled")...)
+	}))
+	a.mcpChanged()
+}
+
+func (a *app) setMCPConfig(name string, cfg config.MCPServer) {
+	if a.deps.Config == nil {
+		return
+	}
+	if a.deps.Config.MCP == nil {
+		a.deps.Config.MCP = map[string]config.MCPServer{}
+	}
+	a.deps.Config.MCP[name] = cfg
+}
+
+var envOnly = regexp.MustCompile(`^\{env:[^}]*\}$`)
+
+// restartMCP restarts a local server; a remote one first asks for its key.
+func (a *app) restartMCP(st mcp.Status) {
+	if st.Kind != "remote" {
+		if st.State == mcp.StateOff {
+			a.enableMCP(st.Name)
+		}
+		a.deps.MCP.Restart(st.Name)
+		a.mcpChanged()
+		return
+	}
+	ti := textinput.New()
+	ti.Prompt = "> "
+	ti.CharLimit = 0
+	ti.EchoCharacter = '•'
+	ti.EchoMode = textinput.EchoPassword
+	w, _ := a.dialogSize()
+	ti.Width = max(w-4, 10)
+	// Prefill only a reference: a literal secret is never shown back.
+	if ref := strings.TrimPrefix(a.deps.MCP.Config(st.Name).AuthRef, "Bearer "); envOnly.MatchString(ref) {
+		ti.SetValue(ref)
+	}
+	setEcho(&ti)
+	ti.Focus()
+	a.mcpv.input, a.mcpv.inputFor, a.mcpv.msg = &ti, st.Name, ""
+}
+
+// setEcho masks a literal key while it is typed and shows an {env:...}
+// reference (or the start of one) in clear.
+func setEcho(ti *textinput.Model) {
+	v := ti.Value()
+	if strings.HasPrefix(v, "{env:") || (v != "" && strings.HasPrefix("{env:", v)) {
+		ti.EchoMode = textinput.EchoNormal
+	} else {
+		ti.EchoMode = textinput.EchoPassword
+	}
+}
+
+// enableMCP saves "enabled": true for a server started from off, so it
+// stays on at the next start.
+func (a *app) enableMCP(name string) {
+	m := a.deps.MCP
+	cfg := m.Config(name)
+	cfg.Disabled = false
+	m.SetConfig(name, cfg)
+	a.setMCPConfig(name, cfg)
+	a.mcpv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error {
+		return config.SetPath(v, true, append(config.MCPPath(v, name), "enabled")...)
+	}))
+}
+
+// submitAuth saves the entered key as the Authorization header and restarts
+// the server with it.
+func (a *app) submitAuth() {
+	v := a.mcpv
+	name, val := v.inputFor, strings.TrimSpace(v.input.Value())
+	v.input = nil
+	if val == "" {
+		return
+	}
+	header := val
+	if !strings.Contains(val, " ") {
+		header = "Bearer " + val
+	}
+	m := a.deps.MCP
+	for _, st := range m.Statuses() {
+		if st.Name == name && st.State == mcp.StateOff {
+			a.enableMCP(name)
+		}
+	}
+	cfg := m.Config(name)
+	headers := map[string]string{}
+	for k, x := range cfg.Headers {
+		if !strings.EqualFold(k, "Authorization") { // one header, whatever its case was
+			headers[k] = x
+		}
+	}
+	headers["Authorization"] = config.ExpandEnv(header)
+	cfg.Headers, cfg.AuthRef = headers, header
+	m.SetConfig(name, cfg)
+	a.setMCPConfig(name, cfg)
+	if msg := saveErr(a.saveSpring(func(hv *hujson.Value) error {
+		hp := append(config.MCPPath(hv, name), "headers")
+		config.DeleteFold(hv, "Authorization", hp...)
+		return config.SetPath(hv, header, append(hp, "Authorization")...)
+	})); msg != "" {
+		v.msg = msg
+	}
+	m.Restart(name)
+	a.mcpChanged()
+}
+
+// removeMCP stops a server and deletes its springcode entry.
+func (a *app) removeMCP(name string) {
+	a.deps.MCP.Remove(name)
+	if a.deps.Config != nil {
+		delete(a.deps.Config.MCP, name)
+	}
+	a.mcpv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error {
+		config.DeletePath(v, "mcp", "servers", name)
+		config.DeletePath(v, "mcp", name)
+		return nil
+	}))
+	a.mcpChanged()
+}
+
+func (a *app) mcpViewBox() string {
+	v := a.mcpv
+	w, _ := a.dialogSize()
+	rows := []string{lipgloss.NewStyle().Foreground(colHighlight).Bold(true).Render("MCP servers"), ""}
+	sts := a.mcpStatuses()
+	if len(sts) == 0 {
+		rows = append(rows, styleDim.Render(mcpEmpty))
+	}
+	nameW := 4
+	for _, st := range sts {
+		nameW = max(nameW, min(lipgloss.Width(st.Name), 20))
+	}
+	sel := max(min(v.sel, len(sts)-1), 0)
+	for i, st := range sts {
+		icon, style := sections.MCPIcon(string(st.State))
+		kind := "local"
+		if st.Kind == "remote" {
+			kind = "remote"
+		}
+		toks := "-"
+		if st.State == mcp.StateRunning {
+			toks = tokens.Fmt(a.usage.ToolsBy[st.Name])
+		}
+		state := string(st.State)
+		if st.State == mcp.StateFailed && st.Reason != "" {
+			state += ": " + st.Reason
+		}
+		left := fmt.Sprintf("%-*s  %-6s  %8s  %5s  ", nameW, truncate(st.Name, nameW), kind, fmt.Sprintf("%d tools", st.Tools), toks)
+		stateW := max(w-2-2-lipgloss.Width(left), 4)
+		cursor := "  "
+		if i == sel {
+			cursor = lipgloss.NewStyle().Foreground(colAccent).Render("> ")
+			left = lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render(left)
+		}
+		stateText := truncate(state, stateW)
+		if st.State == mcp.StateFailed {
+			stateText = styleErr.Render(stateText)
+		} else {
+			stateText = styleDim.Render(stateText)
+		}
+		rows = append(rows, cursor+style.Render(icon)+" "+left+stateText)
+	}
+	rows = append(rows, "")
+	switch {
+	case v.input != nil:
+		rows = append(rows, truncate(fmt.Sprintf("API key or header for %s (value or {env:NAME}):", v.inputFor), w),
+			v.input.View(), styleDim.Render("tip: {env:NAME} keeps keys out of the file"))
+	case v.confirm != "":
+		rows = append(rows, lipgloss.NewStyle().Foreground(colAccent).Render(fmt.Sprintf("remove %s? y/n", v.confirm)))
+	case v.msg != "":
+		rows = append(rows, truncate(v.msg, w))
+	}
+	if a.sessionOnly() {
+		rows = append(rows, styleDim.Render(sessionOnlyLine))
+	}
+	rows = append(rows, styleDim.Render("space on/off · r restart · d remove · esc close"))
+	return styleDialog.Width(w + 6).Render(strings.Join(rows, "\n"))
+}
+
+// ---- /config ----
+
+// configView is the open /config box.
+type configView struct {
+	sel    int
+	source string // configSource saved this session, pending a restart
+	msg    string
+}
+
+// cfgRow is one setting: its label, current value, and what enter does.
+type cfgRow struct {
+	label, value string
+	act          func(a *app) tea.Cmd
+}
+
+func (a *app) openConfig() {
+	a.mcpv, a.dlg, a.menu = nil, nil, nil
+	a.cfgv = &configView{}
+}
+
+var (
+	sectionToggles = []string{"session", "model", "context", "files", "mcp"}
+	sectionOrder   = []string{"logo", "session", "model", "context", "files", "mcp"}
+	minWidths      = []int{80, 100, 120, 140}
+	sourceCycle    = []string{config.SourceBoth, config.SourceOpencode, config.SourceSpringcode}
+	ruleCycle      = []string{permission.Allow, permission.Ask, permission.Deny}
+)
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
+}
+
+func (a *app) configRows() []cfgRow {
+	model := a.modelRef
+	if a.deps.Config != nil && a.deps.Config.Model != "" {
+		model = a.deps.Config.Model
+	}
+	source := a.deps.Spring.ConfigSource
+	if source == "" {
+		source = config.SourceBoth
+	}
+	if a.cfgv != nil && a.cfgv.source != "" {
+		source = a.cfgv.source
+	}
+	rows := []cfgRow{
+		{"Default model", model, (*app).pickDefaultModel},
+		{"Config source", source, (*app).cycleSource},
+		{"Show logo", onOff(a.deps.Spring.SidebarLogo), (*app).toggleLogo},
+	}
+	for _, id := range sectionToggles {
+		id := id
+		rows = append(rows, cfgRow{"Section: " + id, onOff(contains(a.deps.Spring.SidebarSections, id)),
+			func(a *app) tea.Cmd { return a.toggleSection(id) }})
+	}
+	bar := "shown"
+	if a.statusbarOff {
+		bar = "hidden"
+	}
+	rows = append(rows,
+		cfgRow{"Sidebar min width", fmt.Sprint(a.deps.Spring.SidebarMinWidth), (*app).cycleMinWidth},
+		cfgRow{"Bottom bar", bar, (*app).toggleBar},
+	)
+	for _, k := range []string{"edit", "bash", "write"} {
+		k := k
+		rows = append(rows, cfgRow{"Approve " + k, a.rule(k), func(a *app) tea.Cmd { return a.cycleRule(k) }})
+	}
+	rows = append(rows, cfgRow{"MCP servers", fmt.Sprintf("%d configured", len(a.mcpStatuses())),
+		func(a *app) tea.Cmd { a.openMCP(); return nil }})
+	return rows
+}
+
+func contains(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) onConfigKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	rows := a.configRows()
+	v := a.cfgv
+	switch m.String() {
+	case "esc", "q", "ctrl+c":
+		a.cfgv = nil
+	case "up":
+		v.sel = (v.sel + len(rows) - 1) % len(rows)
+	case "down":
+		v.sel = (v.sel + 1) % len(rows)
+	case " ", "enter":
+		v.msg = ""
+		cmd := rows[max(min(v.sel, len(rows)-1), 0)].act(a)
+		a.layout()
+		return a, cmd
+	}
+	return a, nil
+}
+
+// pickDefaultModel opens the model picker; the choice becomes the default
+// model and the session's model, and /config comes back.
+func (a *app) pickDefaultModel() tea.Cmd {
+	cv := a.cfgv
+	a.cfgv = nil
+	a.openPicker()
+	if a.dlg == nil {
+		a.cfgv = cv // busy or no config: openPicker left a note
+		return nil
+	}
+	a.pickDefault = true
+	return nil
+}
+
+// chooseDefault saves ref as the default model.
+func (a *app) chooseDefault(ref string) {
+	a.pickDefault = false
+	if a.deps.Config != nil {
+		a.deps.Config.Model = ref
+	}
+	a.openConfig()
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, ref, "model") }))
+}
+
+// cycleSource saves the next configSource. It is springcode's own key, so
+// it is written even while the session runs with configSource opencode,
+// and it takes effect at the next start.
+func (a *app) cycleSource() tea.Cmd {
+	cur := a.configRows()[1].value
+	next := sourceCycle[0]
+	for i, s := range sourceCycle {
+		if s == cur {
+			next = sourceCycle[(i+1)%len(sourceCycle)]
+		}
+	}
+	a.cfgv.source = next
+	if a.deps.SpringPath != "" {
+		a.cfgv.msg = saveErr(config.SaveSpring(a.deps.SpringPath, func(v *hujson.Value) error {
+			return config.SetPath(v, next, "configSource")
+		}))
+	}
+	return nil
+}
+
+func (a *app) toggleLogo() tea.Cmd {
+	a.deps.Spring.SidebarLogo = !a.deps.Spring.SidebarLogo
+	on := a.deps.Spring.SidebarLogo
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, on, "sidebar", "logo") }))
+	return nil
+}
+
+// toggleSection removes id from sidebar.sections, or puts it back after the
+// nearest section that comes before it in the default order. Other entries
+// keep their order.
+func (a *app) toggleSection(id string) tea.Cmd {
+	cur := a.deps.Spring.SidebarSections
+	var next []string
+	if contains(cur, id) {
+		for _, s := range cur {
+			if s != id {
+				next = append(next, s)
+			}
+		}
+	} else {
+		at := 0
+		for _, before := range sectionOrder {
+			if before == id {
+				break
+			}
+			for i, s := range cur {
+				if s == before {
+					at = i + 1
+				}
+			}
+		}
+		next = append(append(append([]string{}, cur[:at]...), id), cur[at:]...)
+	}
+	a.deps.Spring.SidebarSections = next
+	saved := append([]string{}, next...)
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, saved, "sidebar", "sections") }))
+	return nil
+}
+
+func (a *app) cycleMinWidth() tea.Cmd {
+	next := minWidths[0]
+	for _, w := range minWidths {
+		if w > a.deps.Spring.SidebarMinWidth {
+			next = w
+			break
+		}
+	}
+	a.deps.Spring.SidebarMinWidth = next
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, next, "sidebar", "minWidth") }))
+	return nil
+}
+
+func (a *app) toggleBar() tea.Cmd {
+	a.statusbarOff = !a.statusbarOff
+	a.deps.Spring.StatusbarHidden = a.statusbarOff
+	hidden := a.statusbarOff
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, hidden, "statusbar", "hidden") }))
+	return nil
+}
+
+// ruleAction maps a permission config key to its action.
+func ruleAction(key string) string {
+	if key == "bash" {
+		return "shell"
+	}
+	return key
+}
+
+// rule is the decision for a permission key: a change waiting for the turn
+// to end, else the agent's rules.
+func (a *app) rule(key string) string {
+	if d, ok := a.pendingRules[key]; ok {
+		return d
+	}
+	if a.deps.Agent != nil {
+		return a.deps.Agent.Rules.Decide(ruleAction(key), "")
+	}
+	return permission.NewRules(nil).Decide(ruleAction(key), "")
+}
+
+// cycleRule moves a permission key to the next of allow, ask, deny. The
+// agent reads its rules while a turn runs, so then the change waits for the
+// turn to end.
+func (a *app) cycleRule(key string) tea.Cmd {
+	next := ruleCycle[0]
+	cur := a.rule(key)
+	for i, d := range ruleCycle {
+		if d == cur {
+			next = ruleCycle[(i+1)%len(ruleCycle)]
+		}
+	}
+	if a.running {
+		if a.pendingRules == nil {
+			a.pendingRules = map[string]string{}
+		}
+		a.pendingRules[key] = next
+	} else if a.deps.Agent != nil {
+		a.deps.Agent.Rules.Set(key, next)
+	}
+	if a.deps.Config != nil {
+		if a.deps.Config.Permission == nil {
+			a.deps.Config.Permission = map[string]string{}
+		}
+		a.deps.Config.Permission[key] = next
+	}
+	// On load, edit also governs a write that has no key of its own. Pin
+	// write at its current decision so the change does not reach it after a
+	// restart.
+	pinWrite := ""
+	if key == "edit" {
+		pinWrite = a.rule("write")
+	}
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error {
+		if pinWrite != "" && findWrite(v) == nil {
+			if err := config.SetPermission(v, "write", pinWrite); err != nil {
+				return err
+			}
+		}
+		return config.SetPermission(v, key, next)
+	}))
+	return nil
+}
+
+// findWrite is the springcode file's permission.write, or nil.
+func findWrite(v *hujson.Value) *hujson.Value { return config.FindPath(v, "permission", "write") }
+
+// applyPendingRules hands rule changes made during a turn to the agent.
+func (a *app) applyPendingRules() {
+	if a.deps.Agent != nil {
+		for k, d := range a.pendingRules {
+			a.deps.Agent.Rules.Set(k, d)
+		}
+	}
+	a.pendingRules = nil
+}
+
+func (a *app) configViewBox() string {
+	w, _ := a.dialogSize()
+	rows := a.configRows()
+	labelW := 0
+	for _, r := range rows {
+		labelW = max(labelW, lipgloss.Width(r.label))
+	}
+	sel := max(min(a.cfgv.sel, len(rows)-1), 0)
+	out := []string{lipgloss.NewStyle().Foreground(colHighlight).Bold(true).Render("Settings"), ""}
+	for i, r := range rows {
+		label := fmt.Sprintf("%-*s  ", labelW, r.label)
+		cursor := "  "
+		value := r.value
+		if i == sel {
+			cursor = lipgloss.NewStyle().Foreground(colAccent).Render("> ")
+			label = lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render(label)
+		}
+		line := cursor + label + value
+		if r.label == "Config source" && a.cfgv.source != "" {
+			line += "  " + styleDim.Render("restart to apply")
+		}
+		out = append(out, truncate(line, w))
+	}
+	out = append(out, "")
+	if a.cfgv.msg != "" {
+		out = append(out, truncate(a.cfgv.msg, w))
+	}
+	if a.sessionOnly() {
+		out = append(out, styleDim.Render(sessionOnlyLine))
+	}
+	out = append(out, styleDim.Render("enter change · esc close"))
+	return styleDialog.Width(w + 6).Render(strings.Join(out, "\n"))
+}

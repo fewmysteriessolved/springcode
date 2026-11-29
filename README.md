@@ -156,21 +156,30 @@ continues another way.
 │   edit  tui/api.go +24 -3                  │ add retry with backoff      │
 │   @@ -40,6 +40,27 @@                       │ ~/…/myapp                   │
 │   + func withRetry(...) {                  │                             │
-│   shell go test ./...                      │ Model                       │
-│                                            │ qwen3.8-27b                 │
-│ Added withRetry() with backoff.            │ LMonster (LM Studio)        │
-│ The tests pass.                            │                             │
-│                                            │ Context                     │
+│   shell go test ./...                      │                             │
+│                                            │ Model ──────────────────────│
+│ Added withRetry() with backoff.            │ qwen3.8-27b                 │
+│ The tests pass.                            │ LMonster (LM Studio)        │
+│                                            │                             │
+│                                            │                             │
+│                                            │ Context ────────────────────│
 │                                            │ 18.4k / 32.8k           56% │
 │                                            │ ███████████████░░░░░░░░░░░░ │
 │                                            │ system                 1.1k │
-│                                            │ tools                  2.3k │
-│ ╭────────────────────────────────────────╮ │ chat                  15.0k │
-│ │ › Type a message…                      │ │                             │
-│ ╰────────────────────────────────────────╯ │ Modified files              │
+│                                            │ tools                  3.5k │
+│                                            │   builtin              2.3k │
+│                                            │   github               1.2k │
+│                                            │ chat                  15.0k │
+│                                            │                             │
+│                                            │                             │
+│                                            │ Modified files ─────────────│
 │                                            │ tui/api.go           +24 -3 │
+│ ╭────────────────────────────────────────╮ │                             │
+│ │ › Type a message…                      │ │                             │
+│ ╰────────────────────────────────────────╯ │ MCPs ───────────────────────│
+│                                            │ ● github     running · 1.2k │
 ├────────────────────────────────────────────┴─────────────────────────────┤
-│ BUILD │ qwen3.8-27b │ ctx 56% │ 1 files +24 -3 │ agents 0 │ mcp 0/0      │
+│ BUILD │ qwen3.8-27b │ ctx 56% │ 1 files +24 -3 │ agents 0 │ mcp 1/1      │
 └──────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -190,10 +199,16 @@ continues another way.
     **tools** (the tool definitions sent with every request) and **chat** (the
     conversation so far) shows where the space goes. The numbers are estimated
     when you start and become the server's real count after each reply. If the
-    window size is unknown, it shows `18.4k / ?`.
+    window size is unknown, it shows `18.4k / ?`. While an MCP server is
+    running, **tools** is split into indented rows: `builtin` first, then one
+    row per running server, so you can see what each server costs.
   - **Modified files:** every file changed in this session, with lines added and
     removed. It includes changes made by shell commands, not only by the edit
     tool.
+  - **MCPs:** your configured MCP servers and their state. A teal `●` means
+    running (with the tokens its tool definitions cost), a honey `◐` means
+    still starting, a dim `○` means off (including servers disabled in your
+    config), and a red `✗` with the reason below it means it failed.
 - **Bottom bar:** a one-line summary that is always visible, even when the
   sidebar is hidden. While the model streams, the `tok/s` item after `ctx`
   shows its live speed (estimated from the text so far); when idle it shows
@@ -269,7 +284,9 @@ You can set defaults so you aren't asked every time. These are opencode's
 ```
 
 Each value is `allow`, `ask` or `deny`. `edit` also covers `write`, unless you
-set `write` yourself. `"permission": "allow"` allows everything.
+set `write` yourself. `"permission": "allow"` allows edit, bash and write; MCP
+tools still ask unless you allow them by name. `/config` changes these three
+while springcode runs.
 
 ## Commands
 
@@ -280,6 +297,8 @@ it. `up`/`down` move, `tab` completes, `enter` runs, `esc` closes the list.
 | --- | --- |
 | `/model` (`/models`) | pick a model (`ctrl+o`) |
 | `/sessions` | open a session (`ctrl+s`) |
+| `/mcp` | manage the MCP servers (see below) |
+| `/config` | change settings (see below) |
 | `/new` | start a new session |
 | `/plan` | switch to PLAN mode |
 | `/build` | switch to BUILD mode |
@@ -292,11 +311,64 @@ it. `up`/`down` move, `tab` completes, `enter` runs, `esc` closes the list.
 `ctrl+p` opens the same commands as a centred, filterable menu with the key
 hints. Text such as `/unknown` is not sent to the model.
 
+### /mcp
+
+A box with one row per configured server:
+
+```
+● github    local    5 tools   1.2k  running
+◐ fs        local    0 tools      -  starting
+○ context7  remote   0 tools      -  off
+✗ broken    local    0 tools      -  failed: exec: "some-server": not found
+```
+
+| Key | Action |
+| --- | --- |
+| `up` / `down` | select a server |
+| `space` / `enter` | turn it on or off now, and save `"enabled": true/false` for it |
+| `r` | restart a local server; for a remote one, first enter its API key or header |
+| `d` | remove the server (asks `remove <name>? y/n`) |
+| `esc` / `q` | close; changes already made stay |
+
+For a remote server, `r` asks `API key or header for <name> (value or
+{env:NAME}):`. What you enter is saved as the `Authorization` header — as
+`Bearer <value>`, unless it already contains a space — and the server
+restarts. `{env:NAME}` keeps the key out of the file; a literal key works too.
+
+A server defined in opencode's config is never removed or rewritten there:
+turning it off adds `{"enabled": false}` for it to springcode's file, and `d`
+says to use space instead.
+
+### /config
+
+A box with one row per setting. `enter` or `space` changes the selected one;
+the change is saved at once and applies at once unless noted.
+
+| Setting | Values |
+| --- | --- |
+| Default model | opens the model picker; sets `model` and switches this session |
+| Config source | both → opencode → springcode (`configSource`, after a restart) |
+| Show logo | on / off (`sidebar.logo`) |
+| Section: session, model, context, files, mcp | on / off (`sidebar.sections`, order kept) |
+| Sidebar min width | 80 / 100 / 120 / 140 (`sidebar.minWidth`) |
+| Bottom bar | shown / hidden (`statusbar.hidden`) |
+| Approve edit, bash, write | allow → ask → deny (`permission.*`), for the running agent too |
+| MCP servers | opens `/mcp` |
+
+**Where changes go.** `/mcp` and `/config` write only springcode's global file
+(`$SPRINGCODE_CONFIG` or `~/.config/springcode/springcode.jsonc`, created if
+missing, mode 0600), editing it in place so your comments and layout stay.
+opencode's files are never written. With `configSource: "opencode"` nothing is
+written at all (except `configSource` itself). A symlinked file is written
+at its target, so the link stays: the boxes say `changes last
+this session (configSource: opencode)` and changes apply until you quit.
+
 ## Modes
 
 `tab` switches between **BUILD** (orange pill) and **PLAN** (sienna pill).
 BUILD is the default and has every tool. In PLAN the model gets no `edit` or
-`write` tool, `shell` always asks for approval, and a one-line instruction asks
+`write` tool, `shell` and every MCP tool always ask for approval (even if
+allowed in your config or with "always"), and a one-line instruction asks
 it to propose a plan instead of changing files. If you switch while a turn is
 running, the new mode starts with your next message.
 
@@ -360,10 +432,11 @@ For a single run, use `spring --config-source both|opencode|springcode`.
 {
   "configSource": "both",
   "sidebar": {
-    "sections": ["logo", "session", "model", "context", "files"], // which, and in what order
-    "minWidth": 100                                               // hide the sidebar below this width
+    "sections": ["logo", "session", "model", "context", "files", "mcp"], // which, and in what order
+    "logo": true,                                                        // false hides the logo
+    "minWidth": 100                                                      // hide the sidebar below this width
   },
-  "statusbar": { "hidden": false }                                // true hides the bottom bar
+  "statusbar": { "hidden": false }                                       // true hides the bottom bar
 }
 ```
 
@@ -376,6 +449,59 @@ it per model:
 ```jsonc
 "models": { "qwen3.8-27b": { "modelID": "qwen/qwen3.8-27b", "limit": { "context": 32768 } } }
 ```
+
+### MCP servers
+
+springcode starts every server in your `mcp` config in the background when it
+opens — the screen appears at once — and adds each server's tools to the agent
+from the next request after it is running, like opencode does. A local server is a command that
+speaks MCP over stdin/stdout; a remote one is a streamable-HTTP url:
+
+```jsonc
+{
+  "mcp": {
+    // stdio: springcode runs this command and talks to it on stdin/stdout
+    "github": {
+      "command": ["npx", "-y", "@modelcontextprotocol/server-github"],
+      "environment": { "GITHUB_TOKEN": "{env:GITHUB_TOKEN}" },  // extra variables for the process
+      "cwd": "~/projects/github-mcp"                            // optional; ~ works, a relative path is relative to this file
+    },
+    // remote: springcode speaks streamable HTTP to this url
+    "context7": {
+      "type": "remote",
+      "url": "https://mcp.context7.com/mcp",
+      "headers": { "Authorization": "Bearer {env:CONTEXT7_KEY}" }  // sent with every request
+    },
+    "broken": { "command": ["npx", "-y", "some-server"], "disabled": true }  // skip this one
+  }
+}
+```
+
+Each server gets 15 seconds to connect and list its tools, and each tool call
+120 seconds. A server that fails does not stop springcode; it shows up as `✗`
+in the sidebar and `/mcp`, with the reason, and you can start it again from
+`/mcp`. If a server goes away mid-session it becomes `✗ connection lost` and
+its tools are no longer offered. A local server's stderr goes to
+`~/.local/share/springcode/mcp/<server>.log` (up to 1 MB per start).
+
+The name `builtin` is reserved (it labels the built-in tools' token cost); a
+server with that name shows as `✗` until you rename it.
+
+Tools are named `<server>_<tool>` (for example `github_search_repos`), and each
+one is its own permission action, so you can allow or deny them individually:
+
+```jsonc
+{ "permission": { "github_search_repos": "allow" } }
+```
+
+By default every MCP tool asks before it runs, and in PLAN mode it always
+asks. [`/mcp`](#mcp) shows the servers and turns them on and off. The
+sidebar's **MCPs** section and the status bar's `mcp n/m` item (running out of
+configured) show the same state at a glance; the item hides itself when no
+servers are configured. In `--print` mode springcode waits for every server
+before the first request, and MCP tools that would ask are refused like
+everything else — allow them in `permission` to use them there. Remote
+servers use streamable HTTP only (no SSE fallback).
 
 ## Customising the sidebar
 
@@ -429,11 +555,9 @@ Coming up:
 1. **Agents:** your opencode `agents/*.md` files, `@muse <task>` to hand a task
    to another model while your main chat stays on qwen, sub-agents running in
    the background, and build/plan modes.
-2. **MCP servers:** from your config, switchable on and off while you work, with
-   each server's token cost shown in the context breakdown.
-3. **The rest of opencode:** context compaction, undo, custom commands,
+2. **The rest of opencode:** context compaction, undo, custom commands,
    `AGENTS.md`, webfetch, todo, themes and keybinds, LSP and Code Mode.
-4. **Benchmark:** springcode vs opencode on the same model and task (startup,
+3. **Benchmark:** springcode vs opencode on the same model and task (startup,
    memory, tokens).
 
 ### Baseline

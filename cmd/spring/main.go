@@ -16,6 +16,7 @@ import (
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
@@ -150,16 +151,28 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitRuntime
 	}
 
+	// MCP servers connect in the background: the TUI starts them after its
+	// first frame and picks up each server's tools when it is running.
+	// Failures do not stop the app; /mcp and the sidebar show why a server
+	// is down.
+	mgr := mcp.New(cfg.MCP, mcp.Options{LogDir: filepath.Join(data, "mcp")})
+	defer mgr.Close()
+
 	ag := &agent.Agent{
 		Provider: provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil),
 		Model:    model.ModelID,
 		Tools:    tool.NewRegistry(tool.Builtins()...),
+		Extra:    mgr.Tools,
 		Rules:    permission.NewRules(cfg.Permission),
 		Session:  sess,
 		Dir:      cwd,
 	}
 
 	if printMode {
+		// Scripts must see the tools: wait for every server (each bounded
+		// by the connect timeout, all in parallel) before the request.
+		mgr.StartAll()
+		mgr.Wait()
 		return runPrint(ag, prompt, stdout, stderr)
 	}
 
@@ -169,6 +182,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Agent:        ag,
 		Config:       cfg,
 		Spring:       spring,
+		MCP:          mgr,
+		SpringPath:   config.DefaultSpringPath(),
 		StartTracker: func() (*snapshot.Tracker, error) { return snapshot.Start(cwd, data) },
 		Store:        store,
 		Window:       model.Context,

@@ -13,9 +13,11 @@ import (
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
 
 // permDialog is the open permission request.
@@ -116,6 +118,10 @@ func (a *app) dialogView() string {
 	switch {
 	case a.dlg != nil:
 		box = styleDialog.Render(a.dlg.list.View())
+	case a.mcpv != nil:
+		box = a.mcpViewBox()
+	case a.cfgv != nil:
+		box = a.configViewBox()
 	case a.menu != nil:
 		box = a.menuView()
 	default:
@@ -169,7 +175,7 @@ var stylePermBox = lipgloss.NewStyle().
 // openPermission shows the permission box for ev and makes room for it.
 func (a *app) openPermission(ev agent.PermissionEvent) {
 	// The agent is waiting: close anything else that would hide the box.
-	a.menu = nil
+	a.menu, a.mcpv, a.cfgv = nil, nil, nil
 	a.slashOff = a.input.Value()
 	a.exitArmed = false
 	a.perm = &permDialog{ev: ev}
@@ -262,16 +268,65 @@ func (a *app) openSessions() {
 	a.dlg = newListDialog(dlgSessions, "Sessions", items, w, h)
 }
 
+// mcpChanged follows a change of MCP servers: between turns the context
+// estimate is redone (the server's usage replaces it after a request).
+func (a *app) mcpChanged() {
+	if !a.running {
+		a.usage = a.estimateUsage()
+	}
+	a.layout()
+}
+
+// waitMCP reads the next MCP server change; nil when there is no manager or
+// it has closed.
+func (a *app) waitMCP() tea.Cmd {
+	m := a.deps.MCP
+	if m == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		st, ok := m.Next()
+		if !ok {
+			return nil
+		}
+		return mcpMsg{st: st}
+	}
+}
+
+// mcpMsg reports one MCP server's new state.
+type mcpMsg struct{ st mcp.Status }
+
+// onMCP handles a server change. A server that just started may bring tool
+// names another tool already has; those are noted once.
+func (a *app) onMCP(m mcpMsg) tea.Cmd {
+	if m.st.State == mcp.StateRunning {
+		if ag := a.deps.Agent; ag != nil && ag.Tools != nil {
+			_, dropped := tool.Combine(ag.Tools.List(), a.deps.MCP.Tools())
+			for _, d := range dropped {
+				if !a.collisions[d] {
+					if a.collisions == nil {
+						a.collisions = map[string]bool{}
+					}
+					a.collisions[d] = true
+					a.note("MCP tool " + d + " skipped: another tool has that name")
+				}
+			}
+		}
+	}
+	a.mcpChanged()
+	return a.waitMCP()
+}
+
 func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	l := &a.dlg.list
 	filtering := l.FilterState() == list.Filtering
 	switch m.String() {
 	case "ctrl+c":
-		a.dlg = nil
+		a.closeList()
 		return a, nil
 	case "esc":
 		if !filtering {
-			a.dlg = nil
+			a.closeList()
 			return a, nil
 		}
 	case "enter":
@@ -284,6 +339,15 @@ func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return a, cmd
 }
 
+// closeList closes the list dialog; a default-model pick returns to /config.
+func (a *app) closeList() {
+	a.dlg = nil
+	if a.pickDefault {
+		a.pickDefault = false
+		a.openConfig()
+	}
+}
+
 func (a *app) chooseListItem() (tea.Model, tea.Cmd) {
 	switch v := a.dlg.list.SelectedItem().(type) {
 	case pickItem:
@@ -291,7 +355,11 @@ func (a *app) chooseListItem() (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		a.dlg = nil
-		return a, a.switchModel(v.ref)
+		cmd := a.switchModel(v.ref)
+		if a.pickDefault {
+			a.chooseDefault(v.ref)
+		}
+		return a, cmd
 	case sessionItem:
 		a.dlg = nil
 		a.resume(v.meta.ID)
@@ -367,7 +435,8 @@ func (a *app) estimateUsage() tokens.Breakdown {
 	if ag.Session != nil {
 		msgs = ag.Session.Messages
 	}
-	return tokens.Measure(ag.SystemText(), ag.ToolDefs(), ag.Tools.Source, msgs, 0)
+	reg := ag.Registry() // one registry for both, so defs and sources agree
+	return tokens.Measure(ag.SystemText(), ag.DefsOf(reg), reg.Source, msgs, 0)
 }
 
 // itemsFromMessages rebuilds transcript items. Tool results become collapsed

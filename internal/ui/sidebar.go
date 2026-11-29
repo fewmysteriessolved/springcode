@@ -86,6 +86,13 @@ func (a *app) state() panel.State {
 	if a.deps.Agent != nil {
 		s.Dir = a.deps.Agent.Dir
 	}
+	if a.deps.MCP != nil {
+		for _, st := range a.deps.MCP.Statuses() {
+			s.MCPs = append(s.MCPs, panel.MCPServer{
+				Name: st.Name, Kind: st.Kind, State: string(st.State), Reason: st.Reason, Tools: st.Tools,
+			})
+		}
+	}
 	return s
 }
 
@@ -116,9 +123,16 @@ func (a *app) sidebarView(height int) string {
 	s := a.state()
 	var blocks []string
 	for _, sec := range panel.Sections(a.deps.Spring.SidebarSections) {
+		if sec.ID() == "logo" && !a.deps.Spring.SidebarLogo {
+			continue
+		}
 		body := sec.View(s, inner)
 		if t := sec.Title(); t != "" {
-			body = lipgloss.NewStyle().Foreground(colHighlight).Bold(true).Render(t) + "\n" + body
+			title := styleDim.Render(t)
+			if rest := inner - lipgloss.Width(t); rest > 1 { // dim rule after the title
+				title += " " + styleDim.Render(strings.Repeat("─", rest-1))
+			}
+			body = title + "\n" + body
 		}
 		blocks = append(blocks, body)
 	}
@@ -129,5 +143,5 @@ func (a *app) sidebarView(height int) string {
 		Padding(0, 1).
 		Border(lipgloss.NormalBorder(), false, false, false, true).
 		BorderForeground(colBorder)
-	return style.Render(strings.Join(blocks, "\n\n"))
+	return style.Render(strings.Join(blocks, "\n\n\n")) // two blank lines between sections
 }

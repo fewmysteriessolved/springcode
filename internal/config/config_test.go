@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -137,7 +138,7 @@ func TestLoadSpringDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(s.SidebarSections, ",") != "logo,session,model,context,files" || s.SidebarMinWidth != 100 || s.StatusbarHidden {
+	if strings.Join(s.SidebarSections, ",") != "logo,session,model,context,files,mcp" || s.SidebarMinWidth != 100 || s.StatusbarHidden || !s.SidebarLogo {
 		t.Fatalf("got %+v", s)
 	}
 }
@@ -158,18 +159,18 @@ func TestLoadSpringOverrides(t *testing.T) {
 func TestMCPFlatShape(t *testing.T) {
 	dir := t.TempDir()
 	writeFile(t, filepath.Join(dir, "opencode.json"), `{"mcp":{
-		"hexstrike-ai":{"type":"local","command":["hexstrike","--x"],"disabled":true},
-		"remote":{"type":"remote","url":"https://e.x/mcp","enabled":false},
+		"hexstrike-ai":{"type":"local","command":["hexstrike","--x"],"disabled":true,"cwd":"/tmp","environment":{"KEY":"v"}},
+		"remote":{"type":"remote","url":"https://e.x/mcp","enabled":false,"headers":{"Authorization":"Bearer x"}},
 		"on":{"type":"local","command":["a"]}}}`)
 	cfg, err := Load(filepath.Join(dir, "none.json"), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := cfg.MCP["hexstrike-ai"]
-	if !h.Disabled || h.Type != "local" || len(h.Command) != 2 {
+	if !h.Disabled || h.Type != "local" || len(h.Command) != 2 || h.Cwd != "/tmp" || h.Environment["KEY"] != "v" {
 		t.Fatalf("hexstrike: %+v", h)
 	}
-	if r := cfg.MCP["remote"]; !r.Disabled || r.URL != "https://e.x/mcp" {
+	if r := cfg.MCP["remote"]; !r.Disabled || r.URL != "https://e.x/mcp" || r.Headers["Authorization"] != "Bearer x" {
 		t.Fatalf("remote: %+v", r)
 	}
 	if cfg.MCP["on"].Disabled {
@@ -186,5 +187,45 @@ func TestPermissionBareString(t *testing.T) {
 	}
 	if cfg.Permission["bash"] != "allow" || cfg.Permission["edit"] != "allow" || cfg.Permission["write"] != "allow" {
 		t.Fatalf("got %v", cfg.Permission)
+	}
+}
+
+// cwd: a leading ~ is the home directory; a relative path is resolved
+// against the directory of the file that set it. command[0] expands ~ too.
+func TestMCPCwdAndCommand(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := t.TempDir()
+	proj := filepath.Join(dir, "proj")
+	if err := os.Mkdir(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	global := filepath.Join(dir, "cfg", "opencode.jsonc")
+	if err := os.Mkdir(filepath.Dir(global), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, global, `{"mcp":{
+		"tilde":{"command":["~/bin/srv","~/arg"],"cwd":"~/work"},
+		"rel":{"command":["srv"],"cwd":"tools/x"},
+		"abs":{"command":["/usr/bin/srv"],"cwd":"/opt/x"}}}`)
+	writeFile(t, filepath.Join(proj, "opencode.json"), `{"mcp":{"servers":{"proj":{"command":["srv"],"cwd":"sub"}}}}`)
+	cfg, err := Load(global, proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string][2]string{
+		"tilde": {filepath.Join(home, "work"), filepath.Join(home, "bin/srv")},
+		"rel":   {filepath.Join(dir, "cfg", "tools/x"), "srv"},
+		"abs":   {"/opt/x", "/usr/bin/srv"},
+		"proj":  {filepath.Join(proj, "sub"), "srv"},
+	}
+	for name, want := range cases {
+		s := cfg.MCP[name]
+		if s.Cwd != want[0] || len(s.Command) == 0 || s.Command[0] != want[1] {
+			t.Errorf("%s: cwd %q command %v, want %q %q", name, s.Cwd, s.Command, want[0], want[1])
+		}
+	}
+	if got := cfg.MCP["tilde"].Command[1]; got != "~/arg" {
+		t.Errorf("only command[0] expands: %q", got)
 	}
 }

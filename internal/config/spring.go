@@ -24,6 +24,7 @@ const (
 // Spring holds springcode-only settings.
 type Spring struct {
 	SidebarSections []string
+	SidebarLogo     bool // sidebar.logo; false skips the logo section
 	SidebarMinWidth int
 	StatusbarHidden bool
 	ConfigSource    string
@@ -44,7 +45,8 @@ func DefaultSpringPath() string {
 
 func defaultSpring() Spring {
 	return Spring{
-		SidebarSections: []string{"logo", "session", "model", "context", "files"},
+		SidebarSections: []string{"logo", "session", "model", "context", "files", "mcp"},
+		SidebarLogo:     true,
 		SidebarMinWidth: 100,
 		ConfigSource:    SourceBoth,
 	}
@@ -93,6 +95,13 @@ func LoadAll(opts LoadOptions) (*Config, Spring, error) {
 	}
 	cfg, err := loadFiles(cfgFiles)
 	if err != nil {
+		return nil, defaultSpring(), err
+	}
+	ocFiles := oc
+	if src == SourceSpringcode {
+		ocFiles = nil
+	}
+	if err := markMCP(cfg, cfgFiles, ocFiles); err != nil {
 		return nil, defaultSpring(), err
 	}
 	ui, err := mergeFiles(uiFiles)
@@ -179,6 +188,7 @@ func springFromTree(tree map[string]any) (Spring, error) {
 	var raw struct {
 		Sidebar struct {
 			Sections []string `json:"sections"`
+			Logo     *bool    `json:"logo"`
 			MinWidth *int     `json:"minWidth"`
 		} `json:"sidebar"`
 		Statusbar struct {
@@ -190,6 +200,9 @@ func springFromTree(tree map[string]any) (Spring, error) {
 	}
 	if raw.Sidebar.Sections != nil {
 		s.SidebarSections = raw.Sidebar.Sections
+	}
+	if raw.Sidebar.Logo != nil {
+		s.SidebarLogo = *raw.Sidebar.Logo
 	}
 	if raw.Sidebar.MinWidth != nil {
 		s.SidebarMinWidth = *raw.Sidebar.MinWidth

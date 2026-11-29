@@ -14,6 +14,7 @@ import (
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
@@ -24,6 +25,12 @@ type Deps struct {
 	Agent  *agent.Agent
 	Config *config.Config
 	Spring config.Spring
+	// MCP holds the configured MCP servers and their connections; nil in
+	// tests that do not care about them.
+	MCP *mcp.Manager
+	// SpringPath is the global springcode file /mcp and /config write; ""
+	// writes nothing.
+	SpringPath string
 	// StartTracker takes the snapshot baseline. It runs off the UI loop; nil
 	// means no tracker. Messages wait until it has finished.
 	StartTracker func() (*snapshot.Tracker, error)
@@ -79,6 +86,13 @@ type app struct {
 	trackerReady bool // StartTracker finished (or there is none)
 	queued       bool // a message is waiting for the tracker
 
+	collisions map[string]bool // MCP tool names already reported as skipped
+
+	mcpv         *mcpView          // open /mcp box
+	cfgv         *configView       // open /config box
+	pickDefault  bool              // the model picker chooses the default model
+	pendingRules map[string]string // /config permission changes waiting for the turn to end
+
 	// sessionTitle is copied from the agent's session on the UI goroutine
 	// (on load and on each agent event), never read from the session while a
 	// turn may be writing it.
@@ -123,6 +137,11 @@ func (a *app) Init() tea.Cmd {
 			t, err := start()
 			return trackerMsg{tracker: t, err: err}
 		})
+	}
+	if a.deps.MCP != nil {
+		// Each server dials in its own goroutine; StartAll returns at once.
+		a.deps.MCP.StartAll()
+		cmds = append(cmds, a.waitMCP())
 	}
 	if a.deps.Window == 0 && a.deps.Config != nil {
 		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
@@ -241,6 +260,8 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case agentMsg:
 		return a.onAgent(m.ev)
+	case mcpMsg:
+		return a, a.onMCP(m)
 	case exitTimeoutMsg:
 		if a.exitArmed && m.seq == a.exitSeq {
 			a.exitArmed = false
@@ -286,6 +307,10 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.onPermissionKey(m)
 	case a.dlg != nil:
 		return a.onListKey(m)
+	case a.mcpv != nil:
+		return a.onMCPViewKey(m)
+	case a.cfgv != nil:
+		return a.onConfigKey(m)
 	case a.menu != nil:
 		return a.onMenuKey(m)
 	}
@@ -413,6 +438,7 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 			a.cancel = nil
 		}
 		a.applyMode()
+		a.applyPendingRules()
 		a.refresh()
 		return a, a.refreshFiles()
 	case agent.ReasoningEvent:

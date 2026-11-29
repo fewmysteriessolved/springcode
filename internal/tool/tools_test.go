@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/prompts"
 )
 
@@ -213,6 +214,29 @@ func TestDefsMatchPrompts(t *testing.T) {
 	}
 }
 
+type stubTool struct{ name string }
+
+func (s stubTool) Name() string                               { return s.name }
+func (stubTool) Def() provider.ToolDef                        { return provider.ToolDef{} }
+func (stubTool) Permission(json.RawMessage) (string, string)  { return "", "" }
+func (stubTool) Run(Context, json.RawMessage) (Result, error) { return Result{}, nil }
+
+func TestCombineDropsCollisions(t *testing.T) {
+	builtins := []Tool{stubTool{"read"}, stubTool{"edit"}, stubTool{"shell"}}
+	mcpTools := []Tool{stubTool{"github_read"}, stubTool{"read"}, stubTool{"shell"}}
+	r, dropped := Combine(builtins, mcpTools)
+	if len(dropped) != 2 || dropped[0] != "read" || dropped[1] != "shell" {
+		t.Fatalf("dropped = %v", dropped)
+	}
+	defs := r.Defs()
+	if len(defs) != 4 { // read, edit, shell, github_read
+		t.Fatalf("%d defs: %v", len(defs), dropped)
+	}
+	if _, ok := r.Get("github_read"); !ok {
+		t.Fatal("mcp tool missing from registry")
+	}
+}
+
 func TestPermissionTuples(t *testing.T) {
 	r := NewRegistry(Builtins()...)
 	cases := map[string][3]string{
@@ -333,5 +357,26 @@ func TestPreviewDoesNotWrite(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "new.txt")); err == nil {
 		t.Error("write preview created the file")
+	}
+}
+
+// sourcedTool is a stub that reports an MCP server as its source.
+type sourcedTool struct {
+	stubTool
+	src string
+}
+
+func (s sourcedTool) Source() string { return s.src }
+
+func TestRegistrySource(t *testing.T) {
+	r, _ := Combine([]Tool{stubTool{"read"}}, []Tool{sourcedTool{stubTool{"fs_read"}, "fs"}})
+	if got := r.Source("read"); got != "builtin" {
+		t.Errorf("Source(read) = %q", got)
+	}
+	if got := r.Source("fs_read"); got != "fs" {
+		t.Errorf("Source(fs_read) = %q, want fs", got)
+	}
+	if got := len(r.List()); got != 2 {
+		t.Errorf("List has %d tools", got)
 	}
 }

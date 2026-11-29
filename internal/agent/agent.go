@@ -66,9 +66,14 @@ type Agent struct {
 	Rules    permission.Rules
 	Session  *session.Session
 	Dir      string
-	// Plan is plan mode: edit and write are not sent, shell always asks and
-	// the plan line is appended to the system prompt. Set between turns.
+	// Plan is plan mode: edit and write are not sent, shell and every
+	// non-builtin tool always ask and the plan line is appended to the system
+	// prompt. Set between turns.
 	Plan bool
+	// Extra returns tools added to Tools for each request (MCP servers' tools,
+	// which come and go while a turn runs). It must be safe to call from the
+	// agent's goroutine. nil means none.
+	Extra func() []tool.Tool
 }
 
 const interrupted = "[interrupted]"
@@ -92,10 +97,23 @@ func (a *Agent) SystemText() string {
 	return s
 }
 
-// ToolDefs is the tool list actually sent: edit and write are left out in
-// plan mode.
-func (a *Agent) ToolDefs() []provider.ToolDef {
-	defs := a.Tools.Defs()
+// Registry is the tools of the next request: Tools plus Extra. On a name
+// collision the earlier tool wins.
+func (a *Agent) Registry() *tool.Registry {
+	if a.Extra == nil {
+		return a.Tools
+	}
+	r, _ := tool.Combine(a.Tools.List(), a.Extra())
+	return r
+}
+
+// ToolDefs is the tool list the next request sends: edit and write are left
+// out in plan mode.
+func (a *Agent) ToolDefs() []provider.ToolDef { return a.DefsOf(a.Registry()) }
+
+// DefsOf is the tool list sent for registry r.
+func (a *Agent) DefsOf(r *tool.Registry) []provider.ToolDef {
+	defs := r.Defs()
 	if !a.Plan {
 		return defs
 	}
@@ -155,8 +173,9 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		}
 	}
 	system := a.SystemText()
-	defs := a.ToolDefs()
 	for {
+		reg := a.Registry()
+		defs := a.DefsOf(reg)
 		chat := append([]provider.Message(nil), a.Session.Messages...)
 		req := provider.Request{
 			Model:    a.Model,
@@ -227,7 +246,7 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		if cancelled {
 			return a.saveInterrupted(text.String()), true
 		}
-		b := tokens.Measure(system, defs, a.Tools.Source, chat, prompt)
+		b := tokens.Measure(system, defs, reg.Source, chat, prompt)
 		ue := UsageEvent{Breakdown: b, CompletionTokens: completion}
 		if completion == 0 && streamed > 0 {
 			ue.CompletionTokens, ue.Estimated = max(streamed/4, 1), true
@@ -241,7 +260,7 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 			}
 			return nil, false
 		}
-		if intr, err := a.runTools(ctx, out, text.String(), calls); intr || err != nil {
+		if intr, err := a.runTools(ctx, out, reg, text.String(), calls); intr || err != nil {
 			return err, intr
 		}
 	}
@@ -259,7 +278,7 @@ func (a *Agent) saveInterrupted(partial string) error {
 // runTools executes calls in order. The assistant message and the tool
 // results are saved together afterwards, keeping only calls that got a
 // result, so the stored history is always valid for the next request.
-func (a *Agent) runTools(ctx context.Context, out chan<- Event, text string, calls []provider.ToolCall) (bool, error) {
+func (a *Agent) runTools(ctx context.Context, out chan<- Event, reg *tool.Registry, text string, calls []provider.ToolCall) (bool, error) {
 	var ran []provider.ToolCall
 	var results []provider.Message
 	stopped := false
@@ -268,7 +287,7 @@ func (a *Agent) runTools(ctx context.Context, out chan<- Event, text string, cal
 			stopped = true
 			break
 		}
-		content, ok := a.runOne(ctx, out, c)
+		content, ok := a.runOne(ctx, out, reg, c)
 		if !ok {
 			stopped = true
 			break
@@ -292,7 +311,7 @@ func (a *Agent) runTools(ctx context.Context, out chan<- Event, text string, cal
 
 // runOne handles permission and execution of one call. It returns the
 // content for the tool message, or false if the turn was cancelled first.
-func (a *Agent) runOne(ctx context.Context, out chan<- Event, c provider.ToolCall) (string, bool) {
+func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry, c provider.ToolCall) (string, bool) {
 	if !a.emit(ctx, out, ToolStartEvent{ID: c.ID, Name: c.Name, Args: c.Args}) {
 		return "", false
 	}
@@ -302,7 +321,7 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, c provider.ToolCal
 		}
 		return content, true
 	}
-	t, ok := a.Tools.Get(c.Name)
+	t, ok := reg.Get(c.Name)
 	if !ok {
 		msg := "unknown tool: " + c.Name
 		return finish(tool.Result{Output: msg}, nil, msg)
@@ -317,7 +336,10 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, c provider.ToolCal
 	}
 	action, resource := t.Permission(args)
 	decision := a.Rules.Decide(action, resource)
-	if a.Plan && action == "shell" && decision == permission.Allow {
+	// In plan mode shell and MCP tools always ask, whatever the rules or an
+	// earlier "always" say: either can change files or outside state.
+	_, external := t.(tool.Sourcer) // MCP tools; checked by type, not by the source string
+	if a.Plan && decision == permission.Allow && (action == "shell" || external) {
 		decision = permission.Ask
 	}
 	switch decision {
@@ -346,7 +368,7 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, c provider.ToolCal
 	res, err := t.Run(tool.Context{Dir: a.Dir, Ctx: ctx}, args)
 	content := tool.Cap(res.Output)
 	if err != nil {
-		content = "error: " + err.Error()
+		content = tool.Cap("error: " + err.Error())
 	}
 	return finish(res, err, content)
 }
