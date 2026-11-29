@@ -157,3 +157,27 @@ Each phase can be used on its own. The design covers all of them; planning start
   - The mode pill shows `PLAN` in sienna or `BUILD` in orange.
 - **Why:** this gives parity with opencode's command and mode flow, and removing tools in PLAN saves tokens.
 - **Alternative rejected:** keeping `edit`/`write` visible in PLAN and denying them only at call time. Rejected because it wastes tokens and invites failed calls.
+
+## Addendum (2026-11-29): tidy chat (owner approved)
+
+**Problem:** long agent runs fill the chat with one row per read/grep and one `thought …` line per request. The reasoning text can't be seen at all.
+
+**Collapsible thinking:** each model request's `thought …` footer becomes a collapsible row, `▸ thought 1m53s · 4.8k tok · 42.7 tok/s`.
+- Expanding it shows that request's reasoning text, dim and indented.
+- The reasoning is kept in UI memory only. It is never written to the session and never sent to the model.
+- Durations of 60s or more are shown as `1m53s`. Token counts of 1000 or more use `tokens.Fmt`.
+
+**Tool grouping:** consecutive read-only tool calls (`read`, `list`, `glob`, `grep`, plus MCP tools) collapse into one row, `▸ read 4 · grep 1 · util.go, save.go, …`.
+- They count as consecutive when no assistant text and no `edit`/`write`/`shell` call comes between them.
+- `edit`, `write` and `shell` keep their own rows and their diffs.
+- Paths in tool titles are shown relative to the project directory.
+- There is one blank line between rows.
+
+**Navigation:**
+- alt+↑ and alt+↓ move a `›` cursor over the collapsible rows.
+- enter or space toggles the row under the cursor.
+- `/expand` opens every row and `/collapse` closes every row.
+
+**Alternatives rejected:**
+- Hiding tool rows entirely, because you lose oversight.
+- Grouping edits too, because changes must stay visible.

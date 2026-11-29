@@ -60,6 +60,8 @@ func commandList() []command {
 			Run:     (*app).statusLine,
 			RunArgs: func(a *app, args string) tea.Cmd { return a.statusLineArgs(args) }},
 		{Name: "copy", Desc: "copy the last answer", Run: (*app).copyLast},
+		{Name: "expand", Desc: "open all thinking and tool groups", Key: "alt+↑↓ enter", Run: func(a *app) tea.Cmd { a.chat.SetOpen(true); a.refresh(); return nil }},
+		{Name: "collapse", Desc: "close them", Run: func(a *app) tea.Cmd { a.chat.SetOpen(false); a.refresh(); return nil }},
 		{Name: "help", Desc: "show keys and commands", Run: func(a *app) tea.Cmd { a.note(helpText()); return nil }},
 		{Name: "exit", Aliases: []string{"quit"}, Desc: "quit springcode", Key: "ctrl+c", Run: (*app).quit},
 	}

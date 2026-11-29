@@ -419,7 +419,7 @@ func (a *app) showSession() {
 		return
 	}
 	a.syncTitle()
-	a.chat = chat{items: itemsFromMessages(ag.Session.Messages)}
+	a.chat.reset(itemsFromMessages(ag.Session.Messages))
 	a.usage = a.estimateUsage()
 	a.follow = true
 }
@@ -460,7 +460,9 @@ func itemsFromMessages(msgs []provider.Message) []*item {
 			if name == "" {
 				name = "tool"
 			}
-			out = append(out, &item{kind: itemTool, id: m.ToolCallID, name: name})
+			c := chat{items: out}
+			c.addTool(&item{kind: itemTool, id: m.ToolCallID, name: name})
+			out = c.items
 		}
 	}
 	return out
