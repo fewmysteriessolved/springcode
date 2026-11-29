@@ -33,3 +33,4 @@ Read this first when resuming in a new session.
 - Logo, session section, warm palette: done (bff2e9e)
 - springcode.jsonc + configSource: done (2b7db0c)
 - MCP servers, /mcp, /config, logo toggle, sidebar dividers: merged to main (2430f02)
+- Chat tidy (collapsible thinking, grouped tool rows, row cursor): merged to main (c499cbf), on top of qwen's /statusline, mouse scrolling and esc-interrupt
