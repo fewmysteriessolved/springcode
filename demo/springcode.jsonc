@@ -1,0 +1,13 @@
+// Config for the README demo: one provider, served by demo/mockmodel.
+{
+  "model": "local/qwen3-coder",
+  "provider": {
+    "local": {
+      "name": "LM Studio",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "http://127.0.0.1:7357/v1", "apiKey": "demo" },
+      "models": { "qwen3-coder": { "limit": { "context": 32768 } } }
+    }
+  },
+  "sidebar": { "logo": true }
+}

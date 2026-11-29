@@ -13,6 +13,8 @@ springcode is a terminal coding agent. You type a task, and the model reads your
 code, edits files and runs commands, asking you before it changes anything. The
 command is `spring`.
 
+![springcode fixing a failing test](docs/demo.gif)
+
 springcode is a Go rewrite of [opencode](https://github.com/sst/opencode) (MIT),
 with a [Charm](https://charm.land) (Bubble Tea) interface. It is built to waste
 none of your model's context. The sidebar shows exactly how many tokens the
