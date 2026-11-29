@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -112,5 +113,70 @@ func TestCtrlCCancelsTurnThenQuits(t *testing.T) {
 	_, quit = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
 	if !isQuit(quit) {
 		t.Fatal("second idle ctrl+c did not quit")
+	}
+}
+
+// fillChat makes the transcript taller than the viewport.
+func fillChat(a *app, n int) {
+	for i := 0; i < n; i++ {
+		a.chat.items = append(a.chat.items, &item{kind: itemNote, text: fmt.Sprintf("line %d", i)})
+	}
+	a.refresh()
+}
+
+func TestMouseWheelScrollsChat(t *testing.T) {
+	m := newTestApp(nil)
+	a := m.(*app)
+	fillChat(a, 40)
+	if !a.view.AtBottom() || !a.follow {
+		t.Fatal("chat should start pinned to the bottom")
+	}
+
+	// Wheel up scrolls away from the bottom and stops following.
+	m, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp})
+	a = m.(*app)
+	if a.view.AtBottom() {
+		t.Fatal("wheel up did not scroll")
+	}
+	if a.follow {
+		t.Error("still following after scrolling up")
+	}
+
+	// New streamed output (what onAgent does) must not yank the view back.
+	a.chat.items = append(a.chat.items, &item{kind: itemNote, text: "new line"})
+	a.refresh()
+	if a.view.AtBottom() || a.follow {
+		t.Fatal("output scrolled the user back down while reading history")
+	}
+
+	// Wheeling back to the bottom resumes following.
+	for i := 0; !a.view.AtBottom(); i++ {
+		m, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+		a = m.(*app)
+		if i > 100 {
+			t.Fatal("never reached the bottom")
+		}
+	}
+	if !a.follow {
+		t.Error("not following after wheeling back to the bottom")
+	}
+
+	// Wheel down at the bottom is a no-op.
+	m, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelDown})
+	a = m.(*app)
+	if !a.view.AtBottom() || !a.follow {
+		t.Error("wheel down at the bottom moved the view")
+	}
+}
+
+func TestMouseIgnoredWhileDialogOpen(t *testing.T) {
+	m := newTestApp(nil)
+	a := m.(*app)
+	fillChat(a, 40)
+	a.dlg = &listDialog{kind: dlgModels} // any open box owns the screen
+	m, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonWheelUp})
+	a = m.(*app)
+	if !a.view.AtBottom() || !a.follow {
+		t.Error("mouse scrolled the chat while a dialog was open")
 	}
 }

@@ -276,10 +276,25 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.spin, cmd = a.spin.Update(m)
 		a.refresh()
 		return a, cmd
+	case tea.MouseMsg:
+		return a.onMouse(m)
 	case tea.KeyMsg:
 		return a.onKey(m)
 	}
 	return a.updateInput(msg)
+}
+
+// onMouse scrolls the transcript with the mouse wheel. The viewport handles
+// the event itself; follow is dropped when it leaves the bottom so new output
+// does not yank the view back down, and restored once it reaches the bottom.
+func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.menu != nil {
+		return a, nil // an open box owns the screen; the chat is not visible
+	}
+	var cmd tea.Cmd
+	a.view, cmd = a.view.Update(m)
+	a.follow = a.view.AtBottom() // same rule as pgup/pgdown
+	return a, cmd
 }
 
 func (a *app) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
