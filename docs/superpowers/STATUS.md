@@ -22,7 +22,7 @@ Read this first when resuming in a new session.
 | 3 Tokens | done (92f8ba2) |
 | 4 Tools + permissions | done (03c81ef) |
 | 5 Snapshot | done (58fbed2) |
-| 6 Sessions | not started |
+| 6 Sessions | done (60e79eb) |
 | 7 Agent loop | not started |
 | 8 UI shell | not started |
 | 9 Sidebar + status bar | not started |
