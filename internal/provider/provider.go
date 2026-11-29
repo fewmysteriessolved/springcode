@@ -45,6 +45,9 @@ const (
 	ToolCallDone
 	Usage
 	Done
+	// ReasoningDelta is streamed thinking (reasoning_content or reasoning),
+	// in Event.Text. It is never part of the answer.
+	ReasoningDelta
 )
 
 type Event struct {

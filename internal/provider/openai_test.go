@@ -190,3 +190,29 @@ func TestStreamCancel(t *testing.T) {
 	cancel()
 	collect(t, ch) // must close within 2s
 }
+
+func TestStreamReasoning(t *testing.T) {
+	m := testutil.NewMock(t, []string{
+		`{"choices":[{"delta":{"reasoning_content":"think "}}]}`,
+		`{"choices":[{"delta":{"reasoning":"more"}}]}`,
+		delta("ok"),
+		`{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+		"[DONE]",
+	})
+	ch, err := NewOpenAI(m.URL, "k", nil).Stream(context.Background(), Request{Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reasoning, text string
+	for _, e := range collect(t, ch) {
+		switch e.Kind {
+		case ReasoningDelta:
+			reasoning += e.Text
+		case TextDelta:
+			text += e.Text
+		}
+	}
+	if reasoning != "think more" || text != "ok" {
+		t.Fatalf("reasoning=%q text=%q", reasoning, text)
+	}
+}

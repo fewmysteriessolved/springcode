@@ -554,3 +554,57 @@ func TestNoHiddenTokensPlan(t *testing.T) {
 		t.Errorf("plan estimate %d not below build %d", est, build)
 	}
 }
+
+func TestReasoningNotStored(t *testing.T) {
+	r := `{"choices":[{"delta":{"reasoning_content":"SECRETTHOUGHT"}}]}`
+	m := testutil.NewMock(t,
+		[]string{r, delta("one"), finish, usage(50), "[DONE]"},
+		[]string{delta("two"), finish, usage(60), "[DONE]"},
+	)
+	a, _ := newAgent(t, m, nil)
+	evs := drain(t, run(context.Background(), a, "q1"))
+	var got string
+	for _, e := range evs {
+		if re, ok := e.(ReasoningEvent); ok {
+			got += re.Text
+		}
+	}
+	if got != "SECRETTHOUGHT" {
+		t.Fatalf("reasoning events = %q", got)
+	}
+	drain(t, run(context.Background(), a, "q2"))
+	for _, msg := range a.Session.Messages {
+		if strings.Contains(msg.Content, "SECRETTHOUGHT") {
+			t.Fatalf("reasoning stored: %+v", msg)
+		}
+	}
+	if strings.Contains(string(m.Requests()[1]), "SECRETTHOUGHT") {
+		t.Fatal("reasoning sent back to the model")
+	}
+}
+
+func lastUsage(evs []Event) *UsageEvent {
+	var u *UsageEvent
+	for _, e := range evs {
+		if ue, ok := e.(UsageEvent); ok {
+			u = &ue
+		}
+	}
+	return u
+}
+
+func TestUsageCarriesCompletion(t *testing.T) {
+	m := testutil.NewMock(t, []string{delta("x"), finish, usage(100), "[DONE]"})
+	a, _ := newAgent(t, m, nil)
+	u := lastUsage(drain(t, run(context.Background(), a, "hi")))
+	if u == nil || u.CompletionTokens != 5 || u.Estimated {
+		t.Fatalf("usage = %+v", u)
+	}
+	// No server usage: estimated from streamed bytes / 4.
+	m = testutil.NewMock(t, []string{delta("abcdefgh"), delta("abcdefgh"), finish, "[DONE]"})
+	a, _ = newAgent(t, m, nil)
+	u = lastUsage(drain(t, run(context.Background(), a, "hi")))
+	if u == nil || u.CompletionTokens != 4 || !u.Estimated {
+		t.Fatalf("estimated usage = %+v", u)
+	}
+}

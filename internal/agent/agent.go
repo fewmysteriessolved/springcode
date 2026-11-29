@@ -37,7 +37,17 @@ type PermissionEvent struct {
 	Reply                chan<- bool
 }
 
-type UsageEvent struct{ Breakdown tokens.Breakdown }
+// ReasoningEvent is streamed thinking. It is only for display timing: it is
+// not stored in the session and not sent back to the model.
+type ReasoningEvent struct{ Text string }
+
+// UsageEvent ends one model request. CompletionTokens is the server's count,
+// or an estimate (streamed bytes / 4) when Estimated is set.
+type UsageEvent struct {
+	Breakdown        tokens.Breakdown
+	CompletionTokens int
+	Estimated        bool
+}
 
 // TurnDoneEvent is always the last event of a Run.
 type TurnDoneEvent struct {
@@ -158,7 +168,7 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		}
 		var text strings.Builder
 		var calls []provider.ToolCall
-		prompt, cancelled := 0, false
+		prompt, completion, streamed, cancelled := 0, 0, 0, false
 	stream:
 		for {
 			select {
@@ -171,16 +181,25 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 					break stream
 				}
 				switch ev.Kind {
+				case provider.ReasoningDelta:
+					streamed += len(ev.Text)
+					if !a.emit(ctx, out, ReasoningEvent{Text: ev.Text}) {
+						cancelled = true
+						break stream
+					}
 				case provider.TextDelta:
 					text.WriteString(ev.Text)
+					streamed += len(ev.Text)
 					if !a.emit(ctx, out, TextEvent{Text: ev.Text}) {
 						cancelled = true
 						break stream
 					}
 				case provider.ToolCallDone:
 					calls = append(calls, ev.Call)
+					streamed += len(ev.Call.Args)
 				case provider.Usage:
 					prompt = ev.PromptTokens
+					completion = ev.CompletionTokens
 				case provider.Done:
 					if ev.Err != nil {
 						if text.Len() == 0 {
@@ -200,7 +219,11 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 			return a.saveInterrupted(text.String()), true
 		}
 		b := tokens.Measure(system, defs, a.Tools.Source, chat, prompt)
-		if !a.emit(ctx, out, UsageEvent{Breakdown: b}) {
+		ue := UsageEvent{Breakdown: b, CompletionTokens: completion}
+		if completion == 0 && streamed > 0 {
+			ue.CompletionTokens, ue.Estimated = max(streamed/4, 1), true
+		}
+		if !a.emit(ctx, out, ue) {
 			return a.saveInterrupted(text.String()), true
 		}
 		if len(calls) == 0 {

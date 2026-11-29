@@ -130,6 +130,8 @@ type chunk struct {
 	Choices []struct {
 		Delta struct {
 			Content   string         `json:"content"`
+			Reasoning string         `json:"reasoning_content"`
+			Think     string         `json:"reasoning"`
 			ToolCalls []wireToolCall `json:"tool_calls"`
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
@@ -176,6 +178,13 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 			return fmt.Errorf("bad stream chunk: %w", err)
 		}
 		for _, ch := range c.Choices {
+			r := ch.Delta.Reasoning
+			if r == "" {
+				r = ch.Delta.Think
+			}
+			if r != "" && !send(Event{Kind: ReasoningDelta, Text: r}) {
+				return nil
+			}
 			if ch.Delta.Content != "" && !send(Event{Kind: TextDelta, Text: ch.Delta.Content}) {
 				return nil
 			}
