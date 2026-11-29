@@ -327,7 +327,7 @@ func itemsFromMessages(msgs []provider.Message) []*item {
 				names[c.ID] = c.Name
 			}
 			if strings.TrimSpace(m.Content) != "" {
-				out = append(out, &item{kind: itemAssistant, text: m.Content})
+				out = append(out, &item{kind: itemAssistant, text: m.Content, final: true})
 			}
 		case provider.ToolRole:
 			name := names[m.ToolCallID]

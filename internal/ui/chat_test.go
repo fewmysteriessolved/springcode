@@ -76,3 +76,50 @@ func TestChatUserAndAssistant(t *testing.T) {
 		t.Errorf("unexpected view:\n%s", out)
 	}
 }
+
+func TestStreamingDoesNotRerenderMarkdown(t *testing.T) {
+	calls := 0
+	old := renderMarkdown
+	renderMarkdown = func(text string, width int) (string, error) { calls++; return old(text, width) }
+	defer func() { renderMarkdown = old }()
+
+	c := &chat{}
+	for i := 0; i < 1000; i++ {
+		c.Apply(agent.TextEvent{Text: "word **bold** `code` "})
+		c.View(80) // what refresh does after every delta
+	}
+	if calls != 0 {
+		t.Fatalf("glamour ran %d times while streaming, want 0", calls)
+	}
+	c.Apply(agent.ToolStartEvent{ID: "1", Name: "read"}) // the text segment is complete
+	c.View(80)
+	c.View(80)
+	if calls != 1 {
+		t.Fatalf("glamour ran %d times after completion, want 1 (cached)", calls)
+	}
+	c.View(60) // width change re-renders
+	if calls != 2 {
+		t.Fatalf("glamour calls = %d after width change, want 2", calls)
+	}
+	c.Apply(agent.TextEvent{Text: "tail"})
+	c.Apply(agent.TurnDoneEvent{})
+	c.View(60)
+	if calls != 3 {
+		t.Fatalf("second segment: glamour calls = %d, want 3", calls)
+	}
+	if out := plain(c.View(80)); !strings.Contains(out, "bold") || !strings.Contains(out, "tail") {
+		t.Errorf("rendered text missing:\n%s", out)
+	}
+}
+
+func BenchmarkStreamDelta(b *testing.B) {
+	c := &chat{}
+	for i := 0; i < 2000; i++ {
+		c.Apply(agent.TextEvent{Text: "some streamed words with **markdown** "})
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		c.Apply(agent.TextEvent{Text: "more "})
+		c.View(80)
+	}
+}

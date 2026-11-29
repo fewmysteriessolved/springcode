@@ -31,6 +31,7 @@ type item struct {
 	err      error
 	diff     string
 	expanded bool
+	final    bool // assistant text is complete: render markdown, once per width
 
 	// markdown render cache for assistant items
 	cacheWidth int
@@ -51,12 +52,13 @@ func (c *chat) AddUser(text string) {
 func (c *chat) Apply(ev agent.Event) {
 	switch e := ev.(type) {
 	case agent.TextEvent:
-		if n := len(c.items); n > 0 && c.items[n-1].kind == itemAssistant {
+		if n := len(c.items); n > 0 && c.items[n-1].kind == itemAssistant && !c.items[n-1].final {
 			c.items[n-1].text += e.Text
 			return
 		}
 		c.items = append(c.items, &item{kind: itemAssistant, text: e.Text})
 	case agent.ToolStartEvent:
+		c.finishAssistant()
 		c.items = append(c.items, &item{kind: itemTool, id: e.ID, name: e.Name, running: true})
 	case agent.ToolEndEvent:
 		for i := len(c.items) - 1; i >= 0; i-- {
@@ -70,12 +72,21 @@ func (c *chat) Apply(ev agent.Event) {
 			}
 		}
 	case agent.TurnDoneEvent:
+		c.finishAssistant()
 		switch {
 		case e.Interrupted:
 			c.items = append(c.items, &item{kind: itemNote, text: "[interrupted]"})
 		case e.Err != nil:
 			c.items = append(c.items, &item{kind: itemNote, text: "✗ " + e.Err.Error()})
 		}
+	}
+}
+
+// finishAssistant marks the trailing assistant text complete, so it is
+// rendered as markdown (once) instead of as plain streaming text.
+func (c *chat) finishAssistant() {
+	if n := len(c.items); n > 0 && c.items[n-1].kind == itemAssistant {
+		c.items[n-1].final = true
 	}
 }
 
@@ -153,20 +164,32 @@ func styleDiffLine(l string) string {
 	return l
 }
 
-// markdown renders the assistant text with glamour, falling back to plain
-// wrapped text if rendering fails. The result is cached per width and text.
+// renderMarkdown renders text with glamour. A variable so tests can count calls.
+var renderMarkdown = func(text string, width int) (string, error) {
+	r, err := glamour.NewTermRenderer(glamour.WithStandardStyle("dark"), glamour.WithWordWrap(width))
+	if err != nil {
+		return "", err
+	}
+	return r.Render(text)
+}
+
+// markdown renders the assistant text. While it is still streaming it is
+// plain wrapped text (glamour re-parses everything, which would make a long
+// answer quadratic). Once final it is rendered with glamour, falling back to
+// plain text on failure, and cached per width and text.
 func (it *item) markdown(width int) string {
 	if width < 10 {
 		width = 10
+	}
+	if !it.final {
+		return wrap(it.text, width)
 	}
 	if it.cacheOut != "" && it.cacheWidth == width && it.cacheText == it.text {
 		return it.cacheOut
 	}
 	out := wrap(it.text, width)
-	if r, err := glamour.NewTermRenderer(glamour.WithStandardStyle("dark"), glamour.WithWordWrap(width)); err == nil {
-		if md, err := r.Render(it.text); err == nil {
-			out = strings.Trim(md, "\n")
-		}
+	if md, err := renderMarkdown(it.text, width); err == nil {
+		out = strings.Trim(md, "\n")
 	}
 	it.cacheWidth, it.cacheText, it.cacheOut = width, it.text, out
 	return out
