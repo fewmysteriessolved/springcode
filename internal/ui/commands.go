@@ -139,11 +139,24 @@ func (a *app) quit() tea.Cmd {
 	if a.cancel != nil {
 		a.cancel()
 	}
-	if a.deps.Runner != nil {
-		a.deps.Runner.Close() // cancels every sub-agent and waits for it
+	if r := a.deps.Runner; r != nil {
+		// Close cancels every sub-agent and waits for it: off the loop, and
+		// not forever if a tool ignores its cancellation.
+		return tea.Sequence(func() tea.Msg {
+			done := make(chan struct{})
+			go func() { r.Close(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(quitWait):
+			}
+			return nil
+		}, tea.Quit)
 	}
 	return tea.Quit
 }
+
+// quitWait bounds how long quitting waits for the sub-agents to stop.
+const quitWait = 3 * time.Second
 
 // newSession starts a fresh session in the same directory.
 func (a *app) newSession() tea.Cmd {
@@ -152,7 +165,7 @@ func (a *app) newSession() tea.Cmd {
 		return nil
 	}
 	ag := a.deps.Agent
-	if ag == nil {
+	if ag == nil || a.subsBusy() {
 		return nil
 	}
 	sess, err := a.deps.Store.New(ag.Dir, a.modelRef)
@@ -160,6 +173,7 @@ func (a *app) newSession() tea.Cmd {
 		a.note("✗ " + err.Error())
 		return nil
 	}
+	a.leaveSession()
 	ag.Session = sess
 	a.showSession()
 	a.refresh()

@@ -121,6 +121,10 @@ type app struct {
 	atOff       string            // input text for which esc closed the @ picker
 	atSel       int               // selected row of the @ picker
 	spinning    bool              // a spinner tick chain is running
+	stopped     bool              // the user stopped work: no auto-turn until the next message
+	lastKey     time.Time         // last key typed into the input; zero after a send
+	armTicking  bool              // an arming timer for an unarmed prompt is pending
+	armSeq      int               // counts arming timers, so a stale one is ignored
 
 	// sessionTitle is copied from the agent's session on the UI goroutine
 	// (on load and on each agent event), never read from the session while a
@@ -278,7 +282,18 @@ func (a *app) View() string {
 	return body
 }
 
+// Update handles one message. A prompt shown unarmed gets its arming timer
+// here, whichever message showed it.
 func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m, ok := msg.(armMsg); ok {
+		a.onArm(m)
+		return a, a.armTimer()
+	}
+	_, cmd := a.update(msg)
+	return a, tea.Batch(cmd, a.armTimer())
+}
+
+func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
@@ -300,8 +315,15 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if a.queued {
 			a.queued = false
+			a.autoPending = false // the queued turn takes the results
 			_, c := a.submit()
 			cmds = append(cmds, c)
+		}
+		if a.autoPending && !a.running {
+			a.autoPending = false
+			if !a.stopped {
+				cmds = append(cmds, a.startTurn(""))
+			}
 		}
 		return a, tea.Batch(cmds...)
 	case filesMsg:
@@ -380,7 +402,7 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.layout()
 	}
 	switch {
-	case a.perm != nil:
+	case a.perm != nil && a.perm.armed:
 		return a.onPermissionKey(m)
 	case a.dlg != nil:
 		return a.onListKey(m)
@@ -398,7 +420,7 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, cmd
 		}
 	}
-	if defs, open := a.atMatches(); open {
+	if defs, open := a.atMatches(); open && len(defs) > 0 {
 		if cmd, handled := a.onAtKey(m, defs); handled {
 			return a, cmd
 		}
@@ -424,7 +446,7 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		// Esc interrupts the turn: thinking and tool processing stop at once.
 		if a.running && !a.cancelled {
-			a.cancelled = true
+			a.cancelled, a.stopped = true, true
 			a.cancel()
 			return a, nil
 		}
@@ -448,7 +470,7 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if a.running && !a.cancelled {
-			a.cancelled = true
+			a.cancelled, a.stopped = true, true
 			a.cancel()
 			return a, nil
 		}
@@ -478,6 +500,7 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.submit()
 	}
 	before := a.input.Value()
+	a.lastKey = a.now()
 	_, cmd := a.updateInput(m)
 	if v := a.input.Value(); v != before {
 		a.slashSel, a.atSel = 0, 0
@@ -531,6 +554,7 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 	}
 	a.input.Reset()
 	a.slashOff, a.slashSel = "", 0
+	a.lastKey, a.stopped = time.Time{}, false // sent: typing is over, auto-turns may run again
 	return a, a.startTurn(text)
 }
 
@@ -586,8 +610,9 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 	case agent.TurnDoneEvent:
 		a.speed.active = false
 		a.chat.Apply(e)
-		auto := a.autoPending && !a.cancelled && e.Err == nil
+		auto := a.autoPending && !a.cancelled && !a.stopped && e.Err == nil
 		a.autoPending = false
+		a.subCalls = nil // a call cancelled before its end never gets a row
 		a.running, a.cancelled = false, false
 		if a.cancel != nil {
 			a.cancel()

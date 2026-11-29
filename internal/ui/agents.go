@@ -131,7 +131,11 @@ func (s *subAgent) rowParts(now time.Time) []string {
 	if s.desc != "" {
 		parts = append(parts, s.desc)
 	}
-	return append(parts, itoa(s.calls)+" calls", tokens.Fmt(s.tokens)+" tok", fmtAge(s.duration(now)))
+	calls := itoa(s.calls) + " calls"
+	if s.calls == 1 {
+		calls = "1 call"
+	}
+	return append(parts, calls, tokens.Fmt(s.tokens)+" tok", fmtAge(s.duration(now)))
 }
 
 // renderAgent is "◆ muse · fix typo · 4 calls · 3.1k tok · 12s · done";
@@ -237,12 +241,14 @@ func (a *app) onSub(e agent.SubEvent) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, a.startSpin())
 		}
 	case agent.SubDoneEvent:
-		if ev.FromModel {
-			if a.running {
-				a.autoPending = true // the turn's end starts it
-			} else {
-				cmds = append(cmds, a.startTurn(""))
-			}
+		switch {
+		case !ev.FromModel, a.stopped:
+			// @ launches never start a turn, and after the user stopped
+			// work the result waits for the next message.
+		case a.running, a.queued, !a.trackerReady:
+			a.autoPending = true // the turn's end (or the snapshot) starts it
+		default:
+			cmds = append(cmds, a.startTurn(""))
 		}
 	case agent.PermissionEvent:
 		if s.finished() {
@@ -437,7 +443,7 @@ func (a *app) launchAt(text string) {
 		return
 	}
 	a.input.Reset()
-	a.atOff, a.atSel = "", 0
+	a.atOff, a.atSel, a.lastKey = "", 0, time.Time{}
 	s := a.sub(id, name)
 	s.fromModel, s.desc = false, describe(rest)
 	s.chat.items = append(s.chat.items, &item{kind: itemUser, text: rest})
@@ -457,8 +463,40 @@ func (a *app) cancelModelSubs() bool {
 	}
 	if found {
 		a.deps.Runner.CancelFromModel()
+		a.stopped = true
 	}
 	return found
+}
+
+// subsBusy notes and reports true while sub-agents work: the session must
+// not change under them.
+func (a *app) subsBusy() bool {
+	n := 0
+	for _, s := range a.subOrder {
+		if !s.finished() {
+			n++
+		}
+	}
+	if n == 0 {
+		return false
+	}
+	a.note(fmt.Sprintf("%d sub-agents still running — wait, or press esc to cancel them", n))
+	return true
+}
+
+// leaveSession ends the sub-agents' part in the current session before
+// another replaces it: results not yet sent are added to its history, so
+// the file stays complete, and the rows are forgotten.
+func (a *app) leaveSession() {
+	if r, ag := a.deps.Runner, a.deps.Agent; r != nil && ag != nil && ag.Session != nil {
+		for _, m := range r.TakeResults() {
+			if err := ag.Session.Append(m); err != nil {
+				a.note("✗ " + oneLine(err.Error()))
+				break
+			}
+		}
+	}
+	a.subs, a.subOrder, a.subCalls, a.autoPending = nil, nil, nil, false
 }
 
 // subsWorking reports whether a sub-agent is queued, waiting or running.
@@ -483,10 +521,14 @@ func (a *app) panelAgents() []panel.SubAgent {
 // ---- primary agents (Tab) ----
 
 // modes is the Tab cycle: BUILD, PLAN, then each primary agent that is not
-// hidden.
+// hidden. Agents named build or plan (opencode's built-ins, often
+// configured) are left out: the built-in modes already have those pills.
 func (a *app) modes() []string {
 	out := []string{modeBuild, modePlan}
 	for _, d := range a.deps.Agents {
+		if n := strings.ToLower(d.Name); n == "build" || n == "plan" {
+			continue
+		}
 		if d.IsPrimary() && !d.Hidden {
 			out = append(out, d.Name)
 		}
@@ -521,6 +563,7 @@ func (a *app) enterAgent(d agents.Def) tea.Cmd {
 	ag := a.deps.Agent
 	a.base = baseAgent{tools: ag.Tools, extra: ag.Extra, rules: ag.Rules, prompt: ag.Prompt,
 		prov: ag.Provider, model: ag.Model, ref: a.modelRef, window: a.deps.Window}
+	a.syncRunnerBase()
 	ag.Prompt = d.Prompt
 	ag.Rules = ag.Rules.With(d.Permission)
 	a.filterAgentTools(d)
@@ -556,6 +599,18 @@ func (a *app) leaveAgent() {
 	}
 	a.agentRef = ""
 	a.base = baseAgent{}
+	if r := a.deps.Runner; r != nil {
+		r.SetBase(nil)
+	}
+}
+
+// syncRunnerBase hands the base setup to the Runner while a primary agent
+// runs the main chat: sub-agents start from BUILD's tools and rules, never
+// from the primary agent's.
+func (a *app) syncRunnerBase() {
+	if r := a.deps.Runner; r != nil {
+		r.SetBase(&agent.Base{Tools: a.base.tools, Extra: a.base.extra, Rules: a.base.rules})
+	}
 }
 
 // setRule changes a permission rule for the main agent and, while a primary

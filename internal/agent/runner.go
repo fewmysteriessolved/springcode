@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/fewmysteriessolved/springcode/internal/agents"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
@@ -80,6 +81,7 @@ type Runner struct {
 	idle     chan struct{} // closed while nothing runs or waits
 	isIdle   bool
 	closed   bool
+	base     *Base // set while the parent runs a primary agent's setup
 
 	evMu     sync.Mutex
 	evQueue  []SubEvent
@@ -177,20 +179,25 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 	if err != nil {
 		return "", err
 	}
+	tools, extra, rules := p.Tools, p.Extra, p.Rules
+	r.mu.Lock()
+	if b := r.base; b != nil {
+		tools, extra, rules = b.Tools, b.Extra, b.Rules
+	}
+	r.mu.Unlock()
 	allowed := toolFilter(d.Tools)
 	ag := &Agent{
 		Provider: prov,
 		Model:    model,
-		Tools:    tool.NewRegistry(filterTools(p.Tools.List(), allowed)...),
-		Rules:    p.Rules.With(d.Permission),
+		Tools:    tool.NewRegistry(filterTools(tools.List(), allowed)...),
+		Rules:    rules.With(d.Permission),
 		Session:  sess,
 		Dir:      p.Dir,
 		Plan:     p.Plan,
 		Prompt:   d.Prompt,
 		Steps:    d.Steps,
 	}
-	if p.Extra != nil {
-		extra := p.Extra
+	if extra != nil {
 		ag.Extra = func() []tool.Tool { return filterTools(extra(), allowed) }
 	}
 	c := &child{id: sess.Meta.ID, def: d, ag: ag, base: context.WithoutCancel(ctx), fromModel: fromModel, next: prompt}
@@ -204,6 +211,22 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 	r.children[c.id] = c
 	r.schedule(c)
 	return c.id, nil
+}
+
+// Base is the main agent's own setup (BUILD): the tools, MCP tools and
+// rules sub-agents start from, whatever primary agent runs the main chat.
+type Base struct {
+	Tools *tool.Registry
+	Extra func() []tool.Tool
+	Rules permission.Rules
+}
+
+// SetBase makes sub-agents started from now on use b instead of the
+// parent's current tools, Extra and rules; nil means the parent's.
+func (r *Runner) SetBase(b *Base) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.base = b
 }
 
 var errClosed = errors.New("sub-agents are shut down")

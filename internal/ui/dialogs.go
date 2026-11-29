@@ -5,6 +5,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
@@ -27,6 +28,46 @@ type permDialog struct {
 	ev         agent.PermissionEvent
 	sub, agent string   // sub-agent ID and name; "" for the main agent
 	load       *LoadAsk // set for a load prompt
+	// armed is false while the user is still typing: keys go to the input
+	// until it is empty and armDelay has passed since the last key.
+	armed bool
+}
+
+// armDelay is how long the input must rest before a prompt takes keys.
+const armDelay = 500 * time.Millisecond
+
+// armMsg re-checks whether the open prompt can be armed.
+type armMsg struct{ seq int }
+
+// typingIdle reports whether the user is not typing: the input is empty
+// and armDelay has passed since the last key.
+func (a *app) typingIdle() bool {
+	return a.input.Value() == "" && (a.lastKey.IsZero() || a.now().Sub(a.lastKey) >= armDelay)
+}
+
+// armTimer starts the arming check for an unarmed prompt, unless one is
+// pending.
+func (a *app) armTimer() tea.Cmd {
+	if a.perm == nil || a.perm.armed || a.armTicking {
+		return nil
+	}
+	a.armTicking = true
+	a.armSeq++
+	seq := a.armSeq
+	return tea.Tick(armDelay, func(time.Time) tea.Msg { return armMsg{seq: seq} })
+}
+
+// onArm arms the open prompt once the user has stopped typing; otherwise
+// Update schedules the next check.
+func (a *app) onArm(m armMsg) {
+	if m.seq != a.armSeq {
+		return
+	}
+	a.armTicking = false
+	if a.perm != nil && !a.perm.armed && a.typingIdle() {
+		a.perm.armed = true
+		a.layout()
+	}
 }
 
 // stale reports whether nobody waits for the answer any more: its
@@ -163,6 +204,8 @@ func (a *app) dialogView() string {
 
 const previewMaxLines = 20
 
+const unarmedLine = "(finish typing — answer when the input is empty)"
+
 // permView renders the permission request as a box that sits above the input,
 // so the conversation stays visible. It shows the action, the resource and,
 // when the tool supplied one, a preview of the change capped at 20 lines.
@@ -174,6 +217,9 @@ func (a *app) permView() string {
 	inner := max(a.chatWidth()-stylePermBox.GetHorizontalFrameSize(), 10)
 	if l := a.perm.load; l != nil {
 		rows := []string{truncate(fmt.Sprintf("load %s on %s? y/n", l.Model, l.Provider), inner), "", "[y] yes  [n] no"}
+		if !a.perm.armed {
+			rows = append(rows, styleDim.Render(unarmedLine))
+		}
 		return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
 	}
 	title := fmt.Sprintf("Allow %s: %s?", e.Action, e.Resource)
@@ -200,6 +246,9 @@ func (a *app) permView() string {
 		}
 	}
 	rows = append(rows, "", "[y] yes  [a] always this session  [n] no")
+	if !a.perm.armed {
+		rows = append(rows, styleDim.Render(unarmedLine))
+	}
 	return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
 }
 
@@ -229,6 +278,7 @@ func (a *app) showPerm(p *permDialog) {
 	a.menu, a.mcpv, a.cfgv, a.skv = nil, nil, nil, nil
 	a.slashOff, a.atOff = a.input.Value(), a.input.Value()
 	a.exitArmed = false
+	p.armed = a.typingIdle()
 	a.perm = p
 	a.layout()
 }
@@ -325,7 +375,7 @@ func (a *app) onPermissionKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, a.answerPermission(false, false)
 	case "ctrl+c":
 		if a.perm.sub == "" && a.perm.load == nil {
-			a.cancelled = true
+			a.cancelled, a.stopped = true, true
 			if a.cancel != nil {
 				a.cancel()
 			}
@@ -375,7 +425,7 @@ func (a *app) openSessions() {
 		a.note("busy: wait for the turn to finish before resuming a session")
 		return
 	}
-	if a.deps.Agent == nil {
+	if a.deps.Agent == nil || a.subsBusy() {
 		return
 	}
 	metas, err := a.deps.Store.List(a.deps.Agent.Dir)
@@ -516,11 +566,15 @@ func windowCmd(ref string, m config.Model, p config.Provider) tea.Cmd {
 
 // resume loads a stored session into the agent and rebuilds the chat.
 func (a *app) resume(id string) {
+	if a.subsBusy() {
+		return
+	}
 	sess, err := a.deps.Store.Open(id)
 	if err != nil {
 		a.note("✗ " + err.Error())
 		return
 	}
+	a.leaveSession()
 	a.deps.Agent.Session = sess
 	a.showSession()
 	a.refresh()

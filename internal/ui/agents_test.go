@@ -57,6 +57,7 @@ func (f *subProv) requests() []provider.Request {
 var testDefs = []agents.Def{
 	{Name: "boss", Mode: agents.ModePrimary, Model: "lmonster/muse-glimmer", Prompt: "be bossy",
 		Tools: map[string]bool{"shell": false}, Permission: map[string]string{"edit": "allow"}},
+	{Name: "build", Mode: agents.ModePrimary}, // opencode's built-in name: not a second BUILD pill
 	{Name: "mason", Mode: agents.ModeSubagent, Description: "builds walls"},
 	{Name: "muse", Mode: agents.ModeAll, Description: "easy tasks"},
 	{Name: "sneaky", Mode: agents.ModeSubagent, Description: "model only", Hidden: true},
@@ -71,6 +72,7 @@ type agentsEnv struct {
 	runs   []string // texts the parent turn ran with
 	asks   chan LoadAsk
 	msgs   chan tea.Msg
+	store  session.Store
 }
 
 // newAgentsApp builds an app with a real Runner; ensure is the Runner's
@@ -90,7 +92,7 @@ func newAgentsApp(t *testing.T, ensure func(ctx context.Context, ref string) err
 		Ensure:  ensure})
 	t.Cleanup(r.Close)
 	ag.Runner = r
-	env.ag, env.runner = ag, r
+	env.ag, env.runner, env.store = ag, r, store
 	m := New(Deps{Agent: ag, Runner: r, Agents: testDefs, Config: testConfig(), Store: store, LoadAsks: env.asks,
 		Run: func(ctx context.Context, text string, out chan<- agent.Event) {
 			env.runs = append(env.runs, text)
@@ -184,6 +186,10 @@ func TestAgentRowRendersAndExpands(t *testing.T) {
 	c.SetOpen(false)
 	if strings.Contains(plain(c.View(80)), "fixed it") {
 		t.Fatal("/collapse left the agent row open")
+	}
+	s.calls = 1
+	if out := plain(c.View(80)); !strings.Contains(out, "· 1 call · ") {
+		t.Fatalf("one call not singular:\n%s", out)
 	}
 	s.state, s.err = agent.StateFailed, errors.New("model not loaded")
 	if out := plain(c.View(80)); !strings.Contains(out, "· failed: model not loaded") {
@@ -567,5 +573,206 @@ func TestEscIdleCancelsModelLaunched(t *testing.T) {
 	env.drive(t, func() bool { return subRow(a, "muse").state == agent.StateCancelled }, cmd)
 	if s := subRow(a, "mason"); s.state != agent.StateRunning {
 		t.Errorf("@ launch stopped too: %s", s.state)
+	}
+}
+
+func toolNames(req provider.Request) map[string]bool {
+	out := map[string]bool{}
+	for _, d := range req.Tools {
+		out[d.Name] = true
+	}
+	return out
+}
+
+func TestSubagentUnderPrimaryUsesBaseTools(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	press(a, "tab")
+	press(a, "tab")
+	if a.mode != "boss" {
+		t.Fatalf("mode = %s", a.mode)
+	}
+	if _, ok := env.ag.Tools.Get("shell"); ok {
+		t.Fatal("boss did not drop shell")
+	}
+	env.ag.Provider = env.prov // boss's model is a real endpoint; mason runs on it
+	a.input.SetValue("@mason build")
+	_, cmd := press(a, "enter")
+	env.drive(t, func() bool { s := subRow(a, "mason"); return s != nil && s.state == agent.StateDone }, cmd, a.waitSub())
+	if reqs := env.prov.requests(); len(reqs) != 1 || !toolNames(reqs[0])["shell"] {
+		t.Fatalf("sub-agent under a primary agent lacks the base tools: %+v", reqs)
+	}
+	press(a, "tab") // back through muse to BUILD clears the base snapshot
+	press(a, "tab")
+	if a.mode != modeBuild {
+		t.Fatalf("mode = %s", a.mode)
+	}
+}
+
+func TestNewRefusedWhileSubsRun(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	env.prov.block = true
+	a.input.SetValue("@mason build")
+	_, cmd := press(a, "enter")
+	env.drive(t, func() bool { return subRow(a, "mason").state == agent.StateRunning }, cmd, a.waitSub())
+	old := env.ag.Session
+	a.newSession()
+	const note = "1 sub-agents still running — wait, or press esc to cancel them"
+	if env.ag.Session != old || !strings.Contains(plain(a.View()), note) {
+		t.Fatalf("/new not refused:\n%s", plain(a.View()))
+	}
+	a.openSessions()
+	if a.dlg != nil {
+		t.Error("session list opened while a sub-agent runs")
+	}
+	a.resume(old.Meta.ID)
+	if env.ag.Session != old {
+		t.Error("resume switched while a sub-agent runs")
+	}
+}
+
+func TestNewFlushesPendingResultsToOldSession(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	a.input.SetValue("@muse fix the typo")
+	_, cmd := press(a, "enter")
+	env.drive(t, func() bool { s := subRow(a, "muse"); return s != nil && s.state == agent.StateDone }, cmd, a.waitSub())
+	old := env.ag.Session
+	a.newSession()
+	if env.ag.Session == old {
+		t.Fatal("/new refused after the sub-agent finished")
+	}
+	if env.runner.Pending() != 0 || len(env.ag.Session.Messages) != 0 {
+		t.Errorf("result leaked into the new session: pending=%d msgs=%d", env.runner.Pending(), len(env.ag.Session.Messages))
+	}
+	reopened, err := env.store.Open(old.Meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msgs := reopened.Messages
+	if len(msgs) == 0 || !strings.Contains(msgs[len(msgs)-1].Content, `<background-result agent="muse"`) {
+		t.Fatalf("old session lacks the result: %+v", msgs)
+	}
+	if len(a.subs) != 0 || len(a.subOrder) != 0 || strings.Contains(plain(a.View()), "◆ muse") {
+		t.Error("old rows kept")
+	}
+}
+
+func TestPromptDoesNotStealTyping(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	a := m.(*app)
+	typeText(a, "ca")
+	a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
+	reply := make(chan bool, 1)
+	_, cmd := a.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "shell", Resource: "rm -rf x", Reply: reply}))
+	if cmd == nil {
+		t.Fatal("no arming timer")
+	}
+	v := plain(a.View())
+	if !strings.Contains(v, "muse wants to shell rm -rf x") || !strings.Contains(v, "(finish typing — answer when the input is empty)") {
+		t.Fatalf("unarmed prompt wrong:\n%s", v)
+	}
+	typeText(a, "nya")
+	if got := a.input.Value(); got != "canya" {
+		t.Errorf("typing went to the prompt: input %q", got)
+	}
+	select {
+	case r := <-reply:
+		t.Fatalf("typing answered the prompt: %v", r)
+	default:
+	}
+	if a.perm == nil {
+		t.Fatal("prompt gone")
+	}
+}
+
+func TestPromptArmsWhenIdle(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	a := m.(*app)
+	clk := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	a.now = func() time.Time { return clk }
+	typeText(a, "x")
+	a.input.SetValue("") // erased: the input is empty, but the last key is recent
+	reply := make(chan bool, 1)
+	a.Update(loadMsg{ask: LoadAsk{Model: "big", Provider: "LM Studio", Reply: reply, Ctx: context.Background()}})
+	if a.perm == nil || a.perm.armed {
+		t.Fatal("prompt armed right after a key")
+	}
+	clk = clk.Add(200 * time.Millisecond)
+	a.Update(armMsg{seq: a.armSeq})
+	if a.perm.armed {
+		t.Fatal("armed before 500 ms")
+	}
+	typeText(a, "y") // still goes to the input
+	if a.input.Value() != "y" || len(reply) != 0 {
+		t.Fatalf("input %q, replies %d", a.input.Value(), len(reply))
+	}
+	a.input.SetValue("")
+	clk = clk.Add(600 * time.Millisecond)
+	a.Update(armMsg{seq: a.armSeq})
+	if !a.perm.armed || strings.Contains(plain(a.View()), "finish typing") {
+		t.Fatal("not armed once idle")
+	}
+	press(a, "y")
+	if !<-reply || a.perm != nil {
+		t.Fatal("armed prompt did not take the answer")
+	}
+}
+
+func TestAutoTurnRespectsCancelAndSnapshot(t *testing.T) {
+	runs := make(chan string, 8)
+	m := newTestApp(func(ctx context.Context, text string, out chan<- agent.Event) {
+		runs <- text
+		if text == "go" {
+			<-ctx.Done()
+			out <- agent.TurnDoneEvent{Interrupted: true}
+			return
+		}
+		out <- agent.TurnDoneEvent{}
+	})
+	a := m.(*app)
+	typeText(a, "go")
+	_, turn := press(a, "enter")
+	<-runs
+	press(a, "esc")
+	pump(t, a, turn)
+	// A result that raced the cancel does not start a turn.
+	_, cmd := a.Update(subEv("s1", "muse", agent.SubDoneEvent{ID: "s1", FromModel: true}))
+	pump(t, a, cmd)
+	if len(runs) != 0 {
+		t.Fatalf("auto-turn after the user stopped: %q", <-runs)
+	}
+	// Before the snapshot baseline it waits for it.
+	a.stopped, a.trackerReady = false, false
+	_, cmd = a.Update(subEv("s2", "muse", agent.SubDoneEvent{ID: "s2", FromModel: true}))
+	pump(t, a, cmd)
+	if len(runs) != 0 {
+		t.Fatal("auto-turn before the snapshot")
+	}
+	_, cmd = a.Update(trackerMsg{})
+	pump(t, a, cmd)
+	if got := <-runs; got != "" {
+		t.Fatalf("after the snapshot: ran %q", got)
+	}
+}
+
+func TestInvisibleAtPickerKeepsEsc(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	gate := make(chan struct{})
+	a.deps.Run = func(ctx context.Context, text string, out chan<- agent.Event) {
+		<-ctx.Done()
+		close(gate)
+		out <- agent.TurnDoneEvent{Interrupted: true}
+	}
+	typeText(a, "go")
+	press(a, "enter")
+	typeText(a, "@zz") // no agent matches: the picker is not shown
+	press(a, "esc")
+	select {
+	case <-gate:
+	case <-time.After(2 * time.Second):
+		t.Fatal("esc did not reach the running turn")
 	}
 }

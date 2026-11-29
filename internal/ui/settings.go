@@ -751,6 +751,7 @@ func (a *app) applySkills() {
 	}
 	if d, ok := a.primary(a.applied); ok {
 		a.base.tools = replace(a.base.tools)
+		a.syncRunnerBase()
 		a.filterAgentTools(d)
 	} else {
 		ag.Tools = replace(ag.Tools)
