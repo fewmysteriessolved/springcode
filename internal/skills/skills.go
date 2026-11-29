@@ -68,34 +68,32 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 	var errs []error
 	byName := map[string]Skill{}
 	for _, r := range roots {
-		entries, err := os.ReadDir(r.dir)
-		if err != nil {
+		if _, err := os.ReadDir(r.dir); err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				errs = append(errs, fmt.Errorf("skipped skills %s: %v", r.dir, err))
 			}
 			continue
 		}
-		for _, e := range entries {
-			dir := filepath.Join(r.dir, e.Name())
-			if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-				continue
-			}
+		seen := map[string]bool{}
+		scan(r.dir, 1, seen, func(dir string) bool {
 			file := filepath.Join(dir, "SKILL.md")
 			b, err := readLimited(file)
 			if err != nil {
-				if !errors.Is(err, fs.ErrNotExist) {
-					errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
+				if errors.Is(err, fs.ErrNotExist) {
+					return false
 				}
-				continue
+				errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
+				return true // a broken skill folder is still a skill folder
 			}
 			s, _, err := parse(string(b))
 			if err != nil {
 				errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
-				continue
+				return true
 			}
 			s.Dir, s.Source = dir, r.source
 			byName[s.Name] = s
-		}
+			return true
+		})
 	}
 	for _, n := range opts.Disabled {
 		delete(byName, n)
@@ -106,6 +104,44 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	return list, errs
+}
+
+// maxScanDepth is how many folder levels below a skills root are searched
+// for SKILL.md. The Claude app syncs skills to
+// ~/.claude/skills/synced/<bucket>/<name>/, which is depth 3.
+const maxScanDepth = 4
+
+// scan visits the sub-folders of dir down to maxScanDepth, in name order.
+// visit reports whether a folder is a skill; a skill's own sub-folders are
+// its resources, so the scan doesn't descend into it. Hidden folders and
+// node_modules are skipped, and symlinked folders are followed once
+// (seen holds resolved paths, which also breaks symlink loops).
+func scan(dir string, depth int, seen map[string]bool, visit func(string) bool) {
+	if depth > maxScanDepth {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || name == "node_modules" {
+			continue
+		}
+		sub := filepath.Join(dir, name)
+		if st, err := os.Stat(sub); err != nil || !st.IsDir() {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(sub)
+		if err != nil || seen[real] {
+			continue
+		}
+		seen[real] = true
+		if !visit(sub) {
+			scan(sub, depth+1, seen, visit)
+		}
+	}
 }
 
 const maxSkillBytes = 256 * 1024

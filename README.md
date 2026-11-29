@@ -686,8 +686,12 @@ resources; the model reads them with `read` when the skill points at them.
 | `<project>/.claude/skills/` | unless `skills.claude` is `false` |
 | folders in `skills.paths` | always |
 
-Each folder holds one level of skill folders (`<folder>/<name>/SKILL.md`); deeper
-nesting is not searched. Later ones win by name.
+Each folder is searched up to 4 levels deep for folders holding a `SKILL.md`,
+so the skills the Claude app syncs to `~/.claude/skills/synced/<id>/<name>/` are
+found too. A skill's own sub-folders are its resources, not more skills; hidden
+folders and `node_modules` are skipped. Later ones win by name. Some synced
+Claude skills (computer-use, the browser ones) need tools only the Claude apps
+have: turn those off in `/skills`.
 
 The model gets a `skill` tool whose description lists each skill as
 `- name: description`; calling it with a name returns the body and the list of
@@ -757,8 +761,7 @@ change every token springcode sends.
 springcode is built in phases. Phase 1, the core, and agents and skills are done.
 Coming up:
 
-1. **Finishing agents:** apply `temperature` and `steps` to primary agents,
-   and let skills sit in nested folders.
+1. **Finishing agents:** apply `temperature` and `steps` to primary agents.
 2. **The rest of opencode:** context compaction, undo, custom commands,
    `AGENTS.md`, webfetch, todo, themes and keybinds, LSP and Code Mode.
 3. **Benchmark:** springcode vs opencode on the same model and task (startup,
