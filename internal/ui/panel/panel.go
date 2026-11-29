@@ -6,10 +6,21 @@ package panel
 
 import (
 	"sync"
+	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 )
+
+// Speed is the model's generation speed: Live while a request streams (the
+// last request's value when idle), Last for the finished request.
+type Speed struct {
+	Live      int // tok/s shown in the status bar; 0 means nothing yet
+	Has       bool
+	Think     time.Duration // thinking time of the last request
+	TokPerSec float64       // 0 when too short to measure
+	Estimated bool
+}
 
 // State is a snapshot of everything a section or status item may render.
 type State struct {
@@ -23,6 +34,7 @@ type State struct {
 	Busy                    bool
 	SessionTitle            string // empty until the first message
 	Dir                     string // working directory
+	Speed                   Speed
 }
 
 // Section is one block of the sidebar. View returns the body only; the

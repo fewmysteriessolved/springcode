@@ -11,7 +11,7 @@ import (
 )
 
 // statusOrder is the left-to-right order of status bar items.
-var statusOrder = []string{"mode", "model", "ctx", "files", "agents", "mcp"}
+var statusOrder = []string{"mode", "model", "ctx", "speed", "files", "agents", "mcp"}
 
 type statusItem struct {
 	id   string
@@ -37,6 +37,12 @@ func init() {
 			}
 			return styleDim.Render("ctx " + tokens.Fmt(s.Breakdown.Total))
 		}},
+		{"speed", func(s panel.State) string {
+			if s.Speed.Live <= 0 {
+				return ""
+			}
+			return styleDim.Render(fmt.Sprintf("%d tok/s", s.Speed.Live))
+		}},
 		{"files", func(s panel.State) string {
 			var add, del int
 			for _, f := range s.Files {
@@ -56,7 +62,9 @@ func renderStatusbar(s panel.State, width int) string {
 	sep := styleDim.Render(" │ ")
 	var parts []string
 	for _, it := range panel.Items(statusOrder) {
-		parts = append(parts, it.View(s))
+		if v := it.View(s); v != "" {
+			parts = append(parts, v)
+		}
 	}
 	return lipgloss.NewStyle().MaxWidth(width).Render(strings.Join(parts, sep))
 }

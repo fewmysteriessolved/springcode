@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
@@ -161,5 +162,16 @@ func TestSessionSection(t *testing.T) {
 	}
 	if got := view("session", panel.State{Dir: "/a/b/c/d/e/f/g/hhhhhhhhhh"}, 12); ansi.StringWidth(strings.Split(got, "\n")[1]) > 12 {
 		t.Errorf("path too wide: %q", got)
+	}
+}
+
+func TestModelSectionLast(t *testing.T) {
+	s := panel.State{ModelName: "m", ProviderName: "p"}
+	if out := view("model", s, 30); strings.Contains(out, "last:") {
+		t.Errorf("last shown before first request:\n%s", out)
+	}
+	s.Speed = panel.Speed{Has: true, Think: 3200 * time.Millisecond, TokPerSec: 41.3}
+	if out := view("model", s, 30); !strings.Contains(out, "last: 3.2s · 41.3 tok/s") {
+		t.Errorf("missing last line:\n%s", out)
 	}
 }

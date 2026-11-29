@@ -66,6 +66,8 @@ type app struct {
 	modelRef string      // human provider/model ref of the active model
 
 	usage    tokens.Breakdown
+	speed    speed
+	now      func() time.Time // injectable clock
 	files    []snapshot.FileStat
 	filesErr error
 
@@ -102,7 +104,9 @@ func New(d Deps) tea.Model {
 		follow:       true,
 		width:        80,
 		height:       24,
+		now:          time.Now,
 	}
+	a.chat.now = func() time.Time { return a.now() }
 	if d.StartTracker == nil {
 		a.filesErr = errNoTracker
 	}
@@ -368,6 +372,7 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 	a.slashOff, a.slashSel = "", 0
 	a.applyMode()
 	a.chat.AddUser(text)
+	a.speed.begin(a.now())
 	a.follow = true
 	a.running, a.cancelled = true, false
 
@@ -398,6 +403,7 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		a.openPermission(e)
 		return a, nil
 	case agent.TurnDoneEvent:
+		a.speed.active = false
 		a.chat.Apply(e)
 		a.running, a.cancelled = false, false
 		if a.cancel != nil {
@@ -407,11 +413,25 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		a.applyMode()
 		a.refresh()
 		return a, a.refreshFiles()
+	case agent.ReasoningEvent:
+		a.speed.delta(a.now(), len(e.Text), false)
+	case agent.TextEvent:
+		a.speed.delta(a.now(), len(e.Text), true)
+		a.chat.Apply(ev)
+	case agent.ToolStartEvent:
+		a.speed.toolStart(a.now())
+		a.chat.Apply(ev)
 	case agent.UsageEvent:
 		a.usage = e.Breakdown
 		a.chat.Apply(ev)
+		if f := a.speed.end(a.now(), e); f != "" {
+			a.chat.AddFooter(f)
+		}
 	case agent.ToolEndEvent:
 		a.chat.Apply(ev)
+		if !a.chat.toolRunning() {
+			a.speed.begin(a.now())
+		}
 		a.refresh()
 		return a, tea.Batch(a.wait(a.events), a.refreshFiles())
 	default:

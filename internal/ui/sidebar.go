@@ -79,6 +79,7 @@ func (a *app) state() panel.State {
 		FilesPending: !a.trackerReady,
 		Mode:         a.mode,
 		Busy:         a.running,
+		Speed:        a.speed.panel(),
 	}
 	s.ProviderName, s.ModelName = a.modelNames()
 	s.SessionTitle = a.sessionTitle

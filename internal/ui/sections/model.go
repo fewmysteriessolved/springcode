@@ -3,6 +3,9 @@
 package sections
 
 import (
+	"fmt"
+	"time"
+
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fewmysteriessolved/springcode/internal/ui/palette"
@@ -40,7 +43,30 @@ func (modelSection) ID() string    { return "model" }
 func (modelSection) Title() string { return "Model" }
 
 func (modelSection) View(s panel.State, width int) string {
-	return cream.Render(s.ModelName) + "\n" + dim.Render(s.ProviderName)
+	out := cream.Render(s.ModelName) + "\n" + dim.Render(s.ProviderName)
+	if s.Speed.Has {
+		out += "\n" + dim.Render("last: "+fmtDur(s.Speed.Think)+tpsSuffix(s.Speed))
+	}
+	return out
+}
+
+// fmtDur is one decimal in seconds, or milliseconds under one second.
+func fmtDur(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	return fmt.Sprintf("%.1fs", d.Seconds())
+}
+
+func tpsSuffix(sp panel.Speed) string {
+	if sp.TokPerSec <= 0 {
+		return ""
+	}
+	mark := ""
+	if sp.Estimated {
+		mark = "~"
+	}
+	return fmt.Sprintf(" · %s%.1f tok/s", mark, sp.TokPerSec)
 }
 
 func init() { panel.RegisterSection(modelSection{}) }

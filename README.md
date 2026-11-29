@@ -182,7 +182,9 @@ continues another way.
 - **Sidebar (right):**
   - **Logo and session:** the session title (your first message) and the
     project folder.
-  - **Model:** the model in use and its provider.
+  - **Model:** the model in use and its provider. After the first reply, a dim
+    line such as `last: 3.2s · 41.3 tok/s` shows the last request's thinking
+    time and speed.
   - **Context:** how much of the model's context window is used, as a
     percentage. The breakdown into **system** (springcode's instructions),
     **tools** (the tool definitions sent with every request) and **chat** (the
@@ -193,7 +195,18 @@ continues another way.
     removed. It includes changes made by shell commands, not only by the edit
     tool.
 - **Bottom bar:** a one-line summary that is always visible, even when the
-  sidebar is hidden.
+  sidebar is hidden. While the model streams, the `tok/s` item after `ctx`
+  shows its live speed (estimated from the text so far); when idle it shows
+  the last reply's speed.
+
+**Thinking time and speed.** While the model works before it shows anything,
+the chat shows `thinking… 4s`. Models that stream their reasoning (qwen3,
+deepseek) keep this row up until the answer or a tool call starts; the
+reasoning text itself is not shown or stored. When each model request ends, a
+dim line under its output reports `thought 3.2s · 412 tok · 41.3 tok/s`: the
+time until the first answer text or tool call, the tokens generated and the
+speed from the first streamed token to the end. If the server doesn't report
+token counts, they are estimated and shown with `~`.
 
 The sidebar hides itself when the terminal is narrower than 100 columns, and
 comes back when you widen it.

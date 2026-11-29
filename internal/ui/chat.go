@@ -22,6 +22,7 @@ const (
 	itemAssistant
 	itemTool
 	itemNote
+	itemFooter // per-request timing row, sits directly under the output
 )
 
 type item struct {
@@ -50,6 +51,14 @@ type chat struct {
 	// user message and after each tool finishes. View shows a thinking row.
 	waiting   bool
 	waitSince time.Time
+	now       func() time.Time // injectable clock; nil means time.Now
+}
+
+func (c *chat) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func (c *chat) AddUser(text string) {
@@ -57,7 +66,7 @@ func (c *chat) AddUser(text string) {
 	c.startWaiting()
 }
 
-func (c *chat) startWaiting() { c.waiting, c.waitSince = true, time.Now() }
+func (c *chat) startWaiting() { c.waiting, c.waitSince = true, c.clock() }
 
 func (c *chat) toolRunning() bool {
 	for _, it := range c.items {
@@ -119,6 +128,12 @@ func (c *chat) finishAssistant() {
 	}
 }
 
+// AddFooter adds the dim timing row under the request's output.
+func (c *chat) AddFooter(text string) {
+	c.finishAssistant()
+	c.items = append(c.items, &item{kind: itemFooter, text: text})
+}
+
 // ExpandDiffs unfolds every folded diff.
 func (c *chat) ExpandDiffs() {
 	for _, it := range c.items {
@@ -127,21 +142,30 @@ func (c *chat) ExpandDiffs() {
 }
 
 func (c *chat) View(width int) string {
-	var parts []string
-	for _, it := range c.items {
-		parts = append(parts, c.render(it, width))
+	var b strings.Builder
+	for i, it := range c.items {
+		if i > 0 {
+			b.WriteString("\n")
+			if it.kind != itemFooter {
+				b.WriteString("\n")
+			}
+		}
+		b.WriteString(c.render(it, width))
 	}
 	if c.waiting {
-		parts = append(parts, c.thinkingRow())
+		if len(c.items) > 0 {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(c.thinkingRow())
 	}
-	return strings.Join(parts, "\n\n")
+	return b.String()
 }
 
 // thinkingRow is "  ⠋ thinking… 12s": spinner in the accent colour, the
 // seconds appear once the wait passes one second.
 func (c *chat) thinkingRow() string {
 	text := "thinking…"
-	if s := int(time.Since(c.waitSince).Seconds()); s >= 1 {
+	if s := int(c.clock().Sub(c.waitSince).Seconds()); s >= 1 {
 		text += fmt.Sprintf(" %ds", s)
 	}
 	return "  " + styleSpin.Render(c.frame) + " " + styleDim.Render(text)
@@ -155,6 +179,8 @@ func (c *chat) render(it *item, width int) string {
 		return bar(strings.TrimRight(it.markdown(width-2), "\n "), colAccent)
 	case itemNote:
 		return styleDim.Render(it.text)
+	case itemFooter:
+		return styleDim.Render("  " + it.text)
 	}
 	return c.renderTool(it, width)
 }
