@@ -80,3 +80,20 @@ func TestRulesWith(t *testing.T) {
 		t.Error("launching a sub-agent should not ask by default")
 	}
 }
+
+func TestWithDropsGrants(t *testing.T) {
+	base := NewRules(map[string]string{"read": "deny"})
+	base.Allow("shell")
+	base.Allow("edit")
+	child := base.With(nil)
+	if child.Decide("shell", "") != "ask" || child.Decide("write", "") != "ask" || child.Decide("read", "") != "deny" {
+		t.Error("child should get configured rules only, without grants")
+	}
+	if base.Decide("shell", "") != "allow" || base.Decide("write", "") != "allow" {
+		t.Error("grants lost on the base")
+	}
+	base.Set("shell", "deny")
+	if base.Decide("shell", "") != "deny" {
+		t.Error("Set should replace an always grant")
+	}
+}

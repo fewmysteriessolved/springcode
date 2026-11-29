@@ -147,8 +147,8 @@ func planBlocked(name string) bool { return name == "edit" || name == "write" }
 
 // Run appends userText to the session and loops until the model answers
 // without tool calls, ctx is cancelled or an error occurs. An empty
-// userText adds no user message: the turn answers what is already queued
-// (sub-agent results). The last event sent is always a TurnDoneEvent.
+// userText adds no user message: the turn answers the sub-agent results
+// that are pending, and sends nothing when there are none. The last event sent is always a TurnDoneEvent.
 // When ctx is cancelled, the sub-agents the model launched are cancelled too.
 func (a *Agent) Run(ctx context.Context, userText string, out chan<- Event) {
 	err, intr := a.loop(ctx, userText, out)
@@ -186,6 +186,11 @@ func (a *Agent) emit(ctx context.Context, out chan<- Event, e Event) bool {
 }
 
 func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (error, bool) {
+	if userText == "" && (a.Runner == nil || a.Runner.Pending() == 0) {
+		// An auto-turn whose results an earlier request already took:
+		// there is nothing to answer, so no request is sent.
+		return nil, false
+	}
 	if userText != "" {
 		if err := a.Session.Append(provider.Message{Role: provider.User, Content: userText}); err != nil {
 			return err, false

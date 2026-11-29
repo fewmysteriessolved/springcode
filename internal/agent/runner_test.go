@@ -115,21 +115,8 @@ func newRunner(t *testing.T, parent *Agent, defs []agents.Def, provs map[string]
 	})
 	parent.Runner = r
 	parent.Tools = tool.NewRegistry(append(tool.Builtins(), NewSubagentTool(r))...)
-	t.Cleanup(func() { stopAll(r) })
+	t.Cleanup(r.Close)
 	return r
-}
-
-// stopAll cancels every child and waits for their goroutines.
-func stopAll(r *Runner) {
-	r.mu.Lock()
-	for _, c := range r.children {
-		if c.cancel != nil {
-			c.cancel()
-		}
-	}
-	r.queue = nil
-	r.mu.Unlock()
-	r.wg.Wait()
 }
 
 // collector reads Runner.Events until stopped. Permission events go to
@@ -148,7 +135,10 @@ func collect(t *testing.T, r *Runner, onPerm func(SubEvent, PermissionEvent)) *c
 		defer close(c.done)
 		for {
 			select {
-			case e := <-r.Events():
+			case e, ok := <-r.Events():
+				if !ok {
+					return
+				}
 				if p, ok := e.Ev.(PermissionEvent); ok {
 					if onPerm != nil {
 						onPerm(e, p)
@@ -901,5 +891,163 @@ func TestChildSessionParent(t *testing.T) {
 	}
 	if len(metas) != 1 || metas[0].ID != a.Session.Meta.ID {
 		t.Fatalf("list = %+v", metas)
+	}
+}
+
+func TestEmptyAutoTurnSkipped(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	var r *Runner
+	inReq1 := make(chan struct{})
+	parent := &fakeProv{reply: func(ctx context.Context, n int, _ provider.Request) []provider.Event {
+		switch n {
+		case 0:
+			return callsReply(provider.ToolCall{ID: "c1", Name: "subagent", Args: `{"agent":"muse","description":"d","prompt":"p"}`})
+		case 1: // the child finishes while the parent is still in its tool loop
+			close(inReq1)
+			for r.Pending() == 0 {
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(2 * time.Millisecond):
+				}
+			}
+			return callsReply(provider.ToolCall{ID: "c2", Name: "read", Args: `{"path":"a.txt"}`})
+		}
+		return textReply("ok")
+	}}
+	a.Provider = parent
+	muse := &fakeProv{reply: func(ctx context.Context, _ int, _ provider.Request) []provider.Event {
+		if !waitCtx(ctx, inReq1) {
+			return nil
+		}
+		return textReply("rep")
+	}}
+	r = newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, nil)
+	drain(t, run(context.Background(), a, "go"))
+	col.waitDone(t, "")
+	reqs := parent.requests()
+	if len(reqs) != 3 || lastUser(reqs[2]) != bgResult(col.waitDone(t, "").ID, "rep") {
+		t.Fatalf("result not taken by the third request: %d requests", len(reqs))
+	}
+	n := len(a.Session.Messages)
+	evs := drain(t, run(context.Background(), a, ""))
+	if len(evs) != 1 {
+		t.Fatalf("events = %+v", evs)
+	}
+	if d := lastDone(t, evs); d.Err != nil || d.Interrupted {
+		t.Fatalf("done = %+v", d)
+	}
+	if len(parent.requests()) != 3 || len(a.Session.Messages) != n {
+		t.Fatal("empty auto-turn sent a request or changed the history")
+	}
+}
+
+func TestChildDoesNotInheritAlways(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	a.Rules.Allow("shell") // "always" for the main agent
+	muse := &fakeProv{reply: func(_ context.Context, n int, _ provider.Request) []provider.Event {
+		if n == 0 {
+			return callsReply(provider.ToolCall{ID: "s1", Name: "shell", Args: `{"command":"echo hi"}`})
+		}
+		return textReply("done")
+	}}
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	var asked atomic.Int32
+	col := collect(t, r, func(_ SubEvent, p PermissionEvent) {
+		if p.Action == "shell" {
+			asked.Add(1)
+		}
+		p.Reply <- false
+	})
+	id, _ := r.Start(context.Background(), "muse", "d", "p", "", true)
+	col.waitDone(t, id)
+	if asked.Load() != 1 {
+		t.Fatalf("child asked %d times for shell; the parent's always grant leaked", asked.Load())
+	}
+	if got := toolResult(muse.requests()[1], "s1"); got != "user denied permission" {
+		t.Fatalf("shell result = %q", got)
+	}
+	if a.Rules.Decide("shell", "") != "allow" {
+		t.Fatal("parent lost its grant")
+	}
+}
+
+func TestWaitReturnsWhenIdle(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	gate := make(chan struct{})
+	muse := &fakeProv{reply: func(ctx context.Context, _ int, _ provider.Request) []provider.Event {
+		if !waitCtx(ctx, gate) {
+			return nil
+		}
+		return textReply("ok")
+	}}
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 1, nil)
+	collect(t, r, nil)
+	if err := r.Wait(context.Background()); err != nil {
+		t.Fatalf("idle Wait = %v", err)
+	}
+	r.Start(context.Background(), "muse", "one", "p", "", false)
+	r.Start(context.Background(), "muse", "two", "p", "", false) // queued behind it
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := r.Wait(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("busy Wait = %v", err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- r.Wait(context.Background()) }()
+	close(gate)
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait did not return after the children finished")
+	}
+	if n := r.Pending(); n != 2 {
+		t.Fatalf("pending = %d after Wait", n)
+	}
+}
+
+func TestCloseUnblocksPump(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	muse := &fakeProv{reply: func(ctx context.Context, _ int, _ provider.Request) []provider.Event {
+		evs := make([]provider.Event, 0, 101)
+		for i := 0; i < 100; i++ {
+			evs = append(evs, provider.Event{Kind: provider.TextDelta, Text: "x"})
+		}
+		return append(evs, blockReply(ctx, 0, provider.Request{})...)
+	}}
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	runtime.GC()
+	base := runtime.NumGoroutine()
+	r.Start(context.Background(), "muse", "d", "p", "", false)
+	r.Start(context.Background(), "muse", "d", "p", "", true)
+	waitN(t, muse, 2)
+	<-r.Events() // read one, then nobody reads: the pump is stuck on a send
+	closed := make(chan struct{})
+	go func() { r.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close blocked")
+	}
+	if _, ok := <-r.Events(); ok {
+		t.Fatal("Events still open after Close")
+	}
+	if _, err := r.Start(context.Background(), "muse", "d", "p", "", false); err == nil {
+		t.Fatal("Start worked after Close")
+	}
+	var now int
+	for i := 0; i < 200; i++ {
+		if now = runtime.NumGoroutine(); now <= base {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if now > base {
+		buf := make([]byte, 1<<16)
+		t.Fatalf("goroutines: %d before, %d after Close\n%s", base, now, buf[:runtime.Stack(buf, true)])
 	}
 }

@@ -77,11 +77,18 @@ type Runner struct {
 	queue    []*child
 	running  int
 	results  []provider.Message
+	idle     chan struct{} // closed while nothing runs or waits
+	isIdle   bool
+	closed   bool
 
-	evMu    sync.Mutex
-	evQueue []SubEvent
-	pumping bool
-	events  chan SubEvent
+	evMu     sync.Mutex
+	evQueue  []SubEvent
+	pumping  bool
+	evClosed bool
+	events   chan SubEvent
+	stop     chan struct{} // closed by Close: the pump gives up
+	pumpWG   sync.WaitGroup
+	once     sync.Once
 
 	wg sync.WaitGroup // one per run goroutine
 }
@@ -105,7 +112,9 @@ func NewRunner(opts RunnerOptions) *Runner {
 	if opts.MaxParallel <= 0 {
 		opts.MaxParallel = defaultMaxParallel
 	}
-	r := &Runner{opts: opts, defs: map[string]agents.Def{}, children: map[string]*child{}, events: make(chan SubEvent)}
+	r := &Runner{opts: opts, defs: map[string]agents.Def{}, children: map[string]*child{},
+		events: make(chan SubEvent), stop: make(chan struct{}), idle: make(chan struct{}), isIdle: true}
+	close(r.idle)
 	for _, d := range opts.Defs {
 		r.defs[d.Name] = d
 	}
@@ -124,8 +133,8 @@ func (r *Runner) SubDefs() []agents.Def {
 }
 
 // Events delivers every sub-agent's events, in order per sub-agent. It must
-// be read: undelivered events pile up in memory (never blocking a
-// sub-agent or the caller of Start).
+// be read until Close: undelivered events pile up in memory (never blocking
+// a sub-agent or the caller of Start). Close closes it.
 func (r *Runner) Events() <-chan SubEvent { return r.events }
 
 // Start launches agent def on prompt and returns its ID (its session ID)
@@ -135,6 +144,9 @@ func (r *Runner) Events() <-chan SubEvent { return r.events }
 // launches by the main model: CancelFromModel stops those. ctx only lends
 // its values; its cancellation does not stop the sub-agent.
 func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID string, fromModel bool) (string, error) {
+	if r.isClosed() {
+		return "", errClosed
+	}
 	if sessionID != "" {
 		return r.followUp(sessionID, prompt, fromModel)
 	}
@@ -186,14 +198,28 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return "", errClosed
+	}
 	r.children[c.id] = c
 	r.schedule(c)
 	return c.id, nil
 }
 
+var errClosed = errors.New("sub-agents are shut down")
+
+func (r *Runner) isClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
+}
+
 func (r *Runner) followUp(id, prompt string, fromModel bool) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return "", errClosed
+	}
 	c, ok := r.children[id]
 	if !ok {
 		return "", fmt.Errorf("unknown sub-agent session %q", id)
@@ -222,6 +248,10 @@ func (r *Runner) takeInbox(c *child) []provider.Message {
 
 // schedule runs c if a slot is free, else queues it. r.mu is held.
 func (r *Runner) schedule(c *child) {
+	if r.isIdle {
+		r.isIdle = false
+		r.idle = make(chan struct{})
+	}
 	if r.running < r.opts.MaxParallel {
 		r.launch(c)
 		return
@@ -352,6 +382,62 @@ func (r *Runner) finishLocked(c *child, state, rep string, err error) {
 		r.queue = r.queue[1:]
 		r.launch(next)
 	}
+	if r.running == 0 && len(r.queue) == 0 && !r.isIdle {
+		r.isIdle = true
+		close(r.idle)
+	}
+}
+
+// Pending is the number of finished reports TakeResults would return. An
+// auto-turn with nothing pending has nothing to answer.
+func (r *Runner) Pending() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.results)
+}
+
+// Wait blocks until no sub-agent runs, waits for its model or is queued, or
+// until ctx ends.
+func (r *Runner) Wait(ctx context.Context) error {
+	r.mu.Lock()
+	idle := r.idle
+	r.mu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close shuts the Runner down: every sub-agent is cancelled (@ launches
+// too) and waited for, Start fails from then on, undelivered events are
+// dropped and Events is closed. It returns once every goroutine of the
+// Runner has ended, even if Events is no longer read. Safe to call twice.
+func (r *Runner) Close() {
+	r.once.Do(func() {
+		r.mu.Lock()
+		r.closed = true
+		queued := r.queue
+		r.queue = nil
+		for _, c := range queued {
+			r.finishLocked(c, StateCancelled, "", nil)
+		}
+		for _, c := range r.children {
+			if c.cancel != nil {
+				c.cancel()
+			}
+		}
+		r.mu.Unlock()
+		r.wg.Wait()
+		r.evMu.Lock()
+		r.evClosed = true
+		r.evQueue = nil
+		r.evMu.Unlock()
+		close(r.stop)
+		r.pumpWG.Wait()
+		close(r.events)
+	})
 }
 
 // TakeResults returns the reports finished since the last call, in
@@ -406,14 +492,19 @@ func (r *Runner) Allow(id, action string) {
 func (r *Runner) emit(e SubEvent) {
 	r.evMu.Lock()
 	defer r.evMu.Unlock()
+	if r.evClosed {
+		return
+	}
 	r.evQueue = append(r.evQueue, e)
 	if !r.pumping {
 		r.pumping = true
+		r.pumpWG.Add(1)
 		go r.pump()
 	}
 }
 
 func (r *Runner) pump() {
+	defer r.pumpWG.Done()
 	for {
 		r.evMu.Lock()
 		if len(r.evQueue) == 0 {
@@ -426,7 +517,14 @@ func (r *Runner) pump() {
 		r.evQueue[0] = SubEvent{}
 		r.evQueue = r.evQueue[1:]
 		r.evMu.Unlock()
-		r.events <- e
+		select {
+		case r.events <- e:
+		case <-r.stop:
+			r.evMu.Lock()
+			r.pumping = false
+			r.evMu.Unlock()
+			return
+		}
 	}
 }
 

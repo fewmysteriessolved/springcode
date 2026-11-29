@@ -8,9 +8,12 @@ const (
 	Deny  = "deny"
 )
 
-// Rules maps an action to allow, ask or deny.
+// Rules maps an action to allow, ask or deny. Configured rules (defaults,
+// config, Set) are kept apart from the session's "always" grants (Allow),
+// so With can pass the configured rules on without the grants.
 type Rules struct {
 	byAction map[string]string
+	granted  map[string]bool
 }
 
 var defaults = map[string]string{
@@ -31,18 +34,19 @@ func NewRules(cfg map[string]string) Rules {
 		by[k] = v
 	}
 	layer(by, cfg)
-	return Rules{byAction: by}
+	return Rules{byAction: by, granted: map[string]bool{}}
 }
 
-// With returns a copy of r with cfg layered over it, by the same key rules
-// as NewRules. r is not changed, and the copy does not share r's map.
+// With returns a copy of r's configured rules with cfg layered over it, by
+// the same key rules as NewRules. r's "always" grants are not carried over:
+// grants are per agent. r is not changed, and the copy shares no map with r.
 func (r Rules) With(cfg map[string]string) Rules {
 	by := make(map[string]string, len(r.byAction)+len(cfg))
 	for k, v := range r.byAction {
 		by[k] = v
 	}
 	layer(by, cfg)
-	return Rules{byAction: by}
+	return Rules{byAction: by, granted: map[string]bool{}}
 }
 
 func layer(by, cfg map[string]string) {
@@ -64,30 +68,34 @@ func layer(by, cfg map[string]string) {
 
 // Decide returns "allow", "ask" or "deny" for an action. Unknown actions ask.
 func (r Rules) Decide(action, resource string) string {
+	if r.granted[action] {
+		return Allow
+	}
 	if v, ok := r.byAction[action]; ok {
 		return v
 	}
 	return Ask
 }
 
-// Allow permanently allows an action for this Rules value (and any copy
-// sharing its map). Used for "always this session".
+// Allow grants an action for this Rules value (and any copy sharing its
+// maps). Used for "always this session".
 func (r *Rules) Allow(action string) {
-	if r.byAction == nil {
-		r.byAction = map[string]string{}
+	if r.granted == nil {
+		r.granted = map[string]bool{}
 	}
-	r.byAction[action] = Allow
+	r.granted[action] = true
 	// write and edit share one permission, so "always" on either covers both.
 	switch action {
 	case "edit":
-		r.byAction["write"] = Allow
+		r.granted["write"] = true
 	case "write":
-		r.byAction["edit"] = Allow
+		r.granted["edit"] = true
 	}
 }
 
 // Set gives an action a decision ("bash" means shell), for this Rules value
-// and any copy sharing its map. /config uses it.
+// and any copy sharing its maps, replacing an "always" grant for it.
+// /config uses it.
 func (r *Rules) Set(action, decision string) {
 	if r.byAction == nil {
 		r.byAction = map[string]string{}
@@ -96,4 +104,5 @@ func (r *Rules) Set(action, decision string) {
 		action = "shell"
 	}
 	r.byAction[action] = decision
+	delete(r.granted, action)
 }
