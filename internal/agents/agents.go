@@ -40,8 +40,11 @@ type Def struct {
 // IsPrimary reports whether the agent can run the main chat.
 func (d Def) IsPrimary() bool { return d.Mode == ModePrimary || d.Mode == ModeAll }
 
-// IsSub reports whether the agent can run as a sub-agent.
-func (d Def) IsSub() bool { return d.Mode == ModeSubagent || d.Mode == ModeAll }
+// IsSub reports whether the agent can run as a sub-agent. The model picks
+// sub-agents by description, so one without a description is not offered.
+func (d Def) IsSub() bool {
+	return (d.Mode == ModeSubagent || d.Mode == ModeAll) && d.Description != ""
+}
 
 // LoadOptions selects what Load reads. OpencodeGlobal and SpringGlobal are
 // the global config directories; a path to a config file inside one (as

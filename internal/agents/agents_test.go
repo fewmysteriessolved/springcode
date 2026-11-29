@@ -258,3 +258,16 @@ func TestV1AgentBlock(t *testing.T) {
 		t.Fatalf("review = %+v", r)
 	}
 }
+
+func TestNoDescriptionNotSub(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "n.md"), "---\nmode: all\n---\nbody")
+	defs, errs := Load(d.opts(""))
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	n := find(defs, "n")
+	if n == nil || n.IsSub() || !n.IsPrimary() {
+		t.Fatalf("n = %+v", n)
+	}
+}
