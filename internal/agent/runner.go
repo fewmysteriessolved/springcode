@@ -528,10 +528,22 @@ func (r *Runner) pump() {
 	}
 }
 
-// toolFilter applies an agent's tools map: an exact name wins, then the
-// longest matching glob ("mcp_*"); tools not named stay on. subagent is
-// always off, so sub-agents never nest.
+// toolFilter is a sub-agent's tool filter: the agent's tools map, with
+// subagent always off, so sub-agents never nest.
 func toolFilter(tools map[string]bool) func(string) bool {
+	on := toolsMap(tools)
+	return func(name string) bool { return name != "subagent" && on(name) }
+}
+
+// FilterTools keeps the tools an agent definition's tools map leaves on, as
+// a primary agent uses them (subagent included unless the map turns it off).
+func FilterTools(ts []tool.Tool, tools map[string]bool) []tool.Tool {
+	return filterTools(ts, toolsMap(tools))
+}
+
+// toolsMap applies an agent's tools map: an exact name wins, then the
+// longest matching glob ("mcp_*"); tools not named stay on.
+func toolsMap(tools map[string]bool) func(string) bool {
 	pats := make([]string, 0, len(tools))
 	for p := range tools {
 		pats = append(pats, p)
@@ -543,9 +555,6 @@ func toolFilter(tools map[string]bool) func(string) bool {
 		return pats[i] < pats[j]
 	})
 	return func(name string) bool {
-		if name == "subagent" {
-			return false
-		}
 		if on, ok := tools[name]; ok {
 			return on
 		}
