@@ -34,3 +34,5 @@ Read this first when resuming in a new session.
 - springcode.jsonc + configSource: done (2b7db0c)
 - MCP servers, /mcp, /config, logo toggle, sidebar dividers: merged to main (2430f02)
 - Chat tidy (collapsible thinking, grouped tool rows, row cursor): merged to main (c499cbf), on top of qwen's /statusline, mouse scrolling and esc-interrupt
+- Agents, sub-agents, skills, LM Studio model loading: merged to main (78b6a52)
+- Release flow (release.yml, install.sh, --version): v0.1.0 released 2026-11-29 — https://github.com/fewmysteriessolved/springcode/releases/tag/v0.1.0
