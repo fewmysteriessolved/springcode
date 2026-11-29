@@ -188,7 +188,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Store:        store,
 		Window:       model.Context,
 	}
-	if _, err := tea.NewProgram(ui.New(deps), tea.WithAltScreen()).Run(); err != nil {
+	// Cell motion is enough: the chat viewport only needs wheel events.
+	if _, err := tea.NewProgram(ui.New(deps), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run(); err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitRuntime
 	}
