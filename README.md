@@ -28,6 +28,8 @@ opencode's config files, so an existing opencode setup works unchanged.
 - [Quick start](#quick-start)
 - [The screen](#the-screen)
 - [Working with the agent](#working-with-the-agent)
+- [Commands](#commands)
+- [Modes](#modes)
 - [Keys](#keys)
 - [Command line](#command-line)
 - [Configuration](#configuration)
@@ -256,6 +258,35 @@ You can set defaults so you aren't asked every time. These are opencode's
 Each value is `allow`, `ask` or `deny`. `edit` also covers `write`, unless you
 set `write` yourself. `"permission": "allow"` allows everything.
 
+## Commands
+
+Type `/` at the start of the input to open a filtered list of commands above
+it. `up`/`down` move, `tab` completes, `enter` runs, `esc` closes the list.
+
+| Command | What it does |
+| --- | --- |
+| `/model` (`/models`) | pick a model (`ctrl+o`) |
+| `/sessions` | open a session (`ctrl+s`) |
+| `/new` | start a new session |
+| `/plan` | switch to PLAN mode |
+| `/build` | switch to BUILD mode |
+| `/sidebar` | show or hide the sidebar for this run |
+| `/statusbar` | show or hide the status bar for this run |
+| `/copy` | copy the last answer to the clipboard (OSC 52) |
+| `/help` | list keys and commands |
+| `/exit` (`/quit`) | quit at once |
+
+`ctrl+p` opens the same commands as a centred, filterable menu with the key
+hints. Text such as `/unknown` is not sent to the model.
+
+## Modes
+
+`tab` switches between **BUILD** (orange pill) and **PLAN** (sienna pill).
+BUILD is the default and has every tool. In PLAN the model gets no `edit` or
+`write` tool, `shell` always asks for approval, and a one-line instruction asks
+it to propose a plan instead of changing files. If you switch while a turn is
+running, the new mode starts with your next message.
+
 ## Keys
 
 | Key | Action |
@@ -263,10 +294,13 @@ set `write` yourself. `"permission": "allow"` allows everything.
 | `enter` | send the message |
 | `shift+enter` / `alt+enter` | new line |
 | `enter` on an empty input | expand folded diffs |
-| `ctrl+c` | stop the running turn; quit when idle |
+| `ctrl+c` | stop the running turn; press twice to quit |
 | `pgup` / `pgdn` | scroll the chat |
 | `ctrl+o` | pick a model |
 | `ctrl+s` | open a session |
+| `ctrl+p` | open the command menu |
+| `tab` | switch between BUILD and PLAN (completes a command while the `/` list is open) |
+| `/` | at the start of the input, open the command list |
 | `y` / `a` / `n` / `esc` | approval box: yes / always this session / no / no |
 
 ## Command line
