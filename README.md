@@ -556,7 +556,7 @@ agent files, so existing ones work.
 | --- | --- |
 | `~/.config/opencode/agents/*.md` | `configSource` is `both` or `opencode` |
 | `~/.config/springcode/agents/*.md` | `configSource` is `both` or `springcode` |
-| `<project>/.opencode/agents/*.md` | always, for the project |
+| `<project>/.opencode/agents/*.md` | `configSource` is `both` or `opencode` |
 | the `agents` block in a config file | with that file (opencode's older `agent` block works too) |
 
 Later ones win when two share a name; the file name is the agent's name.
@@ -669,7 +669,7 @@ resources; the model reads them with `read` when the skill points at them.
 | `~/.config/opencode/skills/` | `configSource` is `both` or `opencode` |
 | `~/.config/springcode/skills/` | `configSource` is `both` or `springcode` |
 | `~/.claude/skills/` | unless `skills.claude` is `false` |
-| `<project>/.opencode/skills/` | always, for the project |
+| `<project>/.opencode/skills/` | `configSource` is `both` or `opencode` |
 | `<project>/.claude/skills/` | unless `skills.claude` is `false` |
 | folders in `skills.paths` | always |
 
@@ -678,8 +678,9 @@ nesting is not searched. Later ones win by name.
 
 The model gets a `skill` tool whose description lists each skill as
 `- name: description`; calling it with a name returns the body and the list of
-the folder's other files. It only reads, so it never asks for approval. Its cost
-shows as its own row under **tools** in the sidebar's context breakdown.
+the folder's other files. It only reads, so it never asks for approval, in PLAN
+too. Its cost shows as its own `skills` row under **tools** in the sidebar's
+context breakdown, next to `builtin` and any MCP servers.
 
 `/skills` lists the skills with their source and description. **space** turns
 the selected one off or on, saved at once as `skills.disabled`:
