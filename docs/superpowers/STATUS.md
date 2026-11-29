@@ -23,7 +23,7 @@ Read this first when resuming in a new session.
 | 4 Tools + permissions | done (03c81ef) |
 | 5 Snapshot | done (58fbed2) |
 | 6 Sessions | done (60e79eb) |
-| 7 Agent loop | not started |
+| 7 Agent loop | done (8ec3045) |
 | 8 UI shell | not started |
 | 9 Sidebar + status bar | not started |
 | 10 Dialogs | not started |
