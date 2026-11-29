@@ -1,0 +1,82 @@
+package tool
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/fewmysteriessolved/springcode/internal/provider"
+)
+
+type readTool struct{}
+
+func (readTool) Name() string          { return "read" }
+func (readTool) Def() provider.ToolDef { return def("read") }
+func (readTool) Permission(args json.RawMessage) (string, string) {
+	return "read", pathOf(args)
+}
+
+func (readTool) Run(c Context, args json.RawMessage) (Result, error) {
+	var a struct {
+		Path          string
+		Offset, Limit int
+	}
+	if err := parse(args, &a); err != nil {
+		return Result{}, err
+	}
+	full := resolve(c, a.Path)
+	st, err := os.Stat(full)
+	if err != nil {
+		return Result{}, fmt.Errorf("File not found: %s", a.Path)
+	}
+	offset, limit := max(a.Offset, 1), a.Limit
+	if limit <= 0 || limit > maxLines {
+		limit = maxLines
+	}
+	var all []string
+	if st.IsDir() {
+		all, err = dirEntries(full)
+	} else {
+		var b []byte
+		if b, err = os.ReadFile(full); err == nil {
+			all = splitLines(strings.ReplaceAll(string(b), "\r\n", "\n"))
+		}
+	}
+	if err != nil {
+		return Result{}, err
+	}
+	if offset > len(all) && len(all) > 0 {
+		return Result{}, fmt.Errorf("offset %d is beyond the end (%d lines)", offset, len(all))
+	}
+	end := min(offset-1+limit, len(all))
+	var sb strings.Builder
+	for i := offset - 1; i < end; i++ {
+		if st.IsDir() {
+			sb.WriteString(all[i] + "\n")
+		} else {
+			fmt.Fprintf(&sb, "%d: %s\n", i+1, all[i])
+		}
+	}
+	out := Cap(sb.String())
+	if end < len(all) && !strings.Contains(out, "[output truncated") {
+		out += fmt.Sprintf("\n[%d more lines; continue with offset %d]", len(all)-end, end+1)
+	}
+	return Result{Output: out, Title: a.Path}, nil
+}
+
+// dirEntries lists a directory's entries, directories suffixed with "/".
+func dirEntries(dir string) ([]string, error) {
+	es, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(es))
+	for i, e := range es {
+		out[i] = e.Name()
+		if e.IsDir() {
+			out[i] += "/"
+		}
+	}
+	return out, nil
+}

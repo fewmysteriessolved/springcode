@@ -1,0 +1,135 @@
+// Package tool defines the built-in tools the model can call.
+package tool
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	"github.com/fewmysteriessolved/springcode/internal/provider"
+	"github.com/fewmysteriessolved/springcode/prompts"
+)
+
+// Context carries the working directory and cancellation for one call.
+type Context struct {
+	Dir string
+	Ctx context.Context
+}
+
+// Result is a tool's outcome. Title is a one-line summary for the chat;
+// Diff is a unified diff, set only by write and edit.
+type Result struct {
+	Output string
+	Title  string
+	Diff   string
+}
+
+type Tool interface {
+	Name() string
+	Def() provider.ToolDef
+	// Permission returns the action (the tool name) and the resource it touches.
+	Permission(args json.RawMessage) (action, resource string)
+	Run(c Context, args json.RawMessage) (Result, error)
+}
+
+type Registry struct {
+	order  []Tool
+	byName map[string]Tool
+}
+
+func NewRegistry(tools ...Tool) *Registry {
+	r := &Registry{byName: map[string]Tool{}}
+	for _, t := range tools {
+		r.order = append(r.order, t)
+		r.byName[t.Name()] = t
+	}
+	return r
+}
+
+func (r *Registry) Defs() []provider.ToolDef {
+	defs := make([]provider.ToolDef, len(r.order))
+	for i, t := range r.order {
+		defs[i] = t.Def()
+	}
+	return defs
+}
+
+func (r *Registry) Get(name string) (Tool, bool) {
+	t, ok := r.byName[name]
+	return t, ok
+}
+
+// Source reports where a tool comes from; always "builtin" in phase 1.
+func (r *Registry) Source(name string) string { return "builtin" }
+
+// Builtins returns all built-in tools in a fixed order.
+func Builtins() []Tool {
+	return []Tool{readTool{}, writeTool{}, editTool{}, globTool{}, grepTool{}, listTool{}, shellTool{}}
+}
+
+const (
+	maxLines = 2000
+	maxBytes = 50 * 1024
+)
+
+// Cap limits s to 2000 lines or 50 KB and appends a notice when it cut.
+func Cap(s string) string {
+	cut := len(s)
+	lines := 0
+	for i := 0; i < len(s); i++ {
+		if i >= maxBytes {
+			cut = i
+			break
+		}
+		if s[i] == '\n' {
+			lines++
+			if lines == maxLines {
+				cut = i
+				break
+			}
+		}
+	}
+	if cut >= len(s) {
+		return s
+	}
+	more := strings.Count(s[cut:], "\n")
+	if s[cut] == '\n' {
+		more = strings.Count(s[cut+1:], "\n")
+		if !strings.HasSuffix(s, "\n") {
+			more++
+		}
+	}
+	return s[:cut] + fmt.Sprintf("\n[output truncated: %d more lines]", more)
+}
+
+// def builds the ToolDef for a tool from its embedded prompt files.
+func def(name string) provider.ToolDef {
+	return provider.ToolDef{Name: name, Description: prompts.Tool(name), Schema: json.RawMessage(prompts.Schema(name))}
+}
+
+// resolve makes p absolute against the working directory ("" means the directory itself).
+func resolve(c Context, p string) string {
+	if p == "" {
+		return c.Dir
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Join(c.Dir, p)
+}
+
+func parse(args json.RawMessage, v any) error {
+	if err := json.Unmarshal(args, v); err != nil {
+		return fmt.Errorf("invalid arguments: %w", err)
+	}
+	return nil
+}
+
+// pathOf extracts the "path" argument for Permission, ignoring errors.
+func pathOf(args json.RawMessage) string {
+	var a struct{ Path string }
+	_ = json.Unmarshal(args, &a)
+	return a.Path
+}

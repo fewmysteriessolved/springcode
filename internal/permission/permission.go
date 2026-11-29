@@ -1,0 +1,46 @@
+// Package permission decides whether a tool call is allowed, needs the
+// user's approval, or is denied.
+package permission
+
+const (
+	Allow = "allow"
+	Ask   = "ask"
+	Deny  = "deny"
+)
+
+// Rules maps an action to allow, ask or deny.
+type Rules struct {
+	byAction map[string]string
+}
+
+var defaults = map[string]string{
+	"read": Allow, "glob": Allow, "grep": Allow, "list": Allow,
+	"write": Ask, "edit": Ask, "shell": Ask,
+}
+
+// NewRules layers a config permission map over the defaults. The config key
+// "bash" is an alias for the shell action; invalid values are ignored.
+func NewRules(cfg map[string]string) Rules {
+	by := make(map[string]string, len(defaults))
+	for k, v := range defaults {
+		by[k] = v
+	}
+	for k, v := range cfg {
+		if v != Allow && v != Ask && v != Deny {
+			continue
+		}
+		if k == "bash" {
+			k = "shell"
+		}
+		by[k] = v
+	}
+	return Rules{byAction: by}
+}
+
+// Decide returns "allow", "ask" or "deny" for an action. Unknown actions ask.
+func (r Rules) Decide(action, resource string) string {
+	if v, ok := r.byAction[action]; ok {
+		return v
+	}
+	return Ask
+}
