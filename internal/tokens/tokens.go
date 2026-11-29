@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/lmstudio"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 )
 
@@ -95,7 +95,7 @@ func Window(m config.Model, lmBaseURL, apiKey string, hc *http.Client) int {
 	if hc == nil {
 		hc = &http.Client{Timeout: 5 * time.Second}
 	}
-	root := strings.TrimSuffix(strings.TrimRight(lmBaseURL, "/"), "/v1")
+	root := lmstudio.Root(lmBaseURL)
 	req, err := http.NewRequest(http.MethodGet, root+"/api/v1/models", nil)
 	if err != nil {
 		return 0
