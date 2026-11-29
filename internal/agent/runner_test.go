@@ -1051,3 +1051,32 @@ func TestCloseUnblocksPump(t *testing.T) {
 		t.Fatalf("goroutines: %d before, %d after Close\n%s", base, now, buf[:runtime.Stack(buf, true)])
 	}
 }
+
+// CloseWithin gives up waiting after its bound when a sub-agent ignores
+// cancellation, and a second call (the deferred one at exit) is bounded too.
+func TestCloseWithinBounded(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	stuck := make(chan struct{})
+	started := make(chan struct{})
+	muse := &fakeProv{reply: func(context.Context, int, provider.Request) []provider.Event { return textReply("ok") }}
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3,
+		func(context.Context, string) error { close(started); <-stuck; return nil }) // ignores ctx
+	collect(t, r, nil)
+	if _, err := r.Start(context.Background(), "muse", "d", "p", "", true); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	for i := 0; i < 2; i++ {
+		begin := time.Now()
+		if r.CloseWithin(50 * time.Millisecond) {
+			t.Fatalf("call %d: closed although a sub-agent is stuck", i)
+		}
+		if d := time.Since(begin); d > time.Second {
+			t.Fatalf("call %d took %v", i, d)
+		}
+	}
+	close(stuck)
+	if !r.CloseWithin(5 * time.Second) {
+		t.Fatal("not closed once the sub-agent let go")
+	}
+}

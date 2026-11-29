@@ -143,20 +143,15 @@ func (a *app) quit() tea.Cmd {
 		// Close cancels every sub-agent and waits for it: off the loop, and
 		// not forever if a tool ignores its cancellation.
 		return tea.Sequence(func() tea.Msg {
-			done := make(chan struct{})
-			go func() { r.Close(); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(quitWait):
-			}
+			r.CloseWithin(QuitWait)
 			return nil
 		}, tea.Quit)
 	}
 	return tea.Quit
 }
 
-// quitWait bounds how long quitting waits for the sub-agents to stop.
-const quitWait = 3 * time.Second
+// QuitWait bounds how long quitting waits for the sub-agents to stop.
+const QuitWait = 3 * time.Second
 
 // newSession starts a fresh session in the same directory.
 func (a *app) newSession() tea.Cmd {

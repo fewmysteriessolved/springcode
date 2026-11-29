@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
@@ -461,6 +462,22 @@ func (r *Runner) Close() {
 		r.pumpWG.Wait()
 		close(r.events)
 	})
+}
+
+// CloseWithin is Close that waits at most d, for quitting when a tool
+// ignores its cancellation. It reports whether closing finished; if not,
+// it goes on in the background. Every call is bounded, a second one too.
+func (r *Runner) CloseWithin(d time.Duration) bool {
+	done := make(chan struct{})
+	go func() { r.Close(); close(done) }()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 // TakeResults returns the reports finished since the last call, in

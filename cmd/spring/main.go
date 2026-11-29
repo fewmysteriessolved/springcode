@@ -201,7 +201,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Defs: defs, Parent: ag, Store: store, MaxParallel: spring.MaxParallel,
 		Resolve: resolver(cfg), Ensure: ensureModel(cfg, ask),
 	})
-	defer runner.Close()
+	// Bounded like quitting from the UI: a tool that ignores its
+	// cancellation must not keep the process from exiting.
+	defer runner.CloseWithin(ui.QuitWait)
 	ag.Runner = runner
 	ag.Tools = tool.NewRegistry(parentTools(runner, enabledSkills(allSkills, spring.SkillsDisabled))...)
 
