@@ -19,7 +19,7 @@ Read this first when resuming in a new session.
 |---|---|
 | 1 Config | done (f8b41eb) |
 | 2 Provider | done (843a16c) |
-| 3 Tokens | not started |
+| 3 Tokens | done (92f8ba2) |
 | 4 Tools + permissions | not started |
 | 5 Snapshot | not started |
 | 6 Sessions | not started |
