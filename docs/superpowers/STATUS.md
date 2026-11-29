@@ -24,7 +24,7 @@ Read this first when resuming in a new session.
 | 5 Snapshot | done (58fbed2) |
 | 6 Sessions | done (60e79eb) |
 | 7 Agent loop | done (8ec3045) |
-| 8 UI shell | not started |
+| 8 UI shell | done (f215734) |
 | 9 Sidebar + status bar | not started |
 | 10 Dialogs | not started |
 | 11 Binary + E2E + README | not started |
