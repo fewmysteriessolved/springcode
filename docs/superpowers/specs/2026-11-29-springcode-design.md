@@ -134,3 +134,26 @@ Each phase can be used on its own. The design covers all of them; planning start
 - Which tokenizer approximation to use.
 - Test strategy. Use a mock OpenAI-compatible server.
 - Exact keybinds, except Tab for switching modes, as in opencode.
+
+## Addendum (2026-11-29): commands, menu, modes (owner approved)
+
+- **Slash commands:** typing `/` at the start of the input opens a filtered list above it. Tab or enter completes and runs the selected command, and esc closes the list. The commands are:
+  - `/model` (alias `/models`)
+  - `/sessions`
+  - `/new`
+  - `/plan`
+  - `/build`
+  - `/sidebar`
+  - `/statusbar`
+  - `/copy` (copies the last answer)
+  - `/help`
+  - `/exit` (alias `/quit`)
+  - `/compact` and `/undo` arrive in phase 4.
+- **Command menu:** ctrl+p opens the same commands as a centred, filterable menu that shows key hints. Terminals never receive cmd, so ctrl+p is the key.
+- **Modes:** Tab toggles BUILD ↔ PLAN, except while the `/` list is open.
+  - PLAN does not send `edit` or `write` to the model at all.
+  - In PLAN, `shell` always asks.
+  - PLAN appends one line from `prompts/plan.txt` to the system prompt, and that line is counted in the breakdown.
+  - The mode pill shows `PLAN` in sienna or `BUILD` in orange.
+- **Why:** this gives parity with opencode's command and mode flow, and removing tools in PLAN saves tokens.
+- **Alternative rejected:** keeping `edit`/`write` visible in PLAN and denying them only at call time. Rejected because it wastes tokens and invites failed calls.
