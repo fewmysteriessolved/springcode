@@ -210,7 +210,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		mgr.StartAll()
 		mgr.Wait()
 		go drainPrint(runner)
-		return runPrint(ag, prompt, stdout, stderr)
+		return runPrint(ag, runner, prompt, stdout, stderr)
 	}
 
 	// Snapshot and window lookup run inside the UI, after the first frame.
@@ -318,8 +318,28 @@ func drainPrint(r *agent.Runner) {
 }
 
 // runPrint runs one turn: answer text to stdout, one line per tool to
-// stderr, and every permission request denied.
-func runPrint(ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
+// stderr, and every permission request denied. When the turn started
+// sub-agents, it waits for them and answers their reports in further
+// turns, so the exit follows the last of them.
+func runPrint(ag *agent.Agent, r *agent.Runner, prompt string, stdout, stderr io.Writer) int {
+	for text := prompt; ; text = "" {
+		if code := printTurn(ag, text, stdout, stderr); code != exitOK {
+			return code
+		}
+		if r == nil {
+			return exitOK
+		}
+		if err := r.Wait(context.Background()); err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitRuntime
+		}
+		if r.Pending() == 0 {
+			return exitOK
+		}
+	}
+}
+
+func printTurn(ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
 	out := make(chan agent.Event)
 	go ag.Run(context.Background(), prompt, out)
 	names := map[string]string{}

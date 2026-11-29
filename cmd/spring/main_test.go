@@ -3,11 +3,16 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/fewmysteriessolved/springcode/internal/testutil"
@@ -206,5 +211,104 @@ func TestConfigSourceFlag(t *testing.T) {
 	_, stderr, code = runSpringEnv(t, bin, t.TempDir(), env, "--config-source", "bogus", "--print", "hi")
 	if code != 2 {
 		t.Fatalf("bad flag: exit %d, stderr %q", code, stderr)
+	}
+}
+
+// TestPrintSubagentEndToEnd: the main model calls the subagent tool, the
+// sub-agent answers on its own model, and --print waits for it and answers
+// the background result before exiting.
+func TestPrintSubagentEndToEnd(t *testing.T) {
+	bin := build(t)
+	dir := t.TempDir()
+	scDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(scDir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scDir, "springcode.jsonc"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agentFile := "---\ndescription: Answers small questions\nmode: subagent\nmodel: mock/m2\n---\nYou answer briefly.\n"
+	if err := os.WriteFile(filepath.Join(scDir, "agents", "muse.md"), []byte(agentFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Requests are routed by model, because the child's request and the
+	// parent's next one race.
+	var mu sync.Mutex
+	var parent, child []string
+	parentN := 0
+	sse := func(w http.ResponseWriter, payloads ...string) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, p := range payloads {
+			fmt.Fprintf(w, "data: %s\n\n", p)
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		defer mu.Unlock()
+		stop := `{"choices":[{"delta":{},"finish_reason":"stop"}]}`
+		if req.Model == "m2" {
+			child = append(child, string(body))
+			sse(w, `{"choices":[{"delta":{"content":"child-says-42"}}]}`, stop)
+			return
+		}
+		parent = append(parent, string(body))
+		parentN++
+		if parentN == 1 {
+			args, _ := json.Marshal(map[string]string{"agent": "muse", "description": "ask", "prompt": "what is the answer?"})
+			call, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{
+				"tool_calls": []any{map[string]any{"index": 0, "id": "c1", "type": "function",
+					"function": map[string]any{"name": "subagent", "arguments": string(args)}}}}}}})
+			sse(w, string(call), `{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`)
+			return
+		}
+		sse(w, `{"choices":[{"delta":{"content":"parent-done"}}]}`, stop)
+	}))
+	defer srv.Close()
+
+	cfg := filepath.Join(t.TempDir(), "opencode.jsonc")
+	body := `{"model": "mock/m1",
+  "provider": {"mock": {"npm": "@ai-sdk/openai-compatible", "name": "Mock",
+    "options": {"baseURL": "` + srv.URL + `", "apiKey": "k"},
+    "models": {"m1": {"name": "M1", "limit": {"context": 8000}}, "m2": {"name": "M2", "limit": {"context": 8000}}}}}
+}`
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := runSpringEnv(t, bin, dir,
+		[]string{"OPENCODE_CONFIG=" + cfg, "SPRINGCODE_CONFIG=" + filepath.Join(scDir, "springcode.jsonc")},
+		"--print", "ask muse")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(child) != 1 || !strings.Contains(child[0], "what is the answer?") {
+		t.Fatalf("child requests = %d, want 1 with the prompt", len(child))
+	}
+	var req struct {
+		Messages []struct {
+			Role, Content string
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(parent[len(parent)-1]), &req); err != nil {
+		t.Fatal(err)
+	}
+	if len(parent) < 2 || len(req.Messages) == 0 {
+		t.Fatalf("parent made %d requests", len(parent))
+	}
+	got := req.Messages[len(req.Messages)-1]
+	re := regexp.MustCompile(`^<background-result agent="muse" id="[^"]+">child-says-42</background-result>$`)
+	if got.Role != "user" || !re.MatchString(got.Content) {
+		t.Fatalf("parent's last message = %+v, want the background result", got)
+	}
+	if !strings.Contains(stdout, "parent-done") {
+		t.Errorf("stdout = %q", stdout)
 	}
 }
