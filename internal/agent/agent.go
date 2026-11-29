@@ -1,0 +1,269 @@
+// Package agent runs the model/tool loop for one conversation turn.
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/provider"
+	"github.com/fewmysteriessolved/springcode/internal/session"
+	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
+	"github.com/fewmysteriessolved/springcode/prompts"
+)
+
+// Event is anything Run sends to its consumer.
+type Event interface{}
+
+type TextEvent struct{ Text string }
+
+type ToolStartEvent struct{ ID, Name, Args string }
+
+type ToolEndEvent struct {
+	ID     string
+	Result tool.Result
+	Err    error
+}
+
+// PermissionEvent asks the consumer to approve a tool call. Reply is
+// buffered, so answering never blocks.
+type PermissionEvent struct {
+	ID, Action, Resource string
+	Reply                chan<- bool
+}
+
+type UsageEvent struct{ Breakdown tokens.Breakdown }
+
+// TurnDoneEvent is always the last event of a Run.
+type TurnDoneEvent struct {
+	Err         error
+	Interrupted bool
+}
+
+type Agent struct {
+	Provider provider.Provider
+	Model    string
+	Tools    *tool.Registry
+	Rules    permission.Rules
+	Session  *session.Session
+	Dir      string
+}
+
+const interrupted = "[interrupted]"
+
+// SystemPrompt is the embedded system prompt with the environment filled in.
+func SystemPrompt(dir string) string {
+	return strings.NewReplacer(
+		"${DIR}", dir,
+		"${DATE}", time.Now().Format("2006-01-02"),
+		"${PLATFORM}", runtime.GOOS,
+	).Replace(prompts.System())
+}
+
+// Run appends userText to the session and loops until the model answers
+// without tool calls, ctx is cancelled or an error occurs. The last event
+// sent is always a TurnDoneEvent.
+func (a *Agent) Run(ctx context.Context, userText string, out chan<- Event) {
+	err, intr := a.loop(ctx, userText, out)
+	done := TurnDoneEvent{Err: err, Interrupted: intr}
+	if ctx.Err() == nil {
+		select {
+		case out <- done:
+		case <-ctx.Done():
+			a.sendDoneCancelled(out, done)
+		}
+		return
+	}
+	a.sendDoneCancelled(out, done)
+}
+
+// sendDoneCancelled gives a consumer that is still reading a short grace
+// period to receive the final event, but never blocks forever.
+func (a *Agent) sendDoneCancelled(out chan<- Event, done TurnDoneEvent) {
+	select {
+	case out <- done:
+	case <-time.After(time.Second):
+	}
+}
+
+func (a *Agent) emit(ctx context.Context, out chan<- Event, e Event) bool {
+	select {
+	case out <- e:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (error, bool) {
+	if err := a.Session.Append(provider.Message{Role: provider.User, Content: userText}); err != nil {
+		return err, false
+	}
+	if a.Session.Meta.Title == "" {
+		if err := a.Session.SetTitle(userText); err != nil {
+			return err, false
+		}
+	}
+	system := SystemPrompt(a.Dir)
+	defs := a.Tools.Defs()
+	for {
+		chat := append([]provider.Message(nil), a.Session.Messages...)
+		req := provider.Request{
+			Model:    a.Model,
+			Messages: append([]provider.Message{{Role: provider.System, Content: system}}, chat...),
+			Tools:    defs,
+		}
+		ch, err := a.Provider.Stream(ctx, req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, true
+			}
+			return err, false
+		}
+		var text strings.Builder
+		var calls []provider.ToolCall
+		prompt, cancelled := 0, false
+	stream:
+		for {
+			select {
+			case <-ctx.Done():
+				cancelled = true
+				break stream
+			case ev, ok := <-ch:
+				if !ok {
+					cancelled = ctx.Err() != nil
+					break stream
+				}
+				switch ev.Kind {
+				case provider.TextDelta:
+					text.WriteString(ev.Text)
+					if !a.emit(ctx, out, TextEvent{Text: ev.Text}) {
+						cancelled = true
+						break stream
+					}
+				case provider.ToolCallDone:
+					calls = append(calls, ev.Call)
+				case provider.Usage:
+					prompt = ev.PromptTokens
+				case provider.Done:
+					if ev.Err != nil {
+						return ev.Err, false
+					}
+					break stream
+				}
+			}
+		}
+		if cancelled {
+			return a.saveInterrupted(text.String()), true
+		}
+		b := tokens.Measure(system, defs, a.Tools.Source, chat, prompt)
+		if !a.emit(ctx, out, UsageEvent{Breakdown: b}) {
+			return a.saveInterrupted(text.String()), true
+		}
+		if len(calls) == 0 {
+			if err := a.Session.Append(provider.Message{Role: provider.Assistant, Content: text.String()}); err != nil {
+				return err, false
+			}
+			return nil, false
+		}
+		if intr, err := a.runTools(ctx, out, text.String(), calls); intr || err != nil {
+			return err, intr
+		}
+	}
+}
+
+// saveInterrupted stores the partial assistant text with an interrupted marker.
+func (a *Agent) saveInterrupted(partial string) error {
+	msg := interrupted
+	if partial != "" {
+		msg = partial + " " + interrupted
+	}
+	return a.Session.Append(provider.Message{Role: provider.Assistant, Content: msg})
+}
+
+// runTools executes calls in order. The assistant message and the tool
+// results are saved together afterwards, keeping only calls that got a
+// result, so the stored history is always valid for the next request.
+func (a *Agent) runTools(ctx context.Context, out chan<- Event, text string, calls []provider.ToolCall) (bool, error) {
+	var ran []provider.ToolCall
+	var results []provider.Message
+	stopped := false
+	for _, c := range calls {
+		if ctx.Err() != nil {
+			stopped = true
+			break
+		}
+		content, ok := a.runOne(ctx, out, c)
+		if !ok {
+			stopped = true
+			break
+		}
+		ran = append(ran, c)
+		results = append(results, provider.Message{Role: provider.ToolRole, ToolCallID: c.ID, Content: content})
+	}
+	if stopped {
+		text = strings.TrimSpace(text + " " + interrupted)
+	}
+	if err := a.Session.Append(provider.Message{Role: provider.Assistant, Content: text, ToolCalls: ran}); err != nil {
+		return stopped, err
+	}
+	for _, r := range results {
+		if err := a.Session.Append(r); err != nil {
+			return stopped, err
+		}
+	}
+	return stopped, nil
+}
+
+// runOne handles permission and execution of one call. It returns the
+// content for the tool message, or false if the turn was cancelled first.
+func (a *Agent) runOne(ctx context.Context, out chan<- Event, c provider.ToolCall) (string, bool) {
+	if !a.emit(ctx, out, ToolStartEvent{ID: c.ID, Name: c.Name, Args: c.Args}) {
+		return "", false
+	}
+	finish := func(res tool.Result, err error, content string) (string, bool) {
+		if !a.emit(ctx, out, ToolEndEvent{ID: c.ID, Result: res, Err: err}) && ctx.Err() == nil {
+			return "", false
+		}
+		return content, true
+	}
+	t, ok := a.Tools.Get(c.Name)
+	if !ok {
+		msg := "unknown tool: " + c.Name
+		return finish(tool.Result{Output: msg}, nil, msg)
+	}
+	args := json.RawMessage(c.Args)
+	if strings.TrimSpace(c.Args) == "" {
+		args = json.RawMessage("{}")
+	}
+	action, resource := t.Permission(args)
+	switch a.Rules.Decide(action, resource) {
+	case permission.Deny:
+		msg := "denied by config"
+		return finish(tool.Result{Output: msg}, nil, msg)
+	case permission.Ask:
+		reply := make(chan bool, 1)
+		if !a.emit(ctx, out, PermissionEvent{ID: c.ID, Action: action, Resource: resource, Reply: reply}) {
+			return "", false
+		}
+		select {
+		case allowed := <-reply:
+			if !allowed {
+				msg := "user denied permission"
+				return finish(tool.Result{Output: msg}, nil, msg)
+			}
+		case <-ctx.Done():
+			return "", false
+		}
+	}
+	res, err := t.Run(tool.Context{Dir: a.Dir, Ctx: ctx}, args)
+	content := tool.Cap(res.Output)
+	if err != nil {
+		content = "error: " + err.Error()
+	}
+	return finish(res, err, content)
+}

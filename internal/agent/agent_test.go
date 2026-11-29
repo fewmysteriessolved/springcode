@@ -1,0 +1,374 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/provider"
+	"github.com/fewmysteriessolved/springcode/internal/session"
+	"github.com/fewmysteriessolved/springcode/internal/testutil"
+	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
+)
+
+func delta(s string) string {
+	return `{"choices":[{"delta":{"content":"` + s + `"}}]}`
+}
+
+func usage(p int) string {
+	b, _ := json.Marshal(map[string]any{"choices": []any{}, "usage": map[string]int{"prompt_tokens": p, "completion_tokens": 5}})
+	return string(b)
+}
+
+func toolCall(id, name, args string) string {
+	a, _ := json.Marshal(args)
+	return `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"` + id + `","type":"function","function":{"name":"` + name + `","arguments":` + string(a) + `}}]}}]}`
+}
+
+const finish = `{"choices":[{"delta":{},"finish_reason":"stop"}]}`
+
+func newAgent(t *testing.T, m *testutil.MockServer, cfg map[string]string) (*Agent, string) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := session.Store{Root: filepath.Join(dir, ".sessions")}.New(dir, "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Agent{
+		Provider: provider.NewOpenAI(m.URL, "", nil),
+		Model:    "m",
+		Tools:    tool.NewRegistry(tool.Builtins()...),
+		Rules:    permission.NewRules(cfg),
+		Session:  s,
+		Dir:      dir,
+	}, dir
+}
+
+// run starts the agent and returns the event channel (closed after TurnDone).
+func run(ctx context.Context, a *Agent, text string) <-chan Event {
+	out := make(chan Event)
+	go func() {
+		a.Run(ctx, text, out)
+		close(out)
+	}()
+	return out
+}
+
+func next(t *testing.T, ch <-chan Event) Event {
+	t.Helper()
+	select {
+	case e, ok := <-ch:
+		if !ok {
+			t.Fatal("event channel closed early")
+		}
+		return e
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for event")
+	}
+	return nil
+}
+
+func drain(t *testing.T, ch <-chan Event) []Event {
+	t.Helper()
+	var evs []Event
+	for {
+		select {
+		case e, ok := <-ch:
+			if !ok {
+				return evs
+			}
+			evs = append(evs, e)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out draining events")
+		}
+	}
+}
+
+func lastDone(t *testing.T, evs []Event) TurnDoneEvent {
+	t.Helper()
+	d, ok := evs[len(evs)-1].(TurnDoneEvent)
+	if !ok {
+		t.Fatalf("last event %T, want TurnDoneEvent", evs[len(evs)-1])
+	}
+	return d
+}
+
+func TestLoopTextOnly(t *testing.T) {
+	m := testutil.NewMock(t, []string{delta("Hel"), delta("lo"), finish, usage(100), "[DONE]"})
+	a, _ := newAgent(t, m, nil)
+	evs := drain(t, run(context.Background(), a, "hi there"))
+	var text string
+	var nUsage int
+	for i, e := range evs {
+		switch e := e.(type) {
+		case TextEvent:
+			text += e.Text
+		case UsageEvent:
+			nUsage++
+			if i != len(evs)-2 {
+				t.Errorf("usage at %d of %d", i, len(evs))
+			}
+		}
+	}
+	if text != "Hello" || nUsage != 1 {
+		t.Fatalf("text=%q usage=%d", text, nUsage)
+	}
+	if d := lastDone(t, evs); d.Err != nil || d.Interrupted {
+		t.Fatalf("done = %+v", d)
+	}
+	msgs := a.Session.Messages
+	if len(msgs) != 2 || msgs[0].Role != provider.User || msgs[0].Content != "hi there" ||
+		msgs[1].Role != provider.Assistant || msgs[1].Content != "Hello" {
+		t.Fatalf("session = %+v", msgs)
+	}
+	if a.Session.Meta.Title != "hi there" {
+		t.Fatalf("title = %q", a.Session.Meta.Title)
+	}
+	for _, msg := range msgs {
+		if msg.Role == provider.System {
+			t.Fatal("system prompt stored in session")
+		}
+	}
+	var body struct {
+		Messages []struct{ Role, Content string }
+	}
+	if err := json.Unmarshal(m.Requests()[0], &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Messages[0].Role != "system" || !strings.Contains(body.Messages[0].Content, a.Dir) {
+		t.Fatalf("first message = %+v", body.Messages[0])
+	}
+}
+
+func TestLoopToolRoundTrip(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "read", `{"path":"a.txt"}`), finish, usage(50), "[DONE]"},
+		[]string{delta("done"), finish, usage(80), "[DONE]"},
+	)
+	a, _ := newAgent(t, m, nil)
+	evs := drain(t, run(context.Background(), a, "read it"))
+	var kinds []string
+	for _, e := range evs {
+		switch e := e.(type) {
+		case ToolStartEvent:
+			kinds = append(kinds, "start")
+			if e.ID != "c1" || e.Name != "read" {
+				t.Errorf("start = %+v", e)
+			}
+		case ToolEndEvent:
+			kinds = append(kinds, "end")
+			if e.Err != nil || !strings.Contains(e.Result.Output, "hello file") {
+				t.Errorf("end = %+v", e)
+			}
+		case TextEvent:
+			kinds = append(kinds, "text")
+		}
+	}
+	if strings.Join(kinds, ",") != "start,end,text" {
+		t.Fatalf("kinds = %v", kinds)
+	}
+	if d := lastDone(t, evs); d.Err != nil {
+		t.Fatal(d.Err)
+	}
+	var body struct {
+		Messages []struct {
+			Role       string `json:"role"`
+			ToolCallID string `json:"tool_call_id"`
+			Content    string `json:"content"`
+		}
+	}
+	if err := json.Unmarshal(m.Requests()[1], &body); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, msg := range body.Messages {
+		if msg.Role == "tool" && msg.ToolCallID == "c1" && strings.Contains(msg.Content, "hello file") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no tool message in %s", m.Requests()[1])
+	}
+	if n := len(a.Session.Messages); n != 4 {
+		t.Fatalf("session has %d messages", n)
+	}
+}
+
+func lastToolContent(t *testing.T, m *testutil.MockServer, req int) string {
+	t.Helper()
+	var body struct {
+		Messages []struct{ Role, Content string }
+	}
+	if err := json.Unmarshal(m.Requests()[req], &body); err != nil {
+		t.Fatal(err)
+	}
+	for i := len(body.Messages) - 1; i >= 0; i-- {
+		if body.Messages[i].Role == "tool" {
+			return body.Messages[i].Content
+		}
+	}
+	t.Fatal("no tool message")
+	return ""
+}
+
+func TestLoopPermissionDenied(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "shell", `{"command":"echo hi"}`), finish, "[DONE]"},
+		[]string{delta("ok"), finish, "[DONE]"},
+	)
+	a, _ := newAgent(t, m, nil)
+	ch := run(context.Background(), a, "go")
+	var evs []Event
+	for {
+		e := next(t, ch)
+		evs = append(evs, e)
+		if p, ok := e.(PermissionEvent); ok {
+			if p.Action != "shell" || p.ID != "c1" {
+				t.Errorf("perm = %+v", p)
+			}
+			p.Reply <- false
+		}
+		if _, ok := e.(TurnDoneEvent); ok {
+			break
+		}
+	}
+	if d := lastDone(t, evs); d.Err != nil {
+		t.Fatal(d.Err)
+	}
+	if got := lastToolContent(t, m, 1); got != "user denied permission" {
+		t.Fatalf("tool result = %q", got)
+	}
+}
+
+func TestLoopPermissionDenyRule(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "shell", `{"command":"echo hi"}`), finish, "[DONE]"},
+		[]string{delta("ok"), finish, "[DONE]"},
+	)
+	a, _ := newAgent(t, m, map[string]string{"bash": "deny"})
+	evs := drain(t, run(context.Background(), a, "go"))
+	for _, e := range evs {
+		if _, ok := e.(PermissionEvent); ok {
+			t.Fatal("unexpected PermissionEvent")
+		}
+	}
+	if got := lastToolContent(t, m, 1); got != "denied by config" {
+		t.Fatalf("tool result = %q", got)
+	}
+}
+
+// blockingProvider sends one delta and then waits for cancellation.
+type blockingProvider struct{}
+
+func (blockingProvider) Stream(ctx context.Context, req provider.Request) (<-chan provider.Event, error) {
+	ch := make(chan provider.Event)
+	go func() {
+		defer close(ch)
+		select {
+		case ch <- provider.Event{Kind: provider.TextDelta, Text: "partial"}:
+		case <-ctx.Done():
+			return
+		}
+		<-ctx.Done()
+	}()
+	return ch, nil
+}
+
+func TestLoopCancelKeepsPartial(t *testing.T) {
+	m := testutil.NewMock(t)
+	a, _ := newAgent(t, m, nil)
+	a.Provider = blockingProvider{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := run(ctx, a, "go")
+	for {
+		if _, ok := next(t, ch).(TextEvent); ok {
+			break
+		}
+	}
+	cancel()
+	evs := drain(t, ch)
+	if d := lastDone(t, evs); !d.Interrupted {
+		t.Fatalf("done = %+v", d)
+	}
+	msgs := a.Session.Messages
+	last := msgs[len(msgs)-1]
+	if last.Role != provider.Assistant || last.Content != "partial [interrupted]" {
+		t.Fatalf("last = %+v", last)
+	}
+}
+
+func TestLoopCancelDuringPermission(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "shell", `{"command":"echo hi"}`), finish, "[DONE]"},
+	)
+	a, _ := newAgent(t, m, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := run(ctx, a, "go")
+	for {
+		if _, ok := next(t, ch).(PermissionEvent); ok {
+			break
+		}
+	}
+	cancel()
+	evs := drain(t, ch)
+	if d := lastDone(t, evs); !d.Interrupted {
+		t.Fatalf("done = %+v", d)
+	}
+	for _, msg := range a.Session.Messages {
+		if len(msg.ToolCalls) > 0 {
+			t.Fatalf("unrun tool call kept: %+v", msg)
+		}
+	}
+}
+
+func TestUsageMatchesServer(t *testing.T) {
+	m := testutil.NewMock(t, []string{delta("x"), finish, usage(777), "[DONE]"})
+	a, _ := newAgent(t, m, nil)
+	evs := drain(t, run(context.Background(), a, "hi"))
+	var u *UsageEvent
+	for _, e := range evs {
+		if ue, ok := e.(UsageEvent); ok {
+			u = &ue
+		}
+	}
+	if u == nil {
+		t.Fatal("no usage event")
+	}
+	b := u.Breakdown
+	if b.Total != 777 || b.System+b.Tools+b.Chat != 777 || b.System == 0 || b.Tools == 0 {
+		t.Fatalf("breakdown = %+v", b)
+	}
+}
+
+func TestNoHiddenTokens(t *testing.T) {
+	m := testutil.NewMock(t, []string{delta("a longer assistant answer to pad the chat"), finish, "[DONE]"})
+	a, _ := newAgent(t, m, nil)
+	a.Session.Append(provider.Message{Role: provider.User, Content: "earlier question about the repository layout"})
+	a.Session.Append(provider.Message{Role: provider.Assistant, Content: "earlier answer describing the layout in some detail"})
+	drain(t, run(context.Background(), a, "and now a follow up"))
+	body := m.Requests()[0]
+	if len(body) < 2048 {
+		t.Fatalf("request only %d bytes", len(body))
+	}
+	chat := a.Session.Messages[:3] // the three messages sent in the request
+	est := tokens.Measure(SystemPrompt(a.Dir), a.Tools.Defs(), a.Tools.Source, chat, 0).Total
+	got := len(body) / 4
+	diff := got - est
+	if diff < 0 {
+		diff = -diff
+	}
+	if float64(diff) > 0.10*float64(got) {
+		t.Fatalf("body/4 = %d, estimate = %d (off by more than 10%%)", got, est)
+	}
+}
