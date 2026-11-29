@@ -17,7 +17,7 @@ Read this first when resuming in a new session.
 
 | Task | State |
 |---|---|
-| 1 Config | not started |
+| 1 Config | done (f8b41eb) |
 | 2 Provider | not started |
 | 3 Tokens | not started |
 | 4 Tools + permissions | not started |
