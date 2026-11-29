@@ -170,7 +170,34 @@ func readRawTree(path string) (map[string]any, error) {
 	if tree == nil {
 		tree = map[string]any{}
 	}
+	flattenMCP(tree)
 	return tree, nil
+}
+
+// flattenMCP rewrites one file's MCP servers to the flat shape: entries of
+// {"servers": {...}} move up to mcp.<name>, with flat entries of the same
+// name in that file merged over them. Done per file before merging, it
+// leaves only file order to decide which file wins.
+func flattenMCP(tree map[string]any) {
+	mcp, ok := tree["mcp"].(map[string]any)
+	if !ok {
+		return
+	}
+	nested, ok := mcp["servers"].(map[string]any)
+	if !ok {
+		return
+	}
+	delete(mcp, "servers")
+	for n, e := range nested {
+		m, ok := e.(map[string]any)
+		if !ok {
+			continue
+		}
+		if flat, ok := mcp[n].(map[string]any); ok {
+			m = mergeMaps(m, flat)
+		}
+		mcp[n] = m
+	}
 }
 
 // mcpEntries returns the MCP server objects in tree, from both shapes
@@ -196,31 +223,15 @@ func mcpEntries(tree map[string]any) map[string]map[string]any {
 	return out
 }
 
-// mcpServers merges the server entries of both shapes into fresh maps: the
-// nested {"servers": {...}} ones first, flat entries of the same name over
-// them, so an override in one shape applies to a server defined in the other.
+// mcpServers returns the server entries of a tree whose files were
+// flattened (flattenMCP), as fresh maps.
 func mcpServers(tree map[string]any) map[string]map[string]any {
 	out := map[string]map[string]any{}
 	mcp, _ := tree["mcp"].(map[string]any)
-	if nested, ok := mcp["servers"].(map[string]any); ok {
-		for n, e := range nested {
-			if m, ok := e.(map[string]any); ok {
-				out[n] = mergeMaps(map[string]any{}, m)
-			}
-		}
-	}
 	for n, e := range mcp {
-		m, ok := e.(map[string]any)
-		if !ok {
-			continue
+		if m, ok := e.(map[string]any); ok {
+			out[n] = mergeMaps(map[string]any{}, m)
 		}
-		if _, nestedShape := mcp["servers"].(map[string]any); n == "servers" && nestedShape {
-			continue
-		}
-		if out[n] == nil {
-			out[n] = map[string]any{}
-		}
-		out[n] = mergeMaps(out[n], m)
 	}
 	return out
 }

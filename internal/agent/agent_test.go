@@ -735,3 +735,30 @@ func contains(xs []string, s string) bool {
 	}
 	return false
 }
+
+// A non-builtin tool asks in plan mode even if its source string claims
+// "builtin".
+func TestPlanModeSourcerNamedBuiltinAsks(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "builtin_do", `{}`), finish, "[DONE]"},
+		[]string{delta("ok"), finish, "[DONE]"},
+	)
+	a, _ := newAgent(t, m, map[string]string{"builtin_do": "allow"})
+	a.Extra = func() []tool.Tool { return []tool.Tool{mcpStub{name: "builtin_do", src: "builtin"}} }
+	a.Plan = true
+	ch := run(context.Background(), a, "go")
+	asked := false
+	for {
+		e := next(t, ch)
+		if p, ok := e.(PermissionEvent); ok {
+			asked = true
+			p.Reply <- false
+		}
+		if _, ok := e.(TurnDoneEvent); ok {
+			break
+		}
+	}
+	if !asked {
+		t.Fatal("tool with source \"builtin\" skipped the plan-mode ask")
+	}
+}

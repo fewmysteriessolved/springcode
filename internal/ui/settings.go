@@ -89,6 +89,7 @@ func (a *app) onMCPViewKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			v.input = nil
 		default:
 			in, cmd := v.input.Update(m)
+			setEcho(&in)
 			v.input = &in
 			return a, cmd
 		}
@@ -171,6 +172,9 @@ var envOnly = regexp.MustCompile(`^\{env:[^}]*\}$`)
 // restartMCP restarts a local server; a remote one first asks for its key.
 func (a *app) restartMCP(st mcp.Status) {
 	if st.Kind != "remote" {
+		if st.State == mcp.StateOff {
+			a.enableMCP(st.Name)
+		}
 		a.deps.MCP.Restart(st.Name)
 		a.mcpChanged()
 		return
@@ -178,14 +182,41 @@ func (a *app) restartMCP(st mcp.Status) {
 	ti := textinput.New()
 	ti.Prompt = "> "
 	ti.CharLimit = 0
+	ti.EchoCharacter = '•'
+	ti.EchoMode = textinput.EchoPassword
 	w, _ := a.dialogSize()
 	ti.Width = max(w-4, 10)
 	// Prefill only a reference: a literal secret is never shown back.
 	if ref := strings.TrimPrefix(a.deps.MCP.Config(st.Name).AuthRef, "Bearer "); envOnly.MatchString(ref) {
 		ti.SetValue(ref)
 	}
+	setEcho(&ti)
 	ti.Focus()
 	a.mcpv.input, a.mcpv.inputFor, a.mcpv.msg = &ti, st.Name, ""
+}
+
+// setEcho masks a literal key while it is typed and shows an {env:...}
+// reference (or the start of one) in clear.
+func setEcho(ti *textinput.Model) {
+	v := ti.Value()
+	if strings.HasPrefix(v, "{env:") || (v != "" && strings.HasPrefix("{env:", v)) {
+		ti.EchoMode = textinput.EchoNormal
+	} else {
+		ti.EchoMode = textinput.EchoPassword
+	}
+}
+
+// enableMCP saves "enabled": true for a server started from off, so it
+// stays on at the next start.
+func (a *app) enableMCP(name string) {
+	m := a.deps.MCP
+	cfg := m.Config(name)
+	cfg.Disabled = false
+	m.SetConfig(name, cfg)
+	a.setMCPConfig(name, cfg)
+	a.mcpv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error {
+		return config.SetPath(v, true, append(config.MCPPath(v, name), "enabled")...)
+	}))
 }
 
 // submitAuth saves the entered key as the Authorization header and restarts
@@ -202,18 +233,29 @@ func (a *app) submitAuth() {
 		header = "Bearer " + val
 	}
 	m := a.deps.MCP
+	for _, st := range m.Statuses() {
+		if st.Name == name && st.State == mcp.StateOff {
+			a.enableMCP(name)
+		}
+	}
 	cfg := m.Config(name)
 	headers := map[string]string{}
 	for k, x := range cfg.Headers {
-		headers[k] = x
+		if !strings.EqualFold(k, "Authorization") { // one header, whatever its case was
+			headers[k] = x
+		}
 	}
 	headers["Authorization"] = config.ExpandEnv(header)
 	cfg.Headers, cfg.AuthRef = headers, header
 	m.SetConfig(name, cfg)
 	a.setMCPConfig(name, cfg)
-	v.msg = saveErr(a.saveSpring(func(hv *hujson.Value) error {
-		return config.SetPath(hv, header, append(config.MCPPath(hv, name), "headers", "Authorization")...)
-	}))
+	if msg := saveErr(a.saveSpring(func(hv *hujson.Value) error {
+		hp := append(config.MCPPath(hv, name), "headers")
+		config.DeleteFold(hv, "Authorization", hp...)
+		return config.SetPath(hv, header, append(hp, "Authorization")...)
+	})); msg != "" {
+		v.msg = msg
+	}
 	m.Restart(name)
 	a.mcpChanged()
 }
@@ -542,9 +584,26 @@ func (a *app) cycleRule(key string) tea.Cmd {
 		}
 		a.deps.Config.Permission[key] = next
 	}
-	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPermission(v, key, next) }))
+	// On load, edit also governs a write that has no key of its own. Pin
+	// write at its current decision so the change does not reach it after a
+	// restart.
+	pinWrite := ""
+	if key == "edit" {
+		pinWrite = a.rule("write")
+	}
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error {
+		if pinWrite != "" && findWrite(v) == nil {
+			if err := config.SetPermission(v, "write", pinWrite); err != nil {
+				return err
+			}
+		}
+		return config.SetPermission(v, key, next)
+	}))
 	return nil
 }
+
+// findWrite is the springcode file's permission.write, or nil.
+func findWrite(v *hujson.Value) *hujson.Value { return config.FindPath(v, "permission", "write") }
 
 // applyPendingRules hands rule changes made during a turn to the agent.
 func (a *app) applyPendingRules() {

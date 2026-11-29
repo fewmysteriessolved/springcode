@@ -359,7 +359,8 @@ the change is saved at once and applies at once unless noted.
 (`$SPRINGCODE_CONFIG` or `~/.config/springcode/springcode.jsonc`, created if
 missing, mode 0600), editing it in place so your comments and layout stay.
 opencode's files are never written. With `configSource: "opencode"` nothing is
-written at all (except `configSource` itself): the boxes say `changes last
+written at all (except `configSource` itself). A symlinked file is written
+at its target, so the link stays: the boxes say `changes last
 this session (configSource: opencode)` and changes apply until you quit.
 
 ## Modes
@@ -482,6 +483,9 @@ in the sidebar and `/mcp`, with the reason, and you can start it again from
 `/mcp`. If a server goes away mid-session it becomes `✗ connection lost` and
 its tools are no longer offered. A local server's stderr goes to
 `~/.local/share/springcode/mcp/<server>.log` (up to 1 MB per start).
+
+The name `builtin` is reserved (it labels the built-in tools' token cost); a
+server with that name shows as `✗` until you rename it.
 
 Tools are named `<server>_<tool>` (for example `github_search_repos`), and each
 one is its own permission action, so you can allow or deny them individually:

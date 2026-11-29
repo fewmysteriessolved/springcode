@@ -122,7 +122,10 @@ func New(cfgs map[string]config.MCPServer, opts Options) *Manager {
 	sort.Strings(names)
 	for _, name := range names {
 		s := &server{name: name, cfg: cfgs[name], state: StateStarting}
-		if s.cfg.Disabled {
+		switch {
+		case name == ReservedName:
+			s.state, s.reason = StateFailed, reservedReason
+		case s.cfg.Disabled:
 			s.state = StateOff
 		}
 		m.order = append(m.order, name)
@@ -130,6 +133,11 @@ func New(cfgs map[string]config.MCPServer, opts Options) *Manager {
 	}
 	return m
 }
+
+// ReservedName is the token source of built-in tools; no server may use it.
+const ReservedName = "builtin"
+
+const reservedReason = `the name "builtin" is reserved: rename this server`
 
 // StartAll dials every server still waiting to start, each in its own
 // goroutine. It returns at once.
@@ -153,6 +161,16 @@ func (m *Manager) Start(name string) {
 		return
 	}
 	m.startLocked(s)
+}
+
+// reservedLocked keeps a server named "builtin" failed instead of dialling it.
+func (m *Manager) reservedLocked(s *server) bool {
+	if s.name != ReservedName {
+		return false
+	}
+	s.state, s.reason = StateFailed, reservedReason
+	m.changedLocked(s)
+	return true
 }
 
 // Stop ends a server's connection (the process is closed in the
@@ -217,6 +235,9 @@ func (m *Manager) Config(name string) config.MCPServer {
 }
 
 func (m *Manager) startLocked(s *server) {
+	if m.reservedLocked(s) {
+		return
+	}
 	s.gen++
 	gen := s.gen
 	s.state, s.reason = StateStarting, ""
@@ -235,6 +256,9 @@ func (m *Manager) stopLocked(s *server) {
 		s.cancel = nil
 	}
 	if s.session != nil {
+		// Close the log now: a restart reopens (truncates) the same file
+		// while the old process may still be writing to it.
+		s.log.Close()
 		go closeSession(s.session, s.log)
 	}
 	s.session, s.tools, s.log, s.reason = nil, nil, nil, ""
@@ -317,9 +341,19 @@ func (m *Manager) openLog(name string) *logWriter {
 	return openLog(filepath.Join(m.opts.LogDir, invalidName.ReplaceAllString(name, "_")+".log"))
 }
 
-// changedLocked queues s's status for Next and wakes Wait.
+// changedLocked queues s's status for Next and wakes Wait. A change not yet
+// taken replaces the server's earlier one, so the queue holds at most one
+// entry per server even with no reader (--print).
 func (m *Manager) changedLocked(s *server) {
-	m.queue = append(m.queue, m.statusLocked(s))
+	st := m.statusLocked(s)
+	for i := range m.queue {
+		if m.queue[i].Name == st.Name {
+			m.queue[i] = st
+			m.cond.Broadcast()
+			return
+		}
+	}
+	m.queue = append(m.queue, st)
 	m.cond.Broadcast()
 }
 

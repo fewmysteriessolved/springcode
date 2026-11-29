@@ -504,3 +504,83 @@ func TestConfigOpensMCP(t *testing.T) {
 		t.Fatal("enter on MCP servers did not open /mcp")
 	}
 }
+
+// Cycling "Approve edit" also pins write, so a restart (NewRules, where edit
+// governs a missing write) keeps write where it was.
+func TestConfigEditPinsWrite(t *testing.T) {
+	path := springFile(t, "")
+	a, ag := configApp(t)
+	a.openConfig()
+	selectConfig(t, a, "Approve edit")
+	a.Update(kp("enter")) // ask → deny
+	if ag.Rules.Decide("edit", "") != permission.Deny || ag.Rules.Decide("write", "") != permission.Ask {
+		t.Fatalf("session: edit %s write %s", ag.Rules.Decide("edit", ""), ag.Rules.Decide("write", ""))
+	}
+	cfg, err := config.Load(path, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := permission.NewRules(cfg.Permission)
+	if r.Decide("edit", "") != permission.Deny || r.Decide("write", "") != permission.Ask {
+		t.Fatalf("after reload: edit %s write %s", r.Decide("edit", ""), r.Decide("write", ""))
+	}
+}
+
+// r on an off server starts it and saves enabled: true.
+func TestMcpRestartOffSavesEnabled(t *testing.T) {
+	path := springFile(t, "")
+	a, _, _ := settingsApp(t, spring(), map[string]config.MCPServer{"gh": {Command: []string{"gh"}, Disabled: true}})
+	a.openMCP()
+	a.Update(kp("r"))
+	pumpMCP(t, a, "gh", "running")
+	if got := at(readJSON(t, path), "mcp", "gh", "enabled"); got != true {
+		t.Fatalf("enabled = %v", got)
+	}
+	if a.deps.MCP.Config("gh").Disabled {
+		t.Error("in-memory config still disabled")
+	}
+}
+
+// A literal key is masked while typed; an {env:...} reference is shown.
+func TestMcpKeyInputMasked(t *testing.T) {
+	springFile(t, "")
+	a, _, _ := settingsApp(t, spring(), map[string]config.MCPServer{"remote": {URL: "https://r/mcp"}})
+	a.openMCP()
+	a.Update(kp("r"))
+	for _, r := range "sk-secret" {
+		a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	got := plain(a.View())
+	if strings.Contains(got, "sk-secret") || !strings.Contains(got, "•••") {
+		t.Errorf("literal key not masked:\n%s", got)
+	}
+	a.mcpv.input.SetValue("")
+	for _, r := range "{env:TOK}" {
+		a.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	if got := plain(a.View()); !strings.Contains(got, "{env:TOK}") {
+		t.Errorf("env reference masked:\n%s", got)
+	}
+}
+
+// An existing header in another case is replaced, not duplicated.
+func TestMcpReauthReplacesHeaderCaseInsensitive(t *testing.T) {
+	path := springFile(t, `{"mcp": {"remote": {"url": "https://r/mcp", "headers": {"authorization": "Bearer old", "X-Other": "1"}}}}`)
+	a, f, _ := settingsApp(t, spring(), map[string]config.MCPServer{
+		"remote": {URL: "https://r/mcp", Headers: map[string]string{"authorization": "Bearer old", "X-Other": "1"}}})
+	a.openMCP()
+	a.Update(kp("r"))
+	a.mcpv.input.SetValue("newkey")
+	a.Update(kp("enter"))
+	pumpMCP(t, a, "remote", "running")
+	h, _ := at(readJSON(t, path), "mcp", "remote", "headers").(map[string]any)
+	if len(h) != 2 || h["Authorization"] != "Bearer newkey" || h["X-Other"] != "1" {
+		t.Fatalf("file headers = %v", h)
+	}
+	f.mu.Lock()
+	got := f.cfgs["remote"].Headers
+	f.mu.Unlock()
+	if len(got) != 2 || got["Authorization"] != "Bearer newkey" {
+		t.Fatalf("dial headers = %v", got)
+	}
+}

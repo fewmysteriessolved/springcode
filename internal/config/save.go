@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/tailscale/hujson"
 )
@@ -20,6 +21,10 @@ import (
 func SaveSpring(path string, patch func(v *hujson.Value) error) error {
 	if path == "" {
 		return errors.New("no springcode config path")
+	}
+	// A symlinked file (dotfiles) is written at its target; the link stays.
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
 	}
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) || (err == nil && len(bytes.TrimSpace(b)) == 0) {
@@ -136,17 +141,56 @@ func DeletePath(v *hujson.Value, path ...string) bool {
 	}
 	last := i == len(obj.Members)-1
 	trailing := obj.Members[i].Value.AfterExtra != nil
+	// Comments before the removed member stay in the file: before the next
+	// member, or before the closing brace.
+	var kept hujson.Extra
+	if before := obj.Members[i].Name.BeforeExtra; hasComment(before) {
+		kept = append(hujson.Extra{}, bytes.TrimRight(before, " \t\r\n")...)
+	}
 	obj.Members = append(obj.Members[:i:i], obj.Members[i+1:]...)
+	if kept != nil {
+		if i < len(obj.Members) {
+			obj.Members[i].Name.BeforeExtra = append(kept, obj.Members[i].Name.BeforeExtra...)
+		} else {
+			after := obj.AfterExtra
+			if len(after) == 0 {
+				after = hujson.Extra("\n")
+			}
+			obj.AfterExtra = append(kept, after...)
+		}
+	}
 	if last && len(obj.Members) > 0 && trailing {
 		// Keep the trailing-comma style on the new last member.
 		if m := &obj.Members[len(obj.Members)-1]; m.Value.AfterExtra == nil {
 			m.Value.AfterExtra = hujson.Extra{}
 		}
 	}
-	if len(obj.Members) == 0 {
+	if len(obj.Members) == 0 && !hasComment(obj.AfterExtra) {
 		obj.AfterExtra = nil
 	}
 	return true
+}
+
+// DeleteFold removes every member of the object at path whose name equals
+// key ignoring case (header names, say).
+func DeleteFold(v *hujson.Value, key string, path ...string) {
+	p := FindPath(v, path...)
+	if p == nil {
+		return
+	}
+	obj, ok := p.Value.(*hujson.Object)
+	if !ok {
+		return
+	}
+	for i := len(obj.Members) - 1; i >= 0; i-- {
+		if lit, ok := obj.Members[i].Name.Value.(hujson.Literal); ok && strings.EqualFold(lit.String(), key) {
+			DeletePath(v, append(append([]string{}, path...), lit.String())...)
+		}
+	}
+}
+
+func hasComment(e hujson.Extra) bool {
+	return bytes.Contains(e, []byte("//")) || bytes.Contains(e, []byte("/*"))
 }
 
 // SetPermission sets permission.<key>. A bare-string permission ("allow"
@@ -203,7 +247,18 @@ func appendMember(obj *hujson.Object, key string, val hujson.ValueTrimmed, depth
 		} else if ind, ok := lineIndent(obj.Members[0].Name.BeforeExtra); ok {
 			before = hujson.Extra("\n" + ind)
 		}
+		// A comment on the last member's line (after its comma) stays there.
+		if i := bytes.IndexByte(obj.AfterExtra, '\n'); i > 0 && hasComment(obj.AfterExtra[:i]) {
+			before = append(append(hujson.Extra{}, obj.AfterExtra[:i]...), before...)
+			obj.AfterExtra = append(hujson.Extra{}, obj.AfterExtra[i:]...)
+		}
 	} else {
+		// Comments in an empty object (a commented-out entry) go before the
+		// new member, so they stay in the file.
+		if hasComment(obj.AfterExtra) {
+			kept := bytes.TrimRight(obj.AfterExtra, " \t\r\n")
+			before = append(append(hujson.Extra{}, kept...), before...)
+		}
 		obj.AfterExtra = hujson.Extra("\n" + repeat(unit, depth))
 	}
 	m := hujson.ObjectMember{

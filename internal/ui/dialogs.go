@@ -435,8 +435,8 @@ func (a *app) estimateUsage() tokens.Breakdown {
 	if ag.Session != nil {
 		msgs = ag.Session.Messages
 	}
-	reg := ag.Registry()
-	return tokens.Measure(ag.SystemText(), ag.ToolDefs(), reg.Source, msgs, 0)
+	reg := ag.Registry() // one registry for both, so defs and sources agree
+	return tokens.Measure(ag.SystemText(), ag.DefsOf(reg), reg.Source, msgs, 0)
 }
 
 // itemsFromMessages rebuilds transcript items. Tool results become collapsed

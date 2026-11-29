@@ -191,23 +191,64 @@ func TestStartAllDoesNotBlock(t *testing.T) {
 // Next delivers each state change, in order, for the UI.
 func TestNextReportsChanges(t *testing.T) {
 	d := newDialer()
+	gate := make(chan struct{})
+	d.block["one"] = gate
 	d.set("one", newFake(), nil)
 	m := managerWith(d, map[string]config.MCPServer{"one": {Command: []string{"x"}}})
 	defer m.Close()
 	m.StartAll()
-	var states []State
-	for len(states) < 2 {
-		st, ok := m.Next()
-		if !ok {
-			t.Fatal("Next closed early")
-		}
-		if st.Name != "one" {
-			t.Fatalf("status for %q", st.Name)
-		}
-		states = append(states, st.State)
+	if st, ok := m.Next(); !ok || st.Name != "one" || st.State != StateStarting {
+		t.Fatalf("first = %+v, %v", st, ok)
 	}
-	if states[0] != StateStarting || states[1] != StateRunning {
-		t.Fatalf("states = %v", states)
+	close(gate)
+	if st, ok := m.Next(); !ok || st.Name != "one" || st.State != StateRunning {
+		t.Fatalf("second = %+v, %v", st, ok)
+	}
+}
+
+// Unread changes coalesce to the latest state per server, so the queue
+// stays bounded with no reader (--print).
+func TestQueueCoalesces(t *testing.T) {
+	d := newDialer()
+	d.set("a", newFake(), nil)
+	d.set("b", newFake(), nil)
+	m := managerWith(d, map[string]config.MCPServer{"a": {Command: []string{"x"}}, "b": {Command: []string{"x"}}})
+	defer m.Close()
+	m.StartAll()
+	m.Wait()
+	for i := 0; i < 50; i++ {
+		d.set("a", newFake(), nil)
+		m.Restart("a")
+		m.Wait()
+	}
+	m.mu.Lock()
+	n := len(m.queue)
+	m.mu.Unlock()
+	if n > 2 {
+		t.Fatalf("queue holds %d entries for 2 servers", n)
+	}
+	got := map[string]State{}
+	for i := 0; i < n; i++ {
+		st, _ := m.Next()
+		got[st.Name] = st.State
+	}
+	if got["a"] != StateRunning || got["b"] != StateRunning {
+		t.Fatalf("latest states = %v", got)
+	}
+}
+
+// "builtin" is the source name of built-in tools; a server may not use it.
+func TestReservedBuiltinName(t *testing.T) {
+	d := newDialer()
+	d.set("builtin", newFake(ToolInfo{Name: "a"}), nil)
+	m := managerWith(d, map[string]config.MCPServer{"builtin": {Command: []string{"x"}}})
+	defer m.Close()
+	m.StartAll()
+	m.Start("builtin")
+	m.Wait()
+	st := status(t, m, "builtin")
+	if st.State != StateFailed || !strings.Contains(st.Reason, "reserved") || d.count("builtin") != 0 || len(m.Tools()) != 0 {
+		t.Fatalf("status = %+v, dials %d", st, d.count("builtin"))
 	}
 }
 
@@ -351,7 +392,7 @@ func TestConnectionLost(t *testing.T) {
 	defer m.Close()
 	m.StartAll()
 	m.Wait()
-	drainNext(m, 2) // starting, running
+	drainNext(m, 1) // starting and running, coalesced
 
 	s.drop()
 	st, ok := m.Next()

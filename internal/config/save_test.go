@@ -178,3 +178,111 @@ func TestMCPPath(t *testing.T) {
 		t.Errorf("flat: %s", got)
 	}
 }
+
+// Comments inside an empty object, and after the last member, survive a
+// toggle (first insert) and a remove (object emptied).
+func TestSavePreservesCommentsInObjects(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "springcode.jsonc")
+	writeFile(t, path, "{\n  \"mcp\": {\n    // \"github\": {\"command\": [\"gh\"]},\n  }\n}\n")
+	set := func(v *hujson.Value) error {
+		return SetPath(v, false, append(MCPPath(v, "oc"), "enabled")...)
+	}
+	if err := SaveSpring(path, set); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if !strings.Contains(string(b), `// "github": {"command": ["gh"]},`) {
+		t.Fatalf("commented-out server lost on insert:\n%s", b)
+	}
+	if sp, err := LoadSpring(path); err != nil {
+		t.Fatalf("not valid after insert: %v\n%s", err, b)
+	} else {
+		_ = sp
+	}
+	if err := SaveSpring(path, func(v *hujson.Value) error { DeletePath(v, "mcp", "oc"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	b, _ = os.ReadFile(path)
+	if !strings.Contains(string(b), `// "github"`) || strings.Contains(string(b), `"oc"`) {
+		t.Fatalf("after remove:\n%s", b)
+	}
+
+	// A comment in an otherwise empty file, and a trailing note after the
+	// last member.
+	writeFile(t, path, "{\n  // add settings here\n}\n")
+	if err := SaveSpring(path, func(v *hujson.Value) error { return SetPath(v, true, "statusbar", "hidden") }); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "// add settings here") {
+		t.Fatalf("top comment lost:\n%s", b)
+	}
+	writeFile(t, path, "{\"mcp\": {\"a\": {\"command\": [\"x\"]}\n  // trailing note\n}}\n")
+	if err := SaveSpring(path, func(v *hujson.Value) error { DeletePath(v, "mcp", "a"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "// trailing note") {
+		t.Fatalf("trailing note lost:\n%s", b)
+	}
+	// A same-line comment after the last member stays on that member's line.
+	writeFile(t, path, "{\n  \"a\": 1, // keep\n}\n")
+	if err := SaveSpring(path, func(v *hujson.Value) error { return SetPath(v, 2, "b") }); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); !strings.Contains(string(b), "\"a\": 1, // keep\n") {
+		t.Fatalf("same-line comment moved:\n%s", b)
+	}
+}
+
+// An override saved into the "servers" shape still wins on reload over an
+// opencode flat entry with an explicit enabled: only file order decides.
+func TestOverrideSurvivesReload(t *testing.T) {
+	oc := `{"mcp": {"gh": {"type": "local", "command": ["x"], "enabled": true,
+		"headers": {"Authorization": "Bearer old"}}}}`
+	sp := `{"mcp": {"servers": {"other": {"command": ["o"]}}}}`
+	o, _ := srcEnv(t, oc, sp)
+	err := SaveSpring(o.SpringGlobal, func(v *hujson.Value) error {
+		p := MCPPath(v, "gh")
+		if err := SetPath(v, false, append(p, "enabled")...); err != nil {
+			return err
+		}
+		return SetPath(v, "Bearer {env:NEW}", append(p, "headers", "Authorization")...)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := LoadAll(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gh := cfg.MCP["gh"]
+	if !gh.Disabled || gh.AuthRef != "Bearer {env:NEW}" || !gh.FromOpencode {
+		t.Fatalf("gh = %+v", gh)
+	}
+	if _, ok := cfg.MCP["other"]; !ok {
+		t.Error("nested server lost")
+	}
+}
+
+// Saving through a symlink writes the target and keeps the link.
+func TestSaveFollowsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "dotfiles", "springcode.jsonc")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, target, "{}\n")
+	link := filepath.Join(dir, "springcode.jsonc")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveSpring(link, func(v *hujson.Value) error { return SetPath(v, false, "sidebar", "logo") }); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Lstat(link)
+	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink replaced: %v %v", fi.Mode(), err)
+	}
+	if b, _ := os.ReadFile(target); !strings.Contains(string(b), `"logo": false`) {
+		t.Fatalf("target not written:\n%s", b)
+	}
+}

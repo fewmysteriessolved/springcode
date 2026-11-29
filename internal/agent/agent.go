@@ -109,9 +109,10 @@ func (a *Agent) Registry() *tool.Registry {
 
 // ToolDefs is the tool list the next request sends: edit and write are left
 // out in plan mode.
-func (a *Agent) ToolDefs() []provider.ToolDef { return a.defsOf(a.Registry()) }
+func (a *Agent) ToolDefs() []provider.ToolDef { return a.DefsOf(a.Registry()) }
 
-func (a *Agent) defsOf(r *tool.Registry) []provider.ToolDef {
+// DefsOf is the tool list sent for registry r.
+func (a *Agent) DefsOf(r *tool.Registry) []provider.ToolDef {
 	defs := r.Defs()
 	if !a.Plan {
 		return defs
@@ -174,7 +175,7 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 	system := a.SystemText()
 	for {
 		reg := a.Registry()
-		defs := a.defsOf(reg)
+		defs := a.DefsOf(reg)
 		chat := append([]provider.Message(nil), a.Session.Messages...)
 		req := provider.Request{
 			Model:    a.Model,
@@ -337,7 +338,8 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 	decision := a.Rules.Decide(action, resource)
 	// In plan mode shell and MCP tools always ask, whatever the rules or an
 	// earlier "always" say: either can change files or outside state.
-	if a.Plan && decision == permission.Allow && (action == "shell" || reg.Source(c.Name) != "builtin") {
+	_, external := t.(tool.Sourcer) // MCP tools; checked by type, not by the source string
+	if a.Plan && decision == permission.Allow && (action == "shell" || external) {
 		decision = permission.Ask
 	}
 	switch decision {
