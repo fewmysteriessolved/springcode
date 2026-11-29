@@ -244,14 +244,21 @@ func TestPrintSubagentEndToEnd(t *testing.T) {
 		}
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}
+	var probes []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.Path != "/chat/completions" {
+			// The LM Studio probe (GET /api/v1/models): not LM Studio.
+			probes = append(probes, r.Method+" "+r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var req struct {
 			Model string `json:"model"`
 		}
 		_ = json.Unmarshal(body, &req)
-		mu.Lock()
-		defer mu.Unlock()
 		stop := `{"choices":[{"delta":{},"finish_reason":"stop"}]}`
 		if req.Model == "m2" {
 			child = append(child, string(body))
@@ -302,6 +309,14 @@ func TestPrintSubagentEndToEnd(t *testing.T) {
 	}
 	if len(parent) < 2 || len(req.Messages) == 0 {
 		t.Fatalf("parent made %d requests", len(parent))
+	}
+	if len(probes) == 0 {
+		t.Error("the child's model was not checked for LM Studio")
+	}
+	for _, p := range probes {
+		if p != "GET /api/v1/models" {
+			t.Errorf("unexpected request %s", p)
+		}
 	}
 	got := req.Messages[len(req.Messages)-1]
 	re := regexp.MustCompile(`^<background-result agent="muse" id="[^"]+">child-says-42</background-result>$`)
