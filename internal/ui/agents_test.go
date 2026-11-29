@@ -1,0 +1,571 @@
+package ui
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/agents"
+	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/provider"
+	"github.com/fewmysteriessolved/springcode/internal/session"
+	"github.com/fewmysteriessolved/springcode/internal/skills"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
+)
+
+// subProv is an in-process provider that answers every request with text.
+type subProv struct {
+	mu    sync.Mutex
+	reqs  []provider.Request
+	text  string
+	block bool // wait for cancellation instead of answering
+}
+
+func (f *subProv) Stream(ctx context.Context, req provider.Request) (<-chan provider.Event, error) {
+	f.mu.Lock()
+	f.reqs = append(f.reqs, req)
+	block := f.block
+	f.mu.Unlock()
+	if block {
+		ch := make(chan provider.Event)
+		go func() { <-ctx.Done(); close(ch) }()
+		return ch, nil
+	}
+	ch := make(chan provider.Event, 2)
+	ch <- provider.Event{Kind: provider.TextDelta, Text: f.text}
+	ch <- provider.Event{Kind: provider.Done}
+	close(ch)
+	return ch, nil
+}
+
+func (f *subProv) requests() []provider.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]provider.Request(nil), f.reqs...)
+}
+
+var testDefs = []agents.Def{
+	{Name: "boss", Mode: agents.ModePrimary, Model: "lmonster/muse-glimmer", Prompt: "be bossy",
+		Tools: map[string]bool{"shell": false}, Permission: map[string]string{"edit": "allow"}},
+	{Name: "mason", Mode: agents.ModeSubagent, Description: "builds walls"},
+	{Name: "muse", Mode: agents.ModeAll, Description: "easy tasks"},
+	{Name: "sneaky", Mode: agents.ModeSubagent, Description: "model only", Hidden: true},
+	{Name: "slow", Mode: agents.ModeSubagent, Description: "needs a model", Model: "lmonster/muse-glimmer"},
+}
+
+type agentsEnv struct {
+	a      *app
+	ag     *agent.Agent
+	runner *agent.Runner
+	prov   *subProv
+	runs   []string // texts the parent turn ran with
+	asks   chan LoadAsk
+	msgs   chan tea.Msg
+}
+
+// newAgentsApp builds an app with a real Runner; ensure is the Runner's
+// Ensure (nil means none).
+func newAgentsApp(t *testing.T, ensure func(ctx context.Context, ref string) error) *agentsEnv {
+	t.Helper()
+	store := session.Store{Root: t.TempDir()}
+	sess, err := store.New("/proj", "meta/other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := &agentsEnv{prov: &subProv{text: "fixed it"}, asks: make(chan LoadAsk), msgs: make(chan tea.Msg, 64)}
+	ag := &agent.Agent{Provider: env.prov, Model: "meta/other", Rules: permission.NewRules(nil),
+		Tools: tool.NewRegistry(tool.Builtins()...), Session: sess, Dir: "/proj"}
+	r := agent.NewRunner(agent.RunnerOptions{Defs: testDefs, Parent: ag, Store: store,
+		Resolve: func(string) (provider.Provider, string, error) { return env.prov, "meta/muse-glimmer", nil },
+		Ensure:  ensure})
+	t.Cleanup(r.Close)
+	ag.Runner = r
+	env.ag, env.runner = ag, r
+	m := New(Deps{Agent: ag, Runner: r, Agents: testDefs, Config: testConfig(), Store: store, LoadAsks: env.asks,
+		Run: func(ctx context.Context, text string, out chan<- agent.Event) {
+			env.runs = append(env.runs, text)
+			out <- agent.TurnDoneEvent{}
+		}})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	env.a = m.(*app)
+	return env
+}
+
+// drive runs cmds (each in its own goroutine, as Bubble Tea does) and feeds
+// their messages to the app until cond holds. Spinner ticks are dropped.
+// Commands still pending when it returns deliver to the next drive call.
+func (env *agentsEnv) drive(t *testing.T, cond func() bool, cmds ...tea.Cmd) {
+	t.Helper()
+	a := env.a
+	start := func(c tea.Cmd) {
+		if c != nil {
+			go func() { env.msgs <- c() }()
+		}
+	}
+	for _, c := range cmds {
+		start(c)
+	}
+	deadline := time.After(5 * time.Second)
+	for !cond() {
+		select {
+		case msg := <-env.msgs:
+			switch v := msg.(type) {
+			case nil:
+				continue
+			case tea.BatchMsg:
+				for _, c := range v {
+					start(c)
+				}
+				continue
+			case spinner.TickMsg:
+				continue
+			}
+			_, next := a.Update(msg)
+			start(next)
+		case <-deadline:
+			t.Fatalf("drive timed out; view:\n%s", plain(a.View()))
+		}
+	}
+}
+
+// subRow is the agent row of the first sub-agent named name.
+func subRow(a *app, name string) *subAgent {
+	for _, it := range a.chat.items {
+		if it.kind == itemAgent && it.sub.name == name {
+			return it.sub
+		}
+	}
+	return nil
+}
+
+func TestAgentRowRendersAndExpands(t *testing.T) {
+	t0 := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	s := &subAgent{id: "s1", name: "muse", desc: "fix typo", state: agent.StateDone, calls: 4, tokens: 3100,
+		started: t0, ended: t0.Add(12 * time.Second)}
+	s.chat.AddUser("fix the typo in README")
+	s.chat.Apply(agent.TextEvent{Text: "fixed it"})
+	s.chat.Apply(agent.TurnDoneEvent{})
+	c := &chat{items: []*item{{kind: itemUser, text: "hi"}, {kind: itemAgent, sub: s}}}
+	out := plain(c.View(80))
+	if !strings.Contains(out, "◆ muse · fix typo · 4 calls · 3.1k tok · 12s · done") {
+		t.Fatalf("row text wrong:\n%s", out)
+	}
+	if strings.Contains(out, "fixed it") {
+		t.Fatalf("transcript visible while collapsed:\n%s", out)
+	}
+	if !c.collapsible(c.items[1]) {
+		t.Fatal("agent row must be collapsible")
+	}
+	c.MoveCursor(-1)
+	if c.Selected() != 1 {
+		t.Fatalf("cursor = %d, want the agent row", c.Selected())
+	}
+	c.ToggleCursor()
+	out = plain(c.View(80))
+	found := false
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "fixed it") && strings.HasPrefix(l, "    ") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expanded transcript not indented by 4:\n%s", out)
+	}
+	c.SetOpen(false)
+	if strings.Contains(plain(c.View(80)), "fixed it") {
+		t.Fatal("/collapse left the agent row open")
+	}
+	s.state, s.err = agent.StateFailed, errors.New("model not loaded")
+	if out := plain(c.View(80)); !strings.Contains(out, "· failed: model not loaded") {
+		t.Fatalf("failed state wrong:\n%s", out)
+	}
+}
+
+func TestAtPickerFilters(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	m := typeText(env.a, "@")
+	v := plain(m.View())
+	for _, want := range []string{"@mason", "@muse", "@slow"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("picker missing %s:\n%s", want, v)
+		}
+	}
+	if strings.Contains(v, "@sneaky") || strings.Contains(v, "@boss") {
+		t.Errorf("picker offers a hidden or primary-only agent:\n%s", v)
+	}
+	m = typeText(m, "mu")
+	v = plain(m.View())
+	if !strings.Contains(v, "@muse") || strings.Contains(v, "@mason") {
+		t.Errorf("picker not filtered:\n%s", v)
+	}
+	m, _ = press(m, "tab")
+	if got := env.a.input.Value(); got != "@muse " {
+		t.Errorf("tab completed to %q", got)
+	}
+	if strings.Contains(plain(m.View()), "easy tasks") {
+		t.Error("picker still open after completion")
+	}
+}
+
+func TestAtLaunchesDirect(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	typeText(a, "@muse fix the typo")
+	_, cmd := press(a, "enter")
+	if len(env.runs) != 0 {
+		t.Fatal("the main model was involved")
+	}
+	if a.input.Value() != "" {
+		t.Errorf("input not cleared: %q", a.input.Value())
+	}
+	env.drive(t, func() bool { s := subRow(a, "muse"); return s != nil && s.state == agent.StateDone }, cmd, a.waitSub())
+	reqs := env.prov.requests()
+	if len(reqs) != 1 || reqs[0].Messages[len(reqs[0].Messages)-1].Content != "fix the typo" {
+		t.Fatalf("sub-agent requests = %+v", reqs)
+	}
+	v := plain(a.View())
+	if !strings.Contains(v, "◆ muse · fix the typo · 0 calls") || !strings.Contains(v, "· done") {
+		t.Errorf("row missing:\n%s", v)
+	}
+	if s := subRow(a, "muse"); s.fromModel {
+		t.Error("@ launch marked as model-launched")
+	}
+}
+
+func TestUnknownAtNotSent(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	for _, text := range []string{"@nobody do x", "@sneaky do y"} {
+		a.input.SetValue(text)
+		press(a, "enter")
+		name := strings.Fields(text)[0]
+		if !strings.Contains(plain(a.View()), "unknown agent "+name) {
+			t.Errorf("no note for %s:\n%s", name, plain(a.View()))
+		}
+	}
+	if len(env.runs) != 0 || len(env.prov.requests()) != 0 {
+		t.Errorf("something was sent: runs=%v reqs=%d", env.runs, len(env.prov.requests()))
+	}
+}
+
+func subEv(id, name string, ev agent.Event) subMsg {
+	return subMsg{ev: agent.SubEvent{ID: id, Agent: name, Ev: ev}}
+}
+
+func TestPermissionQueueFIFO(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	a := m.(*app)
+	parent := make(chan bool, 1)
+	sub := make(chan bool, 1)
+	load := make(chan bool, 1)
+	a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
+	a.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "shell", Resource: "ls", Reply: parent}})
+	a.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "edit", Resource: "a.go", Reply: sub}))
+	a.Update(loadMsg{ask: LoadAsk{Model: "big", Provider: "LM Studio", Reply: load, Ctx: context.Background()}})
+
+	if v := plain(a.View()); !strings.Contains(v, "Allow shell: ls?") || strings.Contains(v, "muse wants") {
+		t.Fatalf("head is not the first request:\n%s", v)
+	}
+	press(a, "y")
+	if v := plain(a.View()); !strings.Contains(v, "muse wants to edit a.go") {
+		t.Fatalf("second request not shown:\n%s", v)
+	}
+	press(a, "n")
+	if v := plain(a.View()); !strings.Contains(v, "load big on LM Studio? y/n") {
+		t.Fatalf("load prompt not shown:\n%s", v)
+	}
+	press(a, "a") // not an answer for a load prompt
+	if a.perm == nil {
+		t.Fatal("a answered the load prompt")
+	}
+	press(a, "y")
+	if a.perm != nil {
+		t.Fatal("dialog still open after the last answer")
+	}
+	if !<-parent || <-sub || !<-load {
+		t.Error("answers went to the wrong requests")
+	}
+}
+
+func TestSubPermissionLabel(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	a := m.(*app)
+	a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
+	reply := make(chan bool, 1)
+	a.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "shell", Resource: "make", Reply: reply}))
+	v := plain(a.View())
+	if !strings.Contains(v, "muse wants to shell make") || !strings.Contains(v, "[y] yes  [a] always this session  [n] no") {
+		t.Fatalf("label wrong:\n%s", v)
+	}
+	// The sub-agent is cancelled while its prompt shows: the prompt goes.
+	a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateCancelled}))
+	if a.perm != nil || <-reply {
+		t.Fatal("stale prompt kept or allowed")
+	}
+	// A prompt from a finished sub-agent is answered no at once.
+	late := make(chan bool, 1)
+	a.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "r", Action: "edit", Resource: "b", Reply: late}))
+	if a.perm != nil || <-late {
+		t.Fatal("stale prompt shown or allowed")
+	}
+}
+
+func TestTabCyclesPrimaryAgents(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a, ag := env.a, env.ag
+	a.modelRef = "lmonster/other"
+	baseTools := len(ag.Tools.List())
+	press(a, "tab")
+	if a.mode != modePlan || !ag.Plan {
+		t.Fatalf("first tab: mode=%s plan=%v", a.mode, ag.Plan)
+	}
+	press(a, "tab")
+	if !strings.Contains(plain(a.View()), "BOSS") {
+		t.Errorf("pill does not show the agent:\n%s", plain(a.View()))
+	}
+	if ag.Plan || ag.Prompt != "be bossy" || ag.Model != "meta/muse-glimmer" || a.modelRef != "lmonster/muse-glimmer" {
+		t.Errorf("agent not applied: plan=%v prompt=%q model=%q ref=%q", ag.Plan, ag.Prompt, ag.Model, a.modelRef)
+	}
+	if _, ok := ag.Tools.Get("shell"); ok {
+		t.Error("tools map not applied")
+	}
+	if ag.Rules.Decide("edit", "x") != permission.Allow {
+		t.Error("permission not applied")
+	}
+	press(a, "tab") // muse is "all": also primary
+	if a.mode != "muse" || ag.Prompt != "" {
+		t.Errorf("third tab: mode=%s prompt=%q", a.mode, ag.Prompt)
+	}
+	press(a, "tab")
+	if a.mode != modeBuild || ag.Prompt != "" || ag.Model != "meta/other" || a.modelRef != "lmonster/other" {
+		t.Errorf("back to build: mode=%s prompt=%q model=%q ref=%q", a.mode, ag.Prompt, ag.Model, a.modelRef)
+	}
+	if len(ag.Tools.List()) != baseTools || ag.Rules.Decide("edit", "x") != permission.Ask {
+		t.Error("build did not restore tools and rules")
+	}
+}
+
+func TestAutoTurnOnModelLaunchedResult(t *testing.T) {
+	runs := make(chan string, 8)
+	gate := make(chan struct{})
+	m := newTestApp(func(ctx context.Context, text string, out chan<- agent.Event) {
+		runs <- text
+		if text == "go" {
+			<-gate
+		}
+		out <- agent.TurnDoneEvent{}
+	})
+	a := m.(*app)
+	_, cmd := a.Update(subEv("s1", "muse", agent.SubDoneEvent{ID: "s1", Report: "ok", FromModel: true}))
+	pump(t, a, cmd)
+	if got := <-runs; got != "" {
+		t.Fatalf("idle parent: auto-turn ran with %q, want no user text", got)
+	}
+	// While the parent runs, the result waits for its next request; the
+	// auto-turn follows the turn's end.
+	typeText(a, "go")
+	_, turn := press(a, "enter")
+	if got := <-runs; got != "go" {
+		t.Fatalf("turn ran with %q", got)
+	}
+	if _, cmd := a.Update(subEv("s2", "muse", agent.SubDoneEvent{ID: "s2", Report: "ok", FromModel: true})); cmd != nil {
+		pump(t, a, cmd)
+	}
+	select {
+	case got := <-runs:
+		t.Fatalf("auto-turn %q started while running", got)
+	default:
+	}
+	close(gate)
+	pump(t, a, turn)
+	select {
+	case got := <-runs:
+		if got != "" {
+			t.Fatalf("after the turn: ran %q, want an auto-turn", got)
+		}
+	default:
+		t.Fatal("no auto-turn after the turn ended")
+	}
+}
+
+func TestNoAutoTurnForAtLaunch(t *testing.T) {
+	var runs []string
+	m := newTestApp(func(ctx context.Context, text string, out chan<- agent.Event) {
+		runs = append(runs, text)
+		out <- agent.TurnDoneEvent{}
+	})
+	_, cmd := m.Update(subEv("s1", "muse", agent.SubDoneEvent{ID: "s1", Report: "ok", FromModel: false}))
+	pump(t, m, cmd)
+	if len(runs) != 0 {
+		t.Fatalf("runs = %q, want none", runs)
+	}
+}
+
+func TestAgentsSectionAndStatus(t *testing.T) {
+	sp := spring()
+	sp.SidebarSections = []string{"agents"}
+	m := New(Deps{Spring: sp, Agents: testDefs})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	a := m.(*app)
+	if v := plain(a.View()); !strings.Contains(v, "agents 0/0") || !strings.Contains(v, "None") {
+		t.Errorf("empty state wrong:\n%s", v)
+	}
+	a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
+	a.Update(subEv("s1", "muse", agent.UsageEvent{CompletionTokens: 200}))
+	a.Update(subEv("s2", "slow", agent.SubStateEvent{ID: "s2", State: agent.StateRunning}))
+	a.Update(subEv("s2", "slow", agent.SubStateEvent{ID: "s2", State: agent.StateDone}))
+	v := plain(a.View())
+	if !strings.Contains(v, "agents 1/2") {
+		t.Errorf("status item wrong:\n%s", v)
+	}
+	for _, want := range []string{"Agents", "muse", "slow", "running", "done", "lmonster/muse-glimmer", "200 tok"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("sidebar missing %q:\n%s", want, v)
+		}
+	}
+}
+
+func TestSkillsViewToggleSaves(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(name string) skills.Skill {
+		d := filepath.Join(dir, name)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "SKILL.md"), []byte("---\nname: "+name+"\ndescription: does "+name+"\n---\nbody"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return skills.Skill{Name: name, Description: "does " + name, Dir: d, Source: "project"}
+	}
+	all := []skills.Skill{mk("alpha"), mk("beta")}
+	path := filepath.Join(dir, "springcode.jsonc")
+	ag := &agent.Agent{Rules: permission.NewRules(nil), Dir: "/proj",
+		Tools: tool.NewRegistry(append(tool.Builtins(), skills.NewTool(all))...)}
+	m := New(Deps{Agent: ag, Skills: all, SpringPath: path, Spring: spring()})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	a := m.(*app)
+	a.input.SetValue("/skills")
+	press(a, "enter")
+	v := plain(a.View())
+	if !strings.Contains(v, "alpha") || !strings.Contains(v, "does beta") || !strings.Contains(v, "project") {
+		t.Fatalf("skills view wrong:\n%s", v)
+	}
+	press(a, " ")
+	sp, err := config.LoadSpring(path)
+	if err != nil || strings.Join(sp.SkillsDisabled, ",") != "alpha" {
+		t.Fatalf("saved disabled = %v, %v", sp.SkillsDisabled, err)
+	}
+	st, ok := ag.Tools.Get("skill")
+	if !ok || strings.Contains(st.Def().Description, "alpha") || !strings.Contains(st.Def().Description, "beta") {
+		t.Fatalf("skill tool not rebuilt: %v", ok)
+	}
+	press(a, " ")
+	sp, _ = config.LoadSpring(path)
+	if len(sp.SkillsDisabled) != 0 {
+		t.Errorf("re-enable not saved: %v", sp.SkillsDisabled)
+	}
+	if st, _ := ag.Tools.Get("skill"); !strings.Contains(st.Def().Description, "alpha") {
+		t.Error("alpha not back in the skill tool")
+	}
+	press(a, "esc")
+	if a.skv != nil {
+		t.Error("esc did not close /skills")
+	}
+}
+
+// loadEnv launches @slow, whose model needs loading, and waits for the
+// load prompt.
+func loadEnv(t *testing.T) *agentsEnv {
+	t.Helper()
+	var env *agentsEnv
+	ask := AskLoad(nil)
+	env = newAgentsApp(t, func(ctx context.Context, ref string) error { return ask(ctx, "big", "LM Studio") })
+	ask = AskLoad(env.asks)
+	a := env.a
+	a.input.SetValue("@slow do it")
+	_, cmd := press(a, "enter")
+	env.drive(t, func() bool { s := subRow(a, "slow"); return a.perm != nil && s.state == agent.StateWaiting }, cmd, a.waitSub(), a.waitLoad())
+	v := plain(a.View())
+	if !strings.Contains(v, "load big on LM Studio? y/n") || !strings.Contains(v, "waiting for model") {
+		t.Fatalf("load prompt or state missing:\n%s", v)
+	}
+	return env
+}
+
+func TestLoadPromptYes(t *testing.T) {
+	env := loadEnv(t)
+	a := env.a
+	_, cmd := press(a, "y")
+	env.drive(t, func() bool { s := subRow(a, "slow"); return s.state == agent.StateDone }, cmd)
+	if len(env.prov.requests()) != 1 {
+		t.Errorf("requests = %d, want 1", len(env.prov.requests()))
+	}
+}
+
+func TestLoadPromptNoFailsAgent(t *testing.T) {
+	env := loadEnv(t)
+	a := env.a
+	_, cmd := press(a, "n")
+	env.drive(t, func() bool { s := subRow(a, "slow"); return s.state == agent.StateFailed }, cmd)
+	if v := plain(a.View()); !strings.Contains(v, "failed: model not loaded") {
+		t.Errorf("row missing the failure:\n%s", v)
+	}
+	if len(env.prov.requests()) != 0 {
+		t.Error("a declined model was used")
+	}
+}
+
+func TestSubagentCallMergedWithRow(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	a := m.(*app)
+	a.Update(agentMsg{ev: agent.ToolStartEvent{ID: "c1", Name: "subagent",
+		Args: `{"agent":"muse","description":"fix typo","prompt":"fix the typo"}`}})
+	a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
+	a.Update(subEv("s1", "muse", agent.TextEvent{Text: "working"}))
+	a.Update(agentMsg{ev: agent.ToolEndEvent{ID: "c1",
+		Result: tool.Result{Output: "running (sessionID: s1)\nThe sub-agent is working.", Title: "subagent muse · fix typo"}}})
+	v := plain(a.View())
+	if strings.Count(v, "◆ muse") != 1 || !strings.Contains(v, "◆ muse · fix typo") || strings.Contains(v, "subagent muse") {
+		t.Fatalf("launch not shown once as the agent row:\n%s", v)
+	}
+	s := subRow(a, "muse")
+	if !s.fromModel || s.chat.items[0].kind != itemUser || s.chat.items[0].text != "fix the typo" {
+		t.Errorf("row: fromModel=%v first=%+v", s.fromModel, s.chat.items[0])
+	}
+	a.chat.SetOpen(true)
+	a.refresh()
+	if v := plain(a.View()); !strings.Contains(v, "working") {
+		t.Errorf("/expand did not open the agent row:\n%s", v)
+	}
+}
+
+func TestEscIdleCancelsModelLaunched(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	a := env.a
+	env.prov.block = true
+	if _, err := env.runner.Start(context.Background(), "muse", "model job", "work", "", true); err != nil {
+		t.Fatal(err)
+	}
+	a.input.SetValue("@mason build")
+	_, cmd := press(a, "enter")
+	both := func() bool {
+		m, b := subRow(a, "muse"), subRow(a, "mason")
+		return m != nil && b != nil && m.state == agent.StateRunning && b.state == agent.StateRunning
+	}
+	env.drive(t, both, cmd, a.waitSub())
+	_, cmd = press(a, "esc")
+	env.drive(t, func() bool { return subRow(a, "muse").state == agent.StateCancelled }, cmd)
+	if s := subRow(a, "mason"); s.state != agent.StateRunning {
+		t.Errorf("@ launch stopped too: %s", s.state)
+	}
+}

@@ -50,7 +50,7 @@ func DefaultSpringPath() string {
 
 func defaultSpring() Spring {
 	return Spring{
-		SidebarSections: []string{"logo", "session", "model", "context", "files", "mcp"},
+		SidebarSections: []string{"logo", "session", "model", "context", "files", "agents", "mcp"},
 		SidebarLogo:     true,
 		SidebarMinWidth: 100,
 		StatusbarItems:  []string{"mode", "model", "ctx", "speed", "files", "agents", "mcp"},

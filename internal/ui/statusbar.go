@@ -60,7 +60,15 @@ func init() {
 			}
 			return styleDim.Render(fmt.Sprintf("%d files +%d -%d", len(s.Files), add, del))
 		}},
-		{"agents", func(panel.State) string { return styleDim.Render("agents 0") }}, // phase 2
+		{"agents", func(s panel.State) string {
+			on := 0
+			for _, ag := range s.Agents {
+				if ag.State == "running" || ag.State == "waiting for model" {
+					on++
+				}
+			}
+			return styleDim.Render(fmt.Sprintf("agents %d/%d", on, len(s.Agents)))
+		}},
 		{"mcp", func(s panel.State) string {
 			if len(s.MCPs) == 0 {
 				return ""

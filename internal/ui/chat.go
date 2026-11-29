@@ -25,17 +25,19 @@ const (
 	itemNote
 	itemThink // per-request timing row; collapsible when it holds reasoning
 	itemGroup // consecutive read-only tool calls, collapsible
+	itemAgent // a sub-agent: one row, collapsible to its transcript
 )
 
 // thinkMaxLines caps an expanded reasoning text.
 const thinkMaxLines = 200
 
 // readOnly reports whether consecutive calls of a tool may be grouped: every
-// tool except the ones that change things (edit, write, shell, and task for
-// sub-agents), so read/list/glob/grep and MCP tools fold into one row.
+// tool except the ones that change things (edit, write, shell, and
+// task/subagent for sub-agents), so read/list/glob/grep, skill and MCP tools
+// fold into one row.
 func readOnly(name string) bool {
 	switch name {
-	case "edit", "write", "shell", "task":
+	case "edit", "write", "shell", "task", "subagent":
 		return false
 	}
 	return true
@@ -55,6 +57,7 @@ type item struct {
 	open      bool    // think row or group is expanded
 	reasoning string  // think row: the request's reasoning text (UI only)
 	children  []*item // group: tool calls and think rows, in order
+	sub       *subAgent
 
 	// markdown render cache for assistant items
 	cacheWidth int
@@ -192,6 +195,41 @@ func (c *chat) Apply(ev agent.Event) {
 	}
 }
 
+// placeAgent puts an agent row where the parent's subagent tool call toolID
+// is, so the call is not shown twice. The row leaves any earlier place (a
+// follow-up moves it down); without that call it is appended. It reports
+// whether the call was found.
+func (c *chat) placeAgent(toolID string, row *item) bool {
+	at := -1
+	for i, it := range c.items {
+		if it.kind == itemTool && it.id == toolID {
+			at = i
+		}
+	}
+	if at < 0 {
+		return false
+	}
+	sel := c.Selected()
+	var selItem *item
+	if sel >= 0 {
+		selItem = c.items[sel]
+	}
+	c.items[at] = row
+	for i, it := range c.items {
+		if it == row && i != at {
+			c.items = append(c.items[:i], c.items[i+1:]...)
+			break
+		}
+	}
+	c.sel = 0
+	for i, it := range c.items {
+		if it == selItem {
+			c.sel = i + 1
+		}
+	}
+	return true
+}
+
 // finishAssistant marks the trailing assistant text complete, so it is
 // rendered as markdown (once) instead of as plain streaming text.
 func (c *chat) finishAssistant() {
@@ -239,6 +277,8 @@ func (c *chat) collapsible(it *item) bool {
 		return c.groupCalls(it) > 1 || len(it.children) > 1
 	case itemThink:
 		return it.reasoning != ""
+	case itemAgent:
+		return true
 	}
 	return false
 }
@@ -353,6 +393,8 @@ func (c *chat) render(it *item, width int) string {
 		return c.renderThink(it, width, "  ")
 	case itemGroup:
 		return c.renderGroup(it, width)
+	case itemAgent:
+		return c.renderAgent(it, width)
 	}
 	return c.renderTool(it, width, "  ")
 }

@@ -49,9 +49,9 @@ func commandList() []command {
 			Run: func(a *app) tea.Cmd { a.openConfig(); return nil }},
 		{Name: "new", Desc: "start a new session", Run: (*app).newSession},
 		{Name: "plan", Desc: "plan mode: no file changes",
-			Run: func(a *app) tea.Cmd { a.setMode(modePlan); return nil }},
+			Run: func(a *app) tea.Cmd { return a.setMode(modePlan) }},
 		{Name: "build", Desc: "build mode: full tools",
-			Run: func(a *app) tea.Cmd { a.setMode(modeBuild); return nil }},
+			Run: func(a *app) tea.Cmd { return a.setMode(modeBuild) }},
 		{Name: "sidebar", Desc: "toggle the sidebar",
 			Run: func(a *app) tea.Cmd { a.sidebarHidden = !a.sidebarHidden; a.layout(); return nil }},
 		{Name: "statusbar", Desc: "toggle the status bar",
@@ -59,6 +59,8 @@ func commandList() []command {
 		{Name: "statusline", Desc: "configure the bottom bar (e.g. /statusline show current path)",
 			Run:     (*app).statusLine,
 			RunArgs: func(a *app, args string) tea.Cmd { return a.statusLineArgs(args) }},
+		{Name: "skills", Desc: "turn skills on or off",
+			Run: func(a *app) tea.Cmd { a.openSkills(); return nil }},
 		{Name: "copy", Desc: "copy the last answer", Run: (*app).copyLast},
 		{Name: "expand", Desc: "open all thinking and tool groups", Key: "alt+↑↓ enter", Run: func(a *app) tea.Cmd { a.chat.SetOpen(true); a.refresh(); return nil }},
 		{Name: "collapse", Desc: "close them", Run: func(a *app) tea.Cmd { a.chat.SetOpen(false); a.refresh(); return nil }},
@@ -126,7 +128,7 @@ func (a *app) runSlashArgs(text string) (tea.Cmd, bool) {
 
 func helpText() string {
 	var b strings.Builder
-	b.WriteString("keys: enter send · alt+enter newline · tab build/plan · esc stop turn · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\ncommands:")
+	b.WriteString("keys: enter send · alt+enter newline · tab mode · esc stop turn · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\nagents: tab cycles build, plan and primary agents · @name <task> runs a sub-agent · esc when idle stops the ones the model started\ncommands:")
 	for _, c := range commandList() {
 		b.WriteString("\n  /" + c.Name + "  " + c.Desc)
 	}
@@ -136,6 +138,9 @@ func helpText() string {
 func (a *app) quit() tea.Cmd {
 	if a.cancel != nil {
 		a.cancel()
+	}
+	if a.deps.Runner != nil {
+		a.deps.Runner.Close() // cancels every sub-agent and waits for it
 	}
 	return tea.Quit
 }
@@ -182,36 +187,53 @@ func (a *app) copyLast() tea.Cmd {
 	return nil
 }
 
-// setMode switches BUILD/PLAN. While a turn runs the agent keeps its mode;
-// applyMode hands the new one over when the turn ends.
-func (a *app) setMode(mode string) {
+// setMode switches BUILD, PLAN or a primary agent. While a turn runs the
+// agent keeps its mode; applyMode hands the new one over when the turn ends.
+func (a *app) setMode(mode string) tea.Cmd {
 	if a.mode == mode {
-		return
+		return nil
 	}
 	a.mode = mode
 	if a.running {
-		a.note("mode: " + mode + " (from next message)")
-		return
+		a.note("mode: " + strings.ToUpper(mode) + " (from next message)")
+		return nil
 	}
-	a.applyMode()
+	return a.applyMode()
 }
 
-// applyMode copies the mode to the agent and re-estimates the usage when it changed.
-func (a *app) applyMode() {
+// applyMode sets the agent up for the mode and re-estimates the usage when
+// it changed: plan mode, or a primary agent's prompt, tools, permissions
+// and model.
+func (a *app) applyMode() tea.Cmd {
 	ag := a.deps.Agent
-	if ag == nil || ag.Plan == (a.mode == modePlan) {
-		return
+	if ag == nil || (a.applied == a.mode && ag.Plan == (a.mode == modePlan)) {
+		return nil
+	}
+	var cmd tea.Cmd
+	if a.applied != a.mode {
+		if _, was := a.primary(a.applied); was {
+			a.leaveAgent()
+		}
+		if d, is := a.primary(a.mode); is {
+			cmd = a.enterAgent(d)
+		}
+		a.applied = a.mode
 	}
 	ag.Plan = a.mode == modePlan
 	a.usage = a.estimateUsage()
+	return cmd
 }
 
-func (a *app) toggleMode() {
-	if a.mode == modePlan {
-		a.setMode(modeBuild)
-	} else {
-		a.setMode(modePlan)
+// toggleMode is Tab: BUILD → PLAN → each primary agent → BUILD.
+func (a *app) toggleMode() tea.Cmd {
+	modes := a.modes()
+	next := modes[0]
+	for i, m := range modes {
+		if m == a.mode {
+			next = modes[(i+1)%len(modes)]
+		}
 	}
+	return a.setMode(next)
 }
 
 // slashQuery reports the text after "/" and whether the slash list is open.

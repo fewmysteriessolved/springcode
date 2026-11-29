@@ -77,7 +77,8 @@ func (a *app) state() panel.State {
 		Files:        a.files,
 		FilesErr:     a.filesErr,
 		FilesPending: !a.trackerReady,
-		Mode:         a.mode,
+		Mode:         strings.ToUpper(a.mode),
+		Agents:       a.panelAgents(),
 		Busy:         a.running,
 		Speed:        a.speed.panel(),
 	}
