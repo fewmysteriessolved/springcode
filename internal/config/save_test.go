@@ -1,8 +1,11 @@
 package config
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -284,5 +287,84 @@ func TestSaveFollowsSymlink(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(target); !strings.Contains(string(b), `"logo": false`) {
 		t.Fatalf("target not written:\n%s", b)
+	}
+}
+
+// A kept or moved // comment never swallows the tokens after it: each case
+// gives valid output with every member present.
+func TestSaveLineCommentsNeverSwallow(t *testing.T) {
+	cases := []struct {
+		name, src string
+		patch     func(v *hujson.Value) error
+		want      map[string]any // the mcp (or root) object after the patch
+		at        []string
+	}{
+		{"delete only member after comment", "{\"mcp\": {\n // c\n \"a\": 1 }}",
+			func(v *hujson.Value) error { DeletePath(v, "mcp", "a"); return nil }, map[string]any{}, []string{"mcp"}},
+		{"delete first member after comment", "{\"mcp\": {\n // c\n \"a\": 1, \"b\": 2}}",
+			func(v *hujson.Value) error { DeletePath(v, "mcp", "a"); return nil }, map[string]any{"b": float64(2)}, []string{"mcp"}},
+		{"insert after same-line comment", "{\"mcp\": {\"a\": {}, // c\n}}",
+			func(v *hujson.Value) error { return SetPath(v, 2, "mcp", "b") },
+			map[string]any{"a": map[string]any{}, "b": float64(2)}, []string{"mcp"}},
+		{"insert into one-line object with trailing comment", "{\"a\": 1 // c\n}",
+			func(v *hujson.Value) error { return SetPath(v, 2, "b") },
+			map[string]any{"a": float64(1), "b": float64(2)}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "springcode.jsonc")
+			writeFile(t, path, c.src)
+			if err := SaveSpring(path, c.patch); err != nil {
+				t.Fatalf("save: %v", err)
+			}
+			b, _ := os.ReadFile(path)
+			std, err := hujson.Standardize(append([]byte(nil), b...)) // Standardize works in place
+			if err != nil {
+				t.Fatalf("invalid output %v:\n%s", err, b)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(std, &got); err != nil {
+				t.Fatal(err)
+			}
+			obj := any(got)
+			for _, k := range c.at {
+				obj = obj.(map[string]any)[k]
+			}
+			if !reflect.DeepEqual(obj, c.want) {
+				t.Fatalf("got %v, want %v:\n%s", obj, c.want, b)
+			}
+			if !strings.Contains(string(b), "// c") {
+				t.Errorf("comment lost:\n%s", b)
+			}
+		})
+	}
+}
+
+// The safety net refuses an edit whose result differs from the same patch
+// applied to the comment-free file, and writes nothing.
+func TestSaveSafetyNetRefuses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "springcode.jsonc")
+	src := "{\n  // c\n  \"a\": 1\n}\n"
+	writeFile(t, path, src)
+	// Adds "b", then (like the old bug) glues a line comment to the next
+	// token, but only where the file has a comment.
+	corrupt := func(v *hujson.Value) error {
+		if err := SetPath(v, 2, "b"); err != nil {
+			return err
+		}
+		obj := v.Value.(*hujson.Object)
+		for i := range obj.Members {
+			if e := obj.Members[i].Name.BeforeExtra; hasComment(e) {
+				obj.Members[i].Name.BeforeExtra = hujson.Extra(" // c ")
+			}
+		}
+		return nil
+	}
+	err := SaveSpring(path, corrupt)
+	if !errors.Is(err, ErrUnsafeEdit) {
+		t.Fatalf("err = %v, want ErrUnsafeEdit", err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != src {
+		t.Fatalf("file changed:\n%s", b)
 	}
 }

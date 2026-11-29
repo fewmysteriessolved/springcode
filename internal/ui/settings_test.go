@@ -584,3 +584,10 @@ func TestMcpReauthReplacesHeaderCaseInsensitive(t *testing.T) {
 		t.Fatalf("dial headers = %v", got)
 	}
 }
+
+func TestSaveErrUnsafeEditNote(t *testing.T) {
+	got := saveErr(config.ErrUnsafeEdit)
+	if got != "✗ couldn't save without changing other settings — edit springcode.jsonc by hand" {
+		t.Errorf("note = %q", got)
+	}
+}

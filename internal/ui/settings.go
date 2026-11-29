@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -36,6 +37,9 @@ func (a *app) saveSpring(patch func(v *hujson.Value) error) error {
 func saveErr(err error) string {
 	if err == nil {
 		return ""
+	}
+	if errors.Is(err, config.ErrUnsafeEdit) {
+		return "✗ " + err.Error() // the change still applies for this session
 	}
 	return "✗ not saved: " + oneLine(err.Error())
 }

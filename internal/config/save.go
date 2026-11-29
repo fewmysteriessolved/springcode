@@ -8,10 +8,15 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"github.com/tailscale/hujson"
 )
+
+// ErrUnsafeEdit means an edit could not be made without changing other
+// settings; nothing was written.
+var ErrUnsafeEdit = errors.New("couldn't save without changing other settings — edit springcode.jsonc by hand")
 
 // SaveSpring patches the springcode file at path in place and writes it
 // atomically (temp file, then rename) with mode 0600. Comments and the
@@ -47,6 +52,9 @@ func SaveSpring(path string, patch func(v *hujson.Value) error) error {
 	if !bytes.HasSuffix(out, []byte("\n")) {
 		out = append(out, '\n')
 	}
+	if err := checkEdit(b, out, patch); err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -69,6 +77,35 @@ func SaveSpring(path string, patch func(v *hujson.Value) error) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// checkEdit is the safety net for in-place edits: out must parse, and mean
+// the same as the patch applied to a comment-free copy of orig, so an edit
+// that a comment would swallow or break is refused.
+func checkEdit(orig, out []byte, patch func(v *hujson.Value) error) error {
+	got, err := hujson.Standardize(append([]byte(nil), out...))
+	if err != nil {
+		return ErrUnsafeEdit
+	}
+	// Parse a copy: Standardize rewrites comments in place, and the edited
+	// value may still share bytes with orig.
+	ref, err := hujson.Parse(append([]byte(nil), orig...))
+	if err != nil {
+		return ErrUnsafeEdit
+	}
+	ref.Standardize()
+	if err := patch(&ref); err != nil {
+		return ErrUnsafeEdit
+	}
+	want, err := hujson.Standardize(ref.Pack())
+	if err != nil {
+		return ErrUnsafeEdit
+	}
+	var g, w any
+	if json.Unmarshal(got, &g) != nil || json.Unmarshal(want, &w) != nil || !reflect.DeepEqual(g, w) {
+		return ErrUnsafeEdit
+	}
+	return nil
 }
 
 // FindPath returns the value at the object keys path, or nil.
@@ -145,7 +182,7 @@ func DeletePath(v *hujson.Value, path ...string) bool {
 	// member, or before the closing brace.
 	var kept hujson.Extra
 	if before := obj.Members[i].Name.BeforeExtra; hasComment(before) {
-		kept = append(hujson.Extra{}, bytes.TrimRight(before, " \t\r\n")...)
+		kept = endLine(before)
 	}
 	obj.Members = append(obj.Members[:i:i], obj.Members[i+1:]...)
 	if kept != nil {
@@ -187,6 +224,13 @@ func DeleteFold(v *hujson.Value, key string, path ...string) {
 			DeletePath(v, append(append([]string{}, path...), lit.String())...)
 		}
 	}
+}
+
+// endLine is e's comments without trailing blanks, ending in a newline so a
+// // comment never runs into the tokens that follow.
+func endLine(e hujson.Extra) hujson.Extra {
+	out := append(hujson.Extra{}, bytes.TrimRight(e, " \t\r\n")...)
+	return append(out, '\n')
 }
 
 func hasComment(e hujson.Extra) bool {
@@ -249,13 +293,17 @@ func appendMember(obj *hujson.Object, key string, val hujson.ValueTrimmed, depth
 		}
 		// A comment on the last member's line (after its comma) stays there.
 		if i := bytes.IndexByte(obj.AfterExtra, '\n'); i > 0 && hasComment(obj.AfterExtra[:i]) {
+			if before[0] != '\n' {
+				before = append(hujson.Extra("\n"), before...) // one-line object
+			}
 			before = append(append(hujson.Extra{}, obj.AfterExtra[:i]...), before...)
-			obj.AfterExtra = append(hujson.Extra{}, obj.AfterExtra[i:]...)
+			obj.AfterExtra = append(hujson.Extra{}, obj.AfterExtra[i+1:]...)
 		}
 	} else {
 		// Comments in an empty object (a commented-out entry) go before the
 		// new member, so they stay in the file.
 		if hasComment(obj.AfterExtra) {
+			// before starts with a newline, which ends a trailing // comment.
 			kept := bytes.TrimRight(obj.AfterExtra, " \t\r\n")
 			before = append(append(hujson.Extra{}, kept...), before...)
 		}
