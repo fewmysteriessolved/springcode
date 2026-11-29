@@ -32,3 +32,4 @@ Read this first when resuming in a new session.
 **Phase 1:** merged to main and pushed to github.com/fewmysteriessolved/springcode (private). Next: owner runs against lmonster to fill the README Baseline; then brainstorm/plan phase 2 (agents).
 - Logo, session section, warm palette: done (bff2e9e)
 - springcode.jsonc + configSource: done (2b7db0c)
+- MCP servers, /mcp, /config, logo toggle, sidebar dividers: merged to main (2430f02)
