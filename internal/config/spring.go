@@ -1,14 +1,24 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/tailscale/hujson"
+)
+
+// Config sources: which files supply the opencode keys.
+const (
+	SourceBoth       = "both"
+	SourceOpencode   = "opencode"
+	SourceSpringcode = "springcode"
 )
 
 // Spring holds springcode-only settings.
@@ -16,10 +26,15 @@ type Spring struct {
 	SidebarSections []string
 	SidebarMinWidth int
 	StatusbarHidden bool
+	ConfigSource    string
 }
 
-// DefaultSpringPath is ~/.config/springcode/springcode.jsonc.
+// DefaultSpringPath is $SPRINGCODE_CONFIG if set, else
+// ~/.config/springcode/springcode.jsonc.
 func DefaultSpringPath() string {
+	if p := os.Getenv("SPRINGCODE_CONFIG"); p != "" {
+		return p
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
@@ -27,19 +42,139 @@ func DefaultSpringPath() string {
 	return filepath.Join(home, ".config", "springcode", "springcode.jsonc")
 }
 
-// LoadSpring reads path; a missing file yields defaults.
+func defaultSpring() Spring {
+	return Spring{
+		SidebarSections: []string{"logo", "session", "model", "context", "files"},
+		SidebarMinWidth: 100,
+		ConfigSource:    SourceBoth,
+	}
+}
+
+// LoadSpring reads the UI keys from path; a missing file yields defaults.
 func LoadSpring(path string) (Spring, error) {
-	s := Spring{SidebarSections: []string{"logo", "session", "model", "context", "files"}, SidebarMinWidth: 100}
-	b, err := os.ReadFile(path)
+	tree, err := mergeFiles([]string{path})
+	if err != nil {
+		return defaultSpring(), err
+	}
+	return springFromTree(tree)
+}
+
+// LoadOptions selects the files LoadAll reads. Source is empty unless the
+// --config-source flag was given.
+type LoadOptions struct {
+	OpencodeGlobal, SpringGlobal, ProjectDir, Source string
+}
+
+// LoadAll loads the opencode keys and the springcode UI keys from the files
+// the config source selects. Later files win; maps merge key by key.
+//
+//	both:       global opencode, global springcode, project opencode, project springcode
+//	opencode:   opencode files for the opencode keys; UI keys also from springcode files
+//	springcode: springcode files only
+func LoadAll(opts LoadOptions) (*Config, Spring, error) {
+	src, err := configSource(opts)
+	if err != nil {
+		return nil, defaultSpring(), err
+	}
+	oc := opencodeFiles(opts.OpencodeGlobal, opts.ProjectDir)
+	sp := []string{opts.SpringGlobal,
+		filepath.Join(opts.ProjectDir, "springcode.json"),
+		filepath.Join(opts.ProjectDir, "springcode.jsonc")}
+	all := []string{oc[0], opts.SpringGlobal, oc[1], oc[2], sp[1], sp[2]}
+
+	var cfgFiles, uiFiles []string
+	switch src {
+	case SourceSpringcode:
+		cfgFiles, uiFiles = sp, sp
+	case SourceOpencode:
+		cfgFiles, uiFiles = oc, all
+	default:
+		cfgFiles, uiFiles = all, all
+	}
+	cfg, err := loadFiles(cfgFiles)
+	if err != nil {
+		return nil, defaultSpring(), err
+	}
+	ui, err := mergeFiles(uiFiles)
+	if err != nil {
+		return nil, defaultSpring(), err
+	}
+	spring, err := springFromTree(ui)
+	if err != nil {
+		return nil, spring, err
+	}
+	spring.ConfigSource = src
+	return cfg, spring, nil
+}
+
+func validSource(s string) bool {
+	return s == SourceBoth || s == SourceOpencode || s == SourceSpringcode
+}
+
+// configSource resolves the source: the flag wins, else the global
+// springcode file's configSource, else both.
+func configSource(opts LoadOptions) (string, error) {
+	if opts.Source != "" {
+		if !validSource(opts.Source) {
+			return "", fmt.Errorf("--config-source must be both, opencode or springcode")
+		}
+		return opts.Source, nil
+	}
+	if opts.SpringGlobal == "" {
+		return SourceBoth, nil
+	}
+	b, err := os.ReadFile(opts.SpringGlobal)
 	if errors.Is(err, fs.ErrNotExist) {
-		return s, nil
+		return SourceBoth, nil
 	}
 	if err != nil {
-		return s, err
+		return "", err
 	}
 	std, err := hujson.Standardize(b)
 	if err != nil {
-		return s, syntaxError(path, err)
+		return "", syntaxError(opts.SpringGlobal, err)
+	}
+	val, line, found := topLevelString(std, "configSource")
+	if !found {
+		return SourceBoth, nil
+	}
+	if !validSource(val) {
+		return "", &SyntaxError{File: opts.SpringGlobal, Line: line,
+			Msg: "configSource must be both, opencode or springcode"}
+	}
+	return val, nil
+}
+
+// topLevelString finds a top-level key in standardized JSON and returns its
+// value as a string ("" if not a string) and the line the value ends on.
+// Standardize keeps comment bytes as spaces, so offsets match the source.
+func topLevelString(std []byte, key string) (val string, line int, found bool) {
+	dec := json.NewDecoder(bytes.NewReader(std))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return "", 0, false
+	}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return "", 0, false
+		}
+		var v any
+		if err := dec.Decode(&v); err != nil && err != io.EOF {
+			return "", 0, false
+		}
+		if kt == key {
+			s, _ := v.(string)
+			return s, 1 + bytes.Count(std[:dec.InputOffset()], []byte("\n")), true
+		}
+	}
+	return "", 0, false
+}
+
+func springFromTree(tree map[string]any) (Spring, error) {
+	s := defaultSpring()
+	b, err := json.Marshal(tree)
+	if err != nil {
+		return s, err
 	}
 	var raw struct {
 		Sidebar struct {
@@ -50,8 +185,8 @@ func LoadSpring(path string) (Spring, error) {
 			Hidden bool `json:"hidden"`
 		} `json:"statusbar"`
 	}
-	if err := json.Unmarshal(std, &raw); err != nil {
-		return s, fmt.Errorf("%s: %w", path, err)
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return s, fmt.Errorf("config: %s", strings.TrimPrefix(err.Error(), "json: "))
 	}
 	if raw.Sidebar.Sections != nil {
 		s.SidebarSections = raw.Sidebar.Sections

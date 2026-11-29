@@ -76,10 +76,18 @@ func DefaultGlobalPath() string {
 // Load reads globalPath and the project's opencode.json(c) in projectDir and
 // merges them; project values win. Missing files are skipped.
 func Load(globalPath, projectDir string) (*Config, error) {
-	merged := map[string]any{}
-	paths := []string{globalPath,
+	return loadFiles(opencodeFiles(globalPath, projectDir))
+}
+
+func opencodeFiles(global, projectDir string) []string {
+	return []string{global,
 		filepath.Join(projectDir, "opencode.json"),
 		filepath.Join(projectDir, "opencode.jsonc")}
+}
+
+// mergeFiles merges the trees of paths in order; missing files are skipped.
+func mergeFiles(paths []string) (map[string]any, error) {
+	merged := map[string]any{}
 	for _, p := range paths {
 		if p == "" {
 			continue
@@ -91,6 +99,14 @@ func Load(globalPath, projectDir string) (*Config, error) {
 		if tree != nil {
 			merged = mergeMaps(merged, tree)
 		}
+	}
+	return merged, nil
+}
+
+func loadFiles(paths []string) (*Config, error) {
+	merged, err := mergeFiles(paths)
+	if err != nil {
+		return nil, err
 	}
 	return normalize(merged)
 }

@@ -41,11 +41,22 @@ denied. Exit codes: 0 success, 1 runtime or provider error, 2 config error.
 
 ## Config files
 
-springcode reads, in this order (later wins):
+springcode reads opencode's config files and its own `springcode.jsonc`, which
+uses exactly the same syntax (JSONC, `{env:VAR}`, `model`, `providers`/`provider`,
+`mcp`, `permission`, `keybinds`) plus springcode's UI keys. Later files win and
+maps merge key by key. `configSource` picks which files are read:
 
-1. `$OPENCODE_CONFIG`, else `~/.config/opencode/opencode.jsonc` (or `opencode.json`)
-2. `opencode.json` and `opencode.jsonc` in the project directory
-3. `~/.config/springcode/springcode.jsonc` for springcode-only settings
+| `configSource` | Order |
+| --- | --- |
+| `both` (default) | global opencode, global springcode, project `opencode.json(c)`, project `springcode.json(c)` |
+| `opencode` | global opencode, project `opencode.json(c)`; springcode files supply only the UI keys and `configSource` |
+| `springcode` | global springcode, project `springcode.json(c)`; opencode files are not read |
+
+- The global opencode file is `$OPENCODE_CONFIG`, else `~/.config/opencode/opencode.jsonc` (or `opencode.json`).
+- The global springcode file is `$SPRINGCODE_CONFIG`, else `~/.config/springcode/springcode.jsonc`.
+- `configSource` is read only from the global springcode file. Any other value than
+  `both`, `opencode` or `springcode` is a config error (exit 2).
+- `spring --config-source both|opencode|springcode` overrides the file value for one run.
 
 Only OpenAI-compatible providers are supported for now. Sessions and file
 snapshots live under `$XDG_DATA_HOME/springcode` (default
@@ -55,6 +66,15 @@ snapshots live under `$XDG_DATA_HOME/springcode` (default
 
 ```jsonc
 {
+  "configSource": "both",                      // both | opencode | springcode
+  "model": "local/qwen",
+  "providers": {
+    "local": {
+      "package": "@ai-sdk/openai-compatible",
+      "settings": { "baseURL": "http://localhost:8080/v1", "apiKey": "{env:LOCAL_API_KEY}" },
+      "models": { "qwen": { "limit": { "context": 32768 } } }
+    }
+  },
   "sidebar": {
     "sections": ["logo", "session", "model", "context", "files"], // order of sidebar sections
     "minWidth": 100                            // hide the sidebar below this width

@@ -72,14 +72,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("spring", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
-		modelRef, sessionID, prompt string
-		cont                        bool
+		modelRef, sessionID, prompt, source string
+		cont                                bool
 	)
 	fs.StringVar(&modelRef, "m", "", "model as provider/model")
 	fs.BoolVar(&cont, "c", false, "continue the newest session for this directory")
 	fs.BoolVar(&cont, "continue", false, "continue the newest session for this directory")
 	fs.StringVar(&sessionID, "s", "", "open session by ID")
 	fs.StringVar(&sessionID, "session", "", "open session by ID")
+	fs.StringVar(&source, "config-source", "", "config files to use: both, opencode or springcode")
 	fs.StringVar(&prompt, "print", "", "run one turn without the TUI and print the answer")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -99,12 +100,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return exitRuntime
 	}
-	cfg, err := config.Load(config.DefaultGlobalPath(), cwd)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return exitConfig
-	}
-	spring, err := config.LoadSpring(config.DefaultSpringPath())
+	cfg, spring, err := config.LoadAll(config.LoadOptions{
+		OpencodeGlobal: config.DefaultGlobalPath(),
+		SpringGlobal:   config.DefaultSpringPath(),
+		ProjectDir:     cwd,
+		Source:         source,
+	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitConfig

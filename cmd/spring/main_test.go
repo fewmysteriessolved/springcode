@@ -25,10 +25,15 @@ func build(t *testing.T) string {
 // runSpring runs the binary in dir with an isolated home and data dir.
 func runSpring(t *testing.T, bin, dir, cfg string, args ...string) (stdout, stderr string, code int) {
 	t.Helper()
+	return runSpringEnv(t, bin, dir, []string{"OPENCODE_CONFIG=" + cfg}, args...)
+}
+
+func runSpringEnv(t *testing.T, bin, dir string, env []string, args ...string) (stdout, stderr string, code int) {
+	t.Helper()
 	home := t.TempDir()
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "OPENCODE_CONFIG="+cfg, "HOME="+home, "XDG_DATA_HOME="+filepath.Join(home, "data"))
+	cmd.Env = append(append(os.Environ(), env...), "HOME="+home, "XDG_DATA_HOME="+filepath.Join(home, "data"))
 	var o, e bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &o, &e
 	err := cmd.Run()
@@ -113,5 +118,37 @@ func TestProviderErrorExit1(t *testing.T) {
 	}
 	if strings.Count(strings.TrimSpace(stderr), "\n") != 0 {
 		t.Errorf("want a one-line message, got %q", stderr)
+	}
+}
+
+func TestConfigSourceFlag(t *testing.T) {
+	bin := build(t)
+	mock := testutil.NewMock(t,
+		[]string{`{"choices":[{"delta":{"content":"ok"}}]}`, `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, "[DONE]"},
+	)
+	// The opencode file is broken for this run: springcode source must not read it.
+	oc := filepath.Join(t.TempDir(), "opencode.jsonc")
+	if err := os.WriteFile(oc, []byte(`{"model": "nope/none"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sp := filepath.Join(t.TempDir(), "springcode.jsonc")
+	body := `{
+  "model": "mock/m",
+  "providers": {"mock": {"package": "@ai-sdk/openai-compatible", "name": "Mock",
+    "settings": {"baseURL": "` + mock.URL + `", "apiKey": "k"},
+    "models": {"m": {"limit": {"context": 8000}}}}}
+}`
+	if err := os.WriteFile(sp, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"OPENCODE_CONFIG=" + oc, "SPRINGCODE_CONFIG=" + sp}
+	stdout, stderr, code := runSpringEnv(t, bin, t.TempDir(), env, "--config-source", "springcode", "--print", "hi")
+	if code != 0 || strings.TrimSpace(stdout) != "ok" {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	// An invalid flag value is a config error.
+	_, stderr, code = runSpringEnv(t, bin, t.TempDir(), env, "--config-source", "bogus", "--print", "hi")
+	if code != 2 {
+		t.Fatalf("bad flag: exit %d, stderr %q", code, stderr)
 	}
 }
