@@ -19,6 +19,9 @@ type command struct {
 	Desc    string
 	Key     string // key hint, shown in the menu; "" when none
 	Run     func(a *app) tea.Cmd
+	// RunArgs runs the argument form "/name <args>" (the text after the name).
+	// When set and the input has a space it takes precedence over Run.
+	RunArgs func(a *app, args string) tea.Cmd
 }
 
 const (
@@ -53,6 +56,9 @@ func commandList() []command {
 			Run: func(a *app) tea.Cmd { a.sidebarHidden = !a.sidebarHidden; a.layout(); return nil }},
 		{Name: "statusbar", Desc: "toggle the status bar",
 			Run: func(a *app) tea.Cmd { a.statusbarOff = !a.statusbarOff; a.layout(); return nil }},
+		{Name: "statusline", Desc: "configure the bottom bar (e.g. /statusline show current path)",
+			Run:     (*app).statusLine,
+			RunArgs: func(a *app, args string) tea.Cmd { return a.statusLineArgs(args) }},
 		{Name: "copy", Desc: "copy the last answer", Run: (*app).copyLast},
 		{Name: "help", Desc: "show keys and commands", Run: func(a *app) tea.Cmd { a.note(helpText()); return nil }},
 		{Name: "exit", Aliases: []string{"quit"}, Desc: "quit springcode", Key: "ctrl+c", Run: (*app).quit},
@@ -74,6 +80,46 @@ func matchCommands(q string) []command {
 		}
 	}
 	return out
+}
+
+// runSlashArgs runs the argument form of a slash command: text is "/name args"
+// (or just "/name"). It reports whether it handled the input. A known command
+// with no trailing text runs its plain Run; one with trailing text runs its
+// RunArgs when it has one, otherwise it is not handled so the caller can send
+// it to the agent as an ordinary message. Unknown commands are never handled.
+func (a *app) runSlashArgs(text string) (tea.Cmd, bool) {
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "/") {
+		return nil, false
+	}
+	name := text[1:]
+	args := ""
+	if i := strings.IndexAny(name, " \t"); i >= 0 {
+		args = name[i+1:]
+		name = name[:i]
+	}
+	for _, c := range commandList() {
+		names := append([]string{c.Name}, c.Aliases...)
+		matched := false
+		for _, n := range names {
+			if strings.EqualFold(n, name) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		switch {
+		case args == "":
+			return c.Run(a), true
+		case c.RunArgs != nil:
+			return c.RunArgs(a, args), true
+		default:
+			return nil, false // known command + text it does not take: send as a message
+		}
+	}
+	return nil, false
 }
 
 func helpText() string {

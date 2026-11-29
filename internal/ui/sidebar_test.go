@@ -124,7 +124,7 @@ func TestStatusItems(t *testing.T) {
 	s := panel.State{Mode: "BUILD", ModelName: "qwen3.8-27b", Window: 32768,
 		Files: []snapshot.FileStat{{Path: "a", Added: 60, Removed: 1}, {Path: "b", Added: 7, Removed: 3}, {Path: "c"}}}
 	s.Breakdown.Total = 18874
-	got := plain(renderStatusbar(s, 200))
+	got := plain(renderStatusbar(s, defaultStatusItems, 200))
 	want := "BUILD │ qwen3.8-27b │ ctx 57% │ 3 files +67 -4 │ agents 0"
 	if !strings.Contains(got, want) {
 		t.Errorf("got %q want %q", got, want)
@@ -137,12 +137,12 @@ func TestStatusItems(t *testing.T) {
 		{Name: "context7", Kind: "remote", State: "off"},
 		{Name: "slow", Kind: "stdio", State: "starting"},
 	}
-	if got := plain(renderStatusbar(s, 200)); !strings.Contains(got, "mcp 1/3") {
+	if got := plain(renderStatusbar(s, defaultStatusItems, 200)); !strings.Contains(got, "mcp 1/3") {
 		t.Errorf("mcp count wrong: %q", got)
 	}
 	s.Window = 0
 	s.Breakdown.Total = 18400
-	if got := plain(renderStatusbar(s, 200)); !strings.Contains(got, "ctx 18.4k │") {
+	if got := plain(renderStatusbar(s, defaultStatusItems, 200)); !strings.Contains(got, "ctx 18.4k │") {
 		t.Errorf("unknown window: %q", got)
 	}
 }
