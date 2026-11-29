@@ -65,11 +65,12 @@ type app struct {
 	dlg      *listDialog // open model picker or session list
 	modelRef string      // human provider/model ref of the active model
 
-	usage    tokens.Breakdown
-	speed    speed
-	now      func() time.Time // injectable clock
-	files    []snapshot.FileStat
-	filesErr error
+	usage     tokens.Breakdown
+	speed     speed
+	refreshes int              // transcript re-renders, for tests
+	now       func() time.Time // injectable clock
+	files     []snapshot.FileStat
+	filesErr  error
 
 	filesBusy  bool // a Tracker.Stats command is in flight
 	filesDirty bool // another refresh was requested meanwhile
@@ -164,6 +165,7 @@ func (a *app) layout() {
 
 // refresh re-renders the transcript, staying at the bottom when following.
 func (a *app) refresh() {
+	a.refreshes++
 	a.chat.frame = a.spin.View()
 	a.view.SetContent(a.chat.View(a.chatWidth()))
 	if a.follow {
@@ -415,9 +417,11 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		return a, a.refreshFiles()
 	case agent.ReasoningEvent:
 		a.speed.delta(a.now(), len(e.Text), false)
+		return a, a.wait(a.events) // no re-render: the spinner tick redraws
 	case agent.ToolArgsEvent:
 		// First tool args count as the first visible output.
 		a.speed.delta(a.now(), e.Bytes, true)
+		return a, a.wait(a.events) // no re-render: the spinner tick redraws
 	case agent.TextEvent:
 		a.speed.delta(a.now(), len(e.Text), true)
 		a.chat.Apply(ev)

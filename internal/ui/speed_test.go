@@ -157,3 +157,20 @@ func TestToolOnlyReplySpeed(t *testing.T) {
 		t.Fatalf("tool-only footer:\n%s", v)
 	}
 }
+
+func TestReasoningDoesNotRefresh(t *testing.T) {
+	a, clk := speedApp(t)
+	before := a.refreshes
+	for i := 0; i < 5; i++ {
+		clk.add(time.Second)
+		feed(a, agent.ReasoningEvent{Text: "hm"}, agent.ToolArgsEvent{Bytes: 4})
+	}
+	if a.refreshes != before {
+		t.Fatalf("refreshes %d -> %d", before, a.refreshes)
+	}
+	// The spinner tick still redraws, and the status bar renders from state.
+	a.Update(a.spin.Tick())
+	if a.refreshes == before {
+		t.Fatal("spinner tick did not refresh")
+	}
+}
