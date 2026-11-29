@@ -27,8 +27,23 @@ func (contextSection) View(s panel.State, width int) string {
 	}
 	head := spread(tokens.Fmt(b.Total)+" / "+limit, right, width)
 	row := func(label string, n int) string { return dim.Render(spread(label, tokens.Fmt(n), width)) }
-	return head + "\n" + gradientBar(b.Total, s.Window, width) + "\n" +
-		row("system", b.System) + "\n" + row("tools", b.Tools) + "\n" + row("chat", b.Chat)
+	rows := []string{head, gradientBar(b.Total, s.Window, width), row("system", b.System), row("tools", b.Tools)}
+	// With an MCP server running, split the tools by source.
+	var running []string
+	for _, m := range s.MCPs {
+		if m.State == "running" {
+			running = append(running, m.Name)
+		}
+	}
+	if len(running) > 0 {
+		rows = append(rows, row("  builtin", b.ToolsBy["builtin"]))
+		for _, n := range running {
+			label := "  " + truncRight(n, max(width-2-len(tokens.Fmt(b.ToolsBy[n]))-1, 1))
+			rows = append(rows, row(label, b.ToolsBy[n]))
+		}
+	}
+	rows = append(rows, row("chat", b.Chat))
+	return strings.Join(rows, "\n")
 }
 
 // gradientBar is width cells; used/window of them are filled with a

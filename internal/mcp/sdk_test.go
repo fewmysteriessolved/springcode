@@ -57,14 +57,16 @@ func (b *buildError) Error() string { return b.out + ": " + b.err.Error() }
 // TestConnectStdio dials the fakeserver as a real subprocess and drives its
 // tools through the full manager/tool path.
 func TestConnectStdio(t *testing.T) {
-	mgr := Connect(context.Background(), map[string]config.MCPServer{
+	mgr := New(map[string]config.MCPServer{
 		"fake": {Type: "local", Command: []string{fakeserverBin(t)},
 			Environment: map[string]string{"FAKE_ECHO": "hi-env"}},
-	})
+	}, Options{})
 	defer mgr.Close()
+	mgr.StartAll()
+	mgr.Wait()
 
 	sts := mgr.Statuses()
-	if len(sts) != 1 || !sts[0].Connected || sts[0].Kind != "stdio" || sts[0].Tools != 3 {
+	if len(sts) != 1 || sts[0].State != StateRunning || sts[0].Kind != "stdio" || sts[0].Tools != 3 {
 		t.Fatalf("status = %+v", sts)
 	}
 
@@ -128,14 +130,16 @@ func TestConnectRemote(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	mgr := Connect(context.Background(), map[string]config.MCPServer{
+	mgr := New(map[string]config.MCPServer{
 		"remote": {Type: "remote", URL: ts.URL + "/mcp",
 			Headers: map[string]string{"Authorization": "Bearer test"}},
-	})
+	}, Options{})
 	defer mgr.Close()
+	mgr.StartAll()
+	mgr.Wait()
 
 	sts := mgr.Statuses()
-	if len(sts) != 1 || !sts[0].Connected || sts[0].Kind != "remote" || sts[0].Tools != 1 {
+	if len(sts) != 1 || sts[0].State != StateRunning || sts[0].Kind != "remote" || sts[0].Tools != 1 {
 		t.Fatalf("status = %+v", sts)
 	}
 	if gotAuth != "Bearer test" {
@@ -154,5 +158,56 @@ func TestConnectRemote(t *testing.T) {
 	res, err := echo.Run(tool.Context{Ctx: context.Background()}, json.RawMessage(`{"text":"over http"}`))
 	if err != nil || res.Output != "over http" {
 		t.Fatalf("echo = %+v, %v", res, err)
+	}
+}
+
+// A stdio server that exits mid-session is reported lost and its tools go.
+func TestStdioServerExitLost(t *testing.T) {
+	mgr := New(map[string]config.MCPServer{
+		"fake": {Command: []string{fakeserverBin(t)}, Environment: map[string]string{"FAKE_EXIT_AFTER": "1"}},
+	}, Options{})
+	defer mgr.Close()
+	mgr.StartAll()
+	mgr.Wait()
+	var echo tool.Tool
+	for _, tl := range mgr.Tools() {
+		if tl.Name() == "fake_echo" {
+			echo = tl
+		}
+	}
+	if echo == nil {
+		t.Fatalf("tools = %v", names(mgr.Tools()))
+	}
+	if _, err := echo.Run(tool.Context{Ctx: context.Background()}, json.RawMessage(`{"text":"x"}`)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		st := mgr.Statuses()[0]
+		return st.State == StateFailed && st.Reason == "connection lost"
+	})
+	if len(mgr.Tools()) != 0 {
+		t.Fatal("tools of an exited server still offered")
+	}
+}
+
+// Server stderr lands in <LogDir>/<server>.log; a failed start names its
+// last stderr line.
+func TestStderrToLog(t *testing.T) {
+	dir := t.TempDir()
+	mgr := New(map[string]config.MCPServer{
+		"fake": {Command: []string{fakeserverBin(t)}, Environment: map[string]string{"FAKE_STDERR": "hello from stderr"}},
+		"dies": {Command: []string{fakeserverBin(t)}, Environment: map[string]string{"FAKE_DIE": "missing API key"}},
+	}, Options{LogDir: dir})
+	defer mgr.Close()
+	mgr.StartAll()
+	mgr.Wait()
+	waitFor(t, func() bool {
+		b, _ := os.ReadFile(filepath.Join(dir, "fake.log"))
+		return strings.Contains(string(b), "hello from stderr")
+	})
+	for _, st := range mgr.Statuses() {
+		if st.Name == "dies" && (st.State != StateFailed || !strings.Contains(st.Reason, "missing API key")) {
+			t.Errorf("dies = %+v", st)
+		}
 	}
 }

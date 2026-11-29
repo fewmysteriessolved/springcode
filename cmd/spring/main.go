@@ -151,26 +151,28 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitRuntime
 	}
 
-	// MCP servers connect before the first frame so their tools are in the
-	// registry from the very first request. Failures do not stop the app;
-	// /mcp and the sidebar show why a server is down.
-	mgr := mcp.Connect(context.Background(), cfg.MCP)
+	// MCP servers connect in the background: the TUI starts them after its
+	// first frame and picks up each server's tools when it is running.
+	// Failures do not stop the app; /mcp and the sidebar show why a server
+	// is down.
+	mgr := mcp.New(cfg.MCP, mcp.Options{LogDir: filepath.Join(data, "mcp")})
 	defer mgr.Close()
 
 	ag := &agent.Agent{
 		Provider: provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil),
 		Model:    model.ModelID,
+		Tools:    tool.NewRegistry(tool.Builtins()...),
+		Extra:    mgr.Tools,
 		Rules:    permission.NewRules(cfg.Permission),
 		Session:  sess,
 		Dir:      cwd,
 	}
-	tools, dropped := tool.Combine(tool.Builtins(), mgr.Tools())
-	ag.Tools = tools
-	for _, d := range dropped {
-		fmt.Fprintf(stderr, "warning: MCP tool %q collides with a built-in and was skipped\n", d)
-	}
 
 	if printMode {
+		// Scripts must see the tools: wait for every server (each bounded
+		// by the connect timeout, all in parallel) before the request.
+		mgr.StartAll()
+		mgr.Wait()
 		return runPrint(ag, prompt, stdout, stderr)
 	}
 

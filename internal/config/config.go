@@ -146,7 +146,64 @@ func readTree(path string) (map[string]any, error) {
 	if err := json.Unmarshal(std, &tree); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	return expandEnv(tree).(map[string]any), nil
+	tree = expandEnv(tree).(map[string]any)
+	resolveMCPPaths(tree, filepath.Dir(path))
+	return tree, nil
+}
+
+// mcpEntries returns the MCP server objects in tree, from both shapes
+// ({"servers": {...}} and flat), as the live maps inside tree.
+func mcpEntries(tree map[string]any) map[string]map[string]any {
+	out := map[string]map[string]any{}
+	mcp, _ := tree["mcp"].(map[string]any)
+	for name, v := range mcp {
+		if name == "servers" {
+			if nested, ok := v.(map[string]any); ok {
+				for n, e := range nested {
+					if m, ok := e.(map[string]any); ok {
+						out[n] = m
+					}
+				}
+				continue
+			}
+		}
+		if m, ok := v.(map[string]any); ok {
+			out[name] = m
+		}
+	}
+	return out
+}
+
+// resolveMCPPaths fixes the paths of the MCP servers one file defines: a
+// leading ~ in cwd or command[0] becomes the home directory, and a relative
+// cwd is resolved against dir, the directory of that file.
+func resolveMCPPaths(tree map[string]any, dir string) {
+	for _, e := range mcpEntries(tree) {
+		if cwd, ok := e["cwd"].(string); ok && cwd != "" {
+			cwd = expandHome(cwd)
+			if !filepath.IsAbs(cwd) {
+				cwd = filepath.Join(dir, cwd)
+			}
+			e["cwd"] = cwd
+		}
+		if cmd, ok := e["command"].([]any); ok && len(cmd) > 0 {
+			if c0, ok := cmd[0].(string); ok {
+				cmd[0] = expandHome(c0)
+			}
+		}
+	}
+}
+
+// expandHome replaces a leading "~" or "~/" with the home directory.
+func expandHome(p string) string {
+	if p != "~" && !strings.HasPrefix(p, "~/") {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return p
+	}
+	return filepath.Join(home, p[1:])
 }
 
 var envRef = regexp.MustCompile(`\{env:([^}]*)\}`)

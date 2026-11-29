@@ -2,13 +2,21 @@
 // package's integration tests to exercise springcode's client against a real
 // subprocess. It speaks just enough of the protocol: initialize, tools/list
 // and tools/call for three tools (echo, boom, env).
+//
+// Environment knobs: FAKE_STDERR is written to stderr at start; FAKE_DIE is
+// written to stderr and the process exits 1 at once; FAKE_EXIT_AFTER=N exits
+// after answering N tool calls.
 package main
 
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
+	"strconv"
 )
+
+var exitAfter, calls int
 
 type rpcError struct {
 	Code    int    `json:"code"`
@@ -40,6 +48,14 @@ func respond(id json.RawMessage, result any, err *rpcError) {
 }
 
 func main() {
+	if s := os.Getenv("FAKE_STDERR"); s != "" {
+		fmt.Fprintln(os.Stderr, s)
+	}
+	if s := os.Getenv("FAKE_DIE"); s != "" {
+		fmt.Fprintln(os.Stderr, s)
+		os.Exit(1)
+	}
+	exitAfter, _ = strconv.Atoi(os.Getenv("FAKE_EXIT_AFTER"))
 	in := bufio.NewReader(os.Stdin)
 	for {
 		line, rerr := in.ReadString('\n')
@@ -102,6 +118,10 @@ func handle(line string) {
 			respond(req.ID, map[string]any{"content": []map[string]any{{"type": "text", "text": os.Getenv("FAKE_ECHO")}}}, nil)
 		default:
 			respond(req.ID, nil, &rpcError{Code: -32602, Message: "unknown tool"})
+		}
+		calls++
+		if exitAfter > 0 && calls >= exitAfter {
+			os.Exit(0)
 		}
 	default:
 		if len(req.ID) > 0 {

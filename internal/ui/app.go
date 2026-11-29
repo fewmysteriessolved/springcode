@@ -83,6 +83,8 @@ type app struct {
 	trackerReady bool // StartTracker finished (or there is none)
 	queued       bool // a message is waiting for the tracker
 
+	collisions map[string]bool // MCP tool names already reported as skipped
+
 	// sessionTitle is copied from the agent's session on the UI goroutine
 	// (on load and on each agent event), never read from the session while a
 	// turn may be writing it.
@@ -127,6 +129,11 @@ func (a *app) Init() tea.Cmd {
 			t, err := start()
 			return trackerMsg{tracker: t, err: err}
 		})
+	}
+	if a.deps.MCP != nil {
+		// Each server dials in its own goroutine; StartAll returns at once.
+		a.deps.MCP.StartAll()
+		cmds = append(cmds, a.waitMCP())
 	}
 	if a.deps.Window == 0 && a.deps.Config != nil {
 		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
@@ -245,6 +252,8 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case agentMsg:
 		return a.onAgent(m.ev)
+	case mcpMsg:
+		return a, a.onMCP(m)
 	case exitTimeoutMsg:
 		if a.exitArmed && m.seq == a.exitSeq {
 			a.exitArmed = false

@@ -18,6 +18,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
+	"github.com/fewmysteriessolved/springcode/internal/ui/sections"
 )
 
 // permDialog is the open permission request.
@@ -88,17 +89,15 @@ func (listDelegate) Render(w io.Writer, m list.Model, index int, it list.Item) {
 		}
 		row = title + "  " + styleDim.Render(v.meta.Updated.Format("2006-01-02 15:04"))
 	case mcpItem:
-		var dot, detail string
-		switch {
-		case !v.st.Enabled:
-			dot, detail = lipgloss.NewStyle().Foreground(colDim).Render("○ "), "off"
-		case !v.st.Connected:
-			dot, detail = styleErr.Render("✗ "), v.st.Err
-		default:
-			dot, detail = lipgloss.NewStyle().Foreground(colTeal).Render("● "),
-				fmt.Sprintf("%s · %d tools", v.st.Kind, v.st.Tools)
+		icon, style := sections.MCPIcon(string(v.st.State))
+		detail := string(v.st.State)
+		switch v.st.State {
+		case mcp.StateRunning:
+			detail = fmt.Sprintf("%s · %d tools", v.st.Kind, v.st.Tools)
+		case mcp.StateFailed:
+			detail = v.st.Reason
 		}
-		row = dot + v.name + "  " + styleDim.Render(detail)
+		row = style.Render(icon+" ") + v.name + "  " + styleDim.Render(detail)
 	}
 	cursor := "  "
 	if index == m.Index() {
@@ -304,35 +303,73 @@ func mcpItems(m *mcp.Manager) []list.Item {
 	return items
 }
 
-// toggleMCP flips one server's tools and rebuilds the agent's registry. The
-// config file is not touched; the state lasts this run only. While a turn
-// runs the registry must stay stable, so the toggle waits for it to end.
+// toggleMCP stops a running or starting server and starts any other. The
+// agent reads MCP tools per request, so this is safe while a turn runs.
 func (a *app) toggleMCP(name string) {
-	if a.running {
-		a.note("busy: wait for the turn to finish before toggling MCP servers")
-		return
-	}
 	m := a.deps.MCP
-	var st mcp.Status
 	for _, s := range m.Statuses() {
-		if s.Name == name {
-			st = s
-			break
+		if s.Name != name {
+			continue
+		}
+		if s.State == mcp.StateRunning || s.State == mcp.StateStarting {
+			m.Stop(name)
+		} else {
+			m.Start(name)
 		}
 	}
-	m.SetEnabled(name, !st.Enabled)
-	if ag := a.deps.Agent; ag != nil {
-		var dropped []string
-		ag.Tools, dropped = tool.Combine(tool.Builtins(), m.Tools())
-		for _, d := range dropped {
-			a.note("tool name collision: " + d + " skipped")
-		}
+	a.mcpChanged()
+}
+
+// mcpChanged follows a change of MCP servers: the dialog and, between turns,
+// the context estimate.
+func (a *app) mcpChanged() {
+	if !a.running {
 		a.usage = a.estimateUsage()
 	}
 	if a.dlg != nil && a.dlg.kind == dlgMCP {
-		a.dlg.list.SetItems(mcpItems(m)) // stay open, showing the new state
+		a.dlg.list.SetItems(mcpItems(a.deps.MCP)) // stay open, showing the new state
 	}
 	a.layout()
+}
+
+// waitMCP reads the next MCP server change; nil when there is no manager or
+// it has closed.
+func (a *app) waitMCP() tea.Cmd {
+	m := a.deps.MCP
+	if m == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		st, ok := m.Next()
+		if !ok {
+			return nil
+		}
+		return mcpMsg{st: st}
+	}
+}
+
+// mcpMsg reports one MCP server's new state.
+type mcpMsg struct{ st mcp.Status }
+
+// onMCP handles a server change. A server that just started may bring tool
+// names another tool already has; those are noted once.
+func (a *app) onMCP(m mcpMsg) tea.Cmd {
+	if m.st.State == mcp.StateRunning {
+		if ag := a.deps.Agent; ag != nil && ag.Tools != nil {
+			_, dropped := tool.Combine(ag.Tools.List(), a.deps.MCP.Tools())
+			for _, d := range dropped {
+				if !a.collisions[d] {
+					if a.collisions == nil {
+						a.collisions = map[string]bool{}
+					}
+					a.collisions[d] = true
+					a.note("MCP tool " + d + " skipped: another tool has that name")
+				}
+			}
+		}
+	}
+	a.mcpChanged()
+	return a.waitMCP()
 }
 
 func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -442,7 +479,8 @@ func (a *app) estimateUsage() tokens.Breakdown {
 	if ag.Session != nil {
 		msgs = ag.Session.Messages
 	}
-	return tokens.Measure(ag.SystemText(), ag.ToolDefs(), ag.Tools.Source, msgs, 0)
+	reg := ag.Registry()
+	return tokens.Measure(ag.SystemText(), ag.ToolDefs(), reg.Source, msgs, 0)
 }
 
 // itemsFromMessages rebuilds transcript items. Tool results become collapsed

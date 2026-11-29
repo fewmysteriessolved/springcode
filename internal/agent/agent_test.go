@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -607,4 +608,130 @@ func TestUsageCarriesCompletion(t *testing.T) {
 	if u == nil || u.CompletionTokens != 4 || !u.Estimated {
 		t.Fatalf("estimated usage = %+v", u)
 	}
+}
+
+// mcpStub is an MCP-like tool: its own permission action and a server source.
+type mcpStub struct {
+	name, src string
+	errText   string
+	ran       *atomic.Int32
+}
+
+func (s mcpStub) Name() string { return s.name }
+func (s mcpStub) Def() provider.ToolDef {
+	return provider.ToolDef{Name: s.name, Description: "stub", Schema: json.RawMessage(`{"type":"object"}`)}
+}
+func (s mcpStub) Permission(json.RawMessage) (string, string) { return s.name, "*" }
+func (s mcpStub) Source() string                              { return s.src }
+func (s mcpStub) Run(tool.Context, json.RawMessage) (tool.Result, error) {
+	if s.ran != nil {
+		s.ran.Add(1)
+	}
+	if s.errText != "" {
+		return tool.Result{}, errors.New(s.errText)
+	}
+	return tool.Result{Output: "ok"}, nil
+}
+
+// MCP tools stay offered in plan mode, but every call asks: allow rules and
+// "always" grants are ignored, as for shell.
+func TestPlanModeMCPAlwaysAsks(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "srv_do", `{}`), finish, "[DONE]"},
+		[]string{delta("ok"), finish, "[DONE]"},
+	)
+	a, _ := newAgent(t, m, map[string]string{"srv_do": "allow"})
+	a.Rules.Allow("srv_do")
+	a.Extra = func() []tool.Tool { return []tool.Tool{mcpStub{name: "srv_do", src: "srv"}} }
+	a.Plan = true
+	ch := run(context.Background(), a, "go")
+	asked := false
+	for {
+		e := next(t, ch)
+		if p, ok := e.(PermissionEvent); ok {
+			asked = true
+			p.Reply <- false
+		}
+		if _, ok := e.(TurnDoneEvent); ok {
+			break
+		}
+	}
+	if !asked {
+		t.Fatal("MCP tool ran without asking in plan mode")
+	}
+	if names := toolNames(t, m.Requests()[0]); !contains(names, "srv_do") {
+		t.Errorf("MCP tool not offered in plan mode: %v", names)
+	}
+}
+
+// Extra tools are read per request: a server that goes away between
+// requests no longer appears in the next one.
+func TestExtraToolsPerRequest(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "srv_do", `{}`), finish, "[DONE]"},
+		[]string{delta("ok"), finish, "[DONE]"},
+	)
+	a, _ := newAgent(t, m, map[string]string{"srv_do": "allow"})
+	var ran atomic.Int32
+	var gone atomic.Bool
+	a.Extra = func() []tool.Tool {
+		if gone.Load() {
+			return nil
+		}
+		return []tool.Tool{mcpStub{name: "srv_do", src: "srv", ran: &ran}}
+	}
+	ch := run(context.Background(), a, "go")
+	var usages []UsageEvent
+	for {
+		e := next(t, ch)
+		if u, ok := e.(UsageEvent); ok {
+			usages = append(usages, u)
+		}
+		if _, ok := e.(ToolEndEvent); ok {
+			gone.Store(true)
+		}
+		if _, ok := e.(TurnDoneEvent); ok {
+			break
+		}
+	}
+	if ran.Load() != 1 {
+		t.Fatalf("tool ran %d times", ran.Load())
+	}
+	if !contains(toolNames(t, m.Requests()[0]), "srv_do") {
+		t.Error("first request lacks the MCP tool")
+	}
+	if contains(toolNames(t, m.Requests()[1]), "srv_do") {
+		t.Error("second request still offers the tool of a server that went away")
+	}
+	if len(usages) != 2 || usages[0].Breakdown.ToolsBy["srv"] == 0 {
+		t.Fatalf("first usage lacks the server's share: %+v", usages)
+	}
+	if _, ok := usages[1].Breakdown.ToolsBy["srv"]; ok {
+		t.Errorf("second usage still counts the server: %+v", usages[1].Breakdown.ToolsBy)
+	}
+}
+
+// An error result goes through the same cap as normal output.
+func TestToolErrorCapped(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "srv_do", `{}`), finish, "[DONE]"},
+		[]string{delta("ok"), finish, "[DONE]"},
+	)
+	a, _ := newAgent(t, m, map[string]string{"srv_do": "allow"})
+	huge := strings.Repeat("x", 200*1024)
+	a.Extra = func() []tool.Tool { return []tool.Tool{mcpStub{name: "srv_do", src: "srv", errText: huge}} }
+	drain(t, run(context.Background(), a, "go"))
+	got := lastToolContent(t, m, 1)
+	if len(got) > 60*1024 || !strings.HasPrefix(got, "error: ") {
+		t.Fatalf("error content not capped: %d bytes", len(got))
+	}
+}
+
+func contains(xs []string, s string) bool {
+	for _, x := range xs {
+		if x == s {
+			return true
+		}
+	}
+	return false
 }

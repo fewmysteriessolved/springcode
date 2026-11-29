@@ -359,3 +359,24 @@ func TestPreviewDoesNotWrite(t *testing.T) {
 		t.Error("write preview created the file")
 	}
 }
+
+// sourcedTool is a stub that reports an MCP server as its source.
+type sourcedTool struct {
+	stubTool
+	src string
+}
+
+func (s sourcedTool) Source() string { return s.src }
+
+func TestRegistrySource(t *testing.T) {
+	r, _ := Combine([]Tool{stubTool{"read"}}, []Tool{sourcedTool{stubTool{"fs_read"}, "fs"}})
+	if got := r.Source("read"); got != "builtin" {
+		t.Errorf("Source(read) = %q", got)
+	}
+	if got := r.Source("fs_read"); got != "fs" {
+		t.Errorf("Source(fs_read) = %q, want fs", got)
+	}
+	if got := len(r.List()); got != 2 {
+		t.Errorf("List has %d tools", got)
+	}
+}

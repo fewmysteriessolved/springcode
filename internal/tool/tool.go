@@ -88,8 +88,23 @@ func (r *Registry) Get(name string) (Tool, bool) {
 	return t, ok
 }
 
-// Source reports where a tool comes from; always "builtin" in phase 1.
-func (r *Registry) Source(name string) string { return "builtin" }
+// Sourcer is optionally implemented by tools that do not come built in.
+// Source returns where the tool comes from: an MCP server's name.
+type Sourcer interface {
+	Source() string
+}
+
+// Source reports where a tool comes from: its Sourcer's answer, else
+// "builtin".
+func (r *Registry) Source(name string) string {
+	if s, ok := r.byName[name].(Sourcer); ok {
+		return s.Source()
+	}
+	return "builtin"
+}
+
+// List returns the registry's tools in order.
+func (r *Registry) List() []Tool { return append([]Tool(nil), r.order...) }
 
 // Builtins returns all built-in tools in a fixed order.
 func Builtins() []Tool {

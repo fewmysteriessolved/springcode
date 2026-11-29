@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,11 +28,13 @@ type mcpTool struct {
 	name    string // namespaced: <server>_<tool>
 	def     provider.ToolDef
 	sess    Session
+	mgr     *Manager // told when the transport turns out closed
 }
 
-func newTool(server string, info ToolInfo, sess Session) *mcpTool {
+func newTool(m *Manager, server string, info ToolInfo, sess Session) *mcpTool {
 	n := toolName(server, info.Name)
 	return &mcpTool{
+		mgr:     m,
 		server:  server,
 		rawName: info.Name,
 		name:    n,
@@ -44,6 +47,10 @@ func (t *mcpTool) Name() string { return t.name }
 
 func (t *mcpTool) Def() provider.ToolDef { return t.def }
 
+// Source is the server name, so token costs and plan mode can tell MCP tools
+// from built-ins.
+func (t *mcpTool) Source() string { return t.server }
+
 // Permission makes each MCP tool its own action, so the config can allow or
 // deny one without the rest. Unknown actions ask by default.
 func (t *mcpTool) Permission(json.RawMessage) (string, string) { return t.name, "*" }
@@ -55,7 +62,20 @@ func (t *mcpTool) Run(c tool.Context, args json.RawMessage) (tool.Result, error)
 			return tool.Result{}, fmt.Errorf("invalid arguments: %w", err)
 		}
 	}
-	text, isErr, err := t.sess.CallTool(c.Ctx, t.rawName, m)
+	parent := c.Ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, callTimeout)
+	defer cancel()
+	text, isErr, err := t.sess.CallTool(ctx, t.rawName, m)
+	if err != nil {
+		if errors.Is(err, ErrConnectionLost) && t.mgr != nil {
+			t.mgr.lost(t.server, t.sess)
+		}
+		return tool.Result{}, err
+	}
+	text = tool.Cap(text)
 	res := tool.Result{Output: text, Title: titleOf(text)}
 	if isErr {
 		msg := strings.TrimSpace(text)
@@ -64,7 +84,7 @@ func (t *mcpTool) Run(c tool.Context, args json.RawMessage) (tool.Result, error)
 		}
 		return res, errors.New(msg)
 	}
-	return res, err
+	return res, nil
 }
 
 // titleOf is the one-line summary shown in the transcript: the first line of

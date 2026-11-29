@@ -25,12 +25,11 @@ type Speed struct {
 // MCPServer is one configured MCP server's state for the sidebar and status
 // bar. The UI copies it from mcp.Status; panel stays a leaf package.
 type MCPServer struct {
-	Name      string
-	Kind      string // "stdio" or "remote"
-	Enabled   bool
-	Connected bool
-	Tools     int
-	Err       string
+	Name   string
+	Kind   string // "stdio" or "remote"
+	State  string // "starting", "running", "failed" or "off"
+	Reason string // why it failed
+	Tools  int
 }
 
 // State is a snapshot of everything a section or status item may render.

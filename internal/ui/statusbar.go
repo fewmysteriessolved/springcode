@@ -57,7 +57,7 @@ func init() {
 			}
 			on := 0
 			for _, m := range s.MCPs {
-				if m.Enabled && m.Connected {
+				if m.State == "running" {
 					on++
 				}
 			}

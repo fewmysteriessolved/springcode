@@ -12,6 +12,9 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
@@ -130,10 +133,11 @@ func TestStatusItems(t *testing.T) {
 		t.Errorf("mcp item should hide with no servers: %q", got)
 	}
 	s.MCPs = []panel.MCPServer{
-		{Name: "github", Kind: "stdio", Enabled: true, Connected: true, Tools: 5},
-		{Name: "context7", Kind: "remote", Enabled: false},
+		{Name: "github", Kind: "stdio", State: "running", Tools: 5},
+		{Name: "context7", Kind: "remote", State: "off"},
+		{Name: "slow", Kind: "stdio", State: "starting"},
 	}
-	if got := plain(renderStatusbar(s, 200)); !strings.Contains(got, "mcp 1/2") {
+	if got := plain(renderStatusbar(s, 200)); !strings.Contains(got, "mcp 1/3") {
 		t.Errorf("mcp count wrong: %q", got)
 	}
 	s.Window = 0
@@ -304,22 +308,53 @@ func TestSidebarLogoHasNoHeading(t *testing.T) {
 	}
 }
 
+// Each titled section is preceded by two blank lines and headed by the dim
+// title, a space and a dim rule filling the width.
 func TestSidebarTitlesHaveDivider(t *testing.T) {
-	a := sized(t, Deps{Spring: spring()}, 140, 40)
-	lines := strings.Split(plain(a.sidebarView(40)), "\n")
-	for _, title := range []string{"Model", "Context", "Modified files"} {
-		var found bool
-		for _, l := range lines {
-			if !strings.Contains(l, title) {
-				continue
-			}
-			found = true
-			if !strings.Contains(l, "─") {
-				t.Errorf("title %q has no divider: %q", title, l)
+	cfg := &config.Config{Model: "p/m", Providers: map[string]config.Provider{"p": {
+		ID: "p", Name: "P", Models: map[string]config.Model{"m": {Name: "M"}}}}}
+	a := sized(t, Deps{Spring: spring(), Config: cfg, Agent: &agent.Agent{Dir: "/tmp/x"}}, 140, 60)
+	inner := sidebarWidth - 1 - 2
+	lines := strings.Split(plain(a.sidebarView(60)), "\n")
+	for _, title := range []string{"Model", "Context", "Modified files", "MCPs"} {
+		idx := -1
+		for i, l := range lines {
+			if strings.HasPrefix(strings.TrimLeft(l, "│ "), title+" ─") {
+				idx = i
 			}
 		}
-		if !found {
-			t.Errorf("title %q not found in sidebar", title)
+		if idx < 0 {
+			t.Errorf("title %q with divider not found:\n%s", title, strings.Join(lines, "\n"))
+			continue
 		}
+		head := strings.TrimRight(strings.TrimPrefix(lines[idx], "│ "), " ")
+		if w := ansi.StringWidth(head); w != inner {
+			t.Errorf("title line %q is %d wide, want %d", head, w, inner)
+		}
+		if !strings.HasSuffix(head, "─") {
+			t.Errorf("rule does not fill the line: %q", head)
+		}
+		if idx < 2 || strings.Trim(lines[idx-1], "│ ") != "" || strings.Trim(lines[idx-2], "│ ") != "" {
+			t.Errorf("title %q not preceded by two blank lines", title)
+		}
+		if idx >= 3 && strings.Trim(lines[idx-3], "│ ") == "" {
+			t.Errorf("title %q preceded by more than two blank lines", title)
+		}
+	}
+}
+
+// The title is dim (#A8998A) and not bold, like its rule.
+func TestSidebarTitleDim(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prev)
+	a := sized(t, Deps{Spring: spring()}, 140, 60)
+	raw := a.sidebarView(60)
+	want := lipgloss.NewStyle().Foreground(lipgloss.Color("#A8998A")).Render("Context")
+	if !strings.Contains(raw, want) {
+		t.Errorf("title not rendered dim and plain; want %q in sidebar", want)
+	}
+	if strings.Contains(raw, lipgloss.NewStyle().Foreground(colHighlight).Bold(true).Render("Context")) {
+		t.Error("title still highlighted and bold")
 	}
 }

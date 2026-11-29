@@ -169,29 +169,71 @@ func TestMCPSection(t *testing.T) {
 	if out := view("mcp", panel.State{}, 29); out != "None" {
 		t.Fatalf("empty = %q", out)
 	}
-	s := panel.State{MCPs: []panel.MCPServer{
-		{Name: "github", Kind: "stdio", Enabled: true, Connected: true, Tools: 5},
-		{Name: "context7", Kind: "remote", Enabled: false},
-		{Name: "fs", Kind: "stdio", Enabled: true, Err: "exec: npx: not found"},
-	}}
-	rows := strings.Split(view("mcp", s, 29), "\n")
-	if len(rows) != 4 {
-		t.Fatalf("want 4 rows (3 servers + error line), got %d:\n%s", len(rows), view("mcp", s, 29))
+	s := panel.State{
+		MCPs: []panel.MCPServer{
+			{Name: "github", Kind: "stdio", State: "running", Tools: 5},
+			{Name: "context7", Kind: "remote", State: "off"},
+			{Name: "fs", Kind: "stdio", State: "failed", Reason: "exec: npx: not found"},
+			{Name: "slow", Kind: "stdio", State: "starting"},
+		},
+		Breakdown: tokens.Breakdown{ToolsBy: map[string]int{"builtin": 1400, "github": 1234}},
 	}
-	if !strings.HasPrefix(rows[0], "●") || !strings.Contains(rows[0], "github") || !strings.HasSuffix(rows[0], "stdio · 5 tools") {
-		t.Errorf("connected row: %q", rows[0])
+	rows := strings.Split(view("mcp", s, 29), "\n")
+	if len(rows) != 5 {
+		t.Fatalf("want 5 rows (4 servers + error line), got %d:\n%s", len(rows), view("mcp", s, 29))
+	}
+	if !strings.HasPrefix(rows[0], "●") || !strings.Contains(rows[0], "github") || !strings.HasSuffix(rows[0], "running · 1.2k") {
+		t.Errorf("running row: %q", rows[0])
+	}
+	for i, r := range rows {
+		if w := ansi.StringWidth(r); w > 29 {
+			t.Errorf("row %d width %d > 29: %q", i, w, r)
+		}
 	}
 	if w := ansi.StringWidth(rows[0]); w != 29 {
 		t.Errorf("row width %d, want 29", w)
 	}
 	if !strings.HasPrefix(rows[1], "○") || !strings.Contains(rows[1], "context7") || !strings.HasSuffix(rows[1], "off") {
-		t.Errorf("disabled row: %q", rows[1])
+		t.Errorf("off row: %q", rows[1])
 	}
-	if !strings.HasPrefix(rows[2], "✗") || !strings.Contains(rows[2], "fs") {
-		t.Errorf("error row: %q", rows[2])
+	if !strings.HasPrefix(rows[2], "✗") || !strings.Contains(rows[2], "fs") || !strings.HasSuffix(rows[2], "failed") {
+		t.Errorf("failed row: %q", rows[2])
 	}
 	if !strings.Contains(rows[3], "npx: not found") {
 		t.Errorf("error detail missing: %q", rows[3])
+	}
+	if !strings.HasPrefix(rows[4], "◐") || !strings.HasSuffix(rows[4], "starting") {
+		t.Errorf("starting row: %q", rows[4])
+	}
+}
+
+// With an MCP server running, the tools row is split by source: builtin
+// first, then each running server.
+func TestContextSectionPerServer(t *testing.T) {
+	s := panel.State{
+		Window: 32768,
+		Breakdown: tokens.Breakdown{System: 1100, Tools: 2600, Chat: 100, Total: 3800,
+			ToolsBy: map[string]int{"builtin": 1400, "filesystem": 1200}},
+		MCPs: []panel.MCPServer{
+			{Name: "filesystem", State: "running", Tools: 3},
+			{Name: "off-one", State: "off"},
+		},
+	}
+	rows := strings.Split(view("context", s, 29), "\n")
+	if len(rows) != 7 {
+		t.Fatalf("want 7 rows, got %d:\n%s", len(rows), strings.Join(rows, "\n"))
+	}
+	want := [][2]string{{"system", "1.1k"}, {"tools", "2.6k"}, {"  builtin", "1.4k"}, {"  filesystem", "1.2k"}, {"chat", "100"}}
+	for i, p := range want {
+		r := rows[2+i]
+		if !strings.HasPrefix(r, p[0]) || !strings.HasSuffix(r, p[1]) || ansi.StringWidth(r) != 29 {
+			t.Errorf("row %q: want %q left, %q right, width 29", r, p[0], p[1])
+		}
+	}
+	// No running server: no split.
+	s.MCPs[0].State = "failed"
+	if rows := strings.Split(view("context", s, 29), "\n"); len(rows) != 5 {
+		t.Errorf("split shown with no server running:\n%s", strings.Join(rows, "\n"))
 	}
 }
 

@@ -3,11 +3,14 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -17,12 +20,15 @@ import (
 // version is reported to servers in the initialize handshake.
 const version = "0.1"
 
+// stopGrace is how long a closing local server gets after stdin closes, and
+// again after SIGTERM, before it is killed.
+const stopGrace = time.Second
+
 // dial opens one connection to cfg and returns its Session. The context
 // bounds the whole connect: process start (stdio) or HTTP round trips
-// (remote) plus the initialize handshake.
-func dial(ctx context.Context, name string, cfg config.MCPServer) (Session, error) {
-	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
-	defer cancel()
+// (remote) plus the initialize handshake. A local server's stderr goes to
+// stderr.
+func dial(ctx context.Context, name string, cfg config.MCPServer, stderr io.Writer) (Session, error) {
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "springcode", Version: version}, nil)
 	var t mcpsdk.Transport
 	if kindOf(cfg) == "remote" {
@@ -43,7 +49,9 @@ func dial(ctx context.Context, name string, cfg config.MCPServer) (Session, erro
 			env = append(env, k+"="+v)
 		}
 		cmd.Env = env
-		t = &mcpsdk.CommandTransport{Command: cmd}
+		cmd.Stderr = stderr
+		cmd.WaitDelay = stopGrace // a grandchild holding stderr must not stall Close
+		t = &mcpsdk.CommandTransport{Command: cmd, TerminateDuration: stopGrace}
 	}
 	cs, err := client.Connect(ctx, t, nil)
 	if err != nil {
@@ -108,6 +116,9 @@ func schemaJSON(v any) json.RawMessage {
 func (s *sdkSession) CallTool(ctx context.Context, name string, args map[string]any) (string, bool, error) {
 	res, err := s.cs.CallTool(ctx, &mcpsdk.CallToolParams{Name: name, Arguments: args})
 	if err != nil {
+		if errors.Is(err, mcpsdk.ErrConnectionClosed) || errors.Is(err, io.EOF) {
+			err = fmt.Errorf("%w: %v", ErrConnectionLost, err)
+		}
 		return "", false, err
 	}
 	var b strings.Builder
@@ -129,3 +140,6 @@ func (s *sdkSession) CallTool(ctx context.Context, name string, args map[string]
 }
 
 func (s *sdkSession) Close() error { return s.cs.Close() }
+
+// Wait returns when the connection ends, by either side.
+func (s *sdkSession) Wait() error { return s.cs.Wait() }

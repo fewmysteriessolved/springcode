@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -186,5 +187,45 @@ func TestPermissionBareString(t *testing.T) {
 	}
 	if cfg.Permission["bash"] != "allow" || cfg.Permission["edit"] != "allow" || cfg.Permission["write"] != "allow" {
 		t.Fatalf("got %v", cfg.Permission)
+	}
+}
+
+// cwd: a leading ~ is the home directory; a relative path is resolved
+// against the directory of the file that set it. command[0] expands ~ too.
+func TestMCPCwdAndCommand(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := t.TempDir()
+	proj := filepath.Join(dir, "proj")
+	if err := os.Mkdir(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	global := filepath.Join(dir, "cfg", "opencode.jsonc")
+	if err := os.Mkdir(filepath.Dir(global), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, global, `{"mcp":{
+		"tilde":{"command":["~/bin/srv","~/arg"],"cwd":"~/work"},
+		"rel":{"command":["srv"],"cwd":"tools/x"},
+		"abs":{"command":["/usr/bin/srv"],"cwd":"/opt/x"}}}`)
+	writeFile(t, filepath.Join(proj, "opencode.json"), `{"mcp":{"servers":{"proj":{"command":["srv"],"cwd":"sub"}}}}`)
+	cfg, err := Load(global, proj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string][2]string{
+		"tilde": {filepath.Join(home, "work"), filepath.Join(home, "bin/srv")},
+		"rel":   {filepath.Join(dir, "cfg", "tools/x"), "srv"},
+		"abs":   {"/opt/x", "/usr/bin/srv"},
+		"proj":  {filepath.Join(proj, "sub"), "srv"},
+	}
+	for name, want := range cases {
+		s := cfg.MCP[name]
+		if s.Cwd != want[0] || len(s.Command) == 0 || s.Command[0] != want[1] {
+			t.Errorf("%s: cwd %q command %v, want %q %q", name, s.Cwd, s.Command, want[0], want[1])
+		}
+	}
+	if got := cfg.MCP["tilde"].Command[1]; got != "~/arg" {
+		t.Errorf("only command[0] expands: %q", got)
 	}
 }
