@@ -1,31 +1,260 @@
 # springcode
 
-A terminal coding agent written in Go with a Charm (Bubble Tea) UI. It is a
-rewrite of [opencode](https://github.com/sst/opencode) (MIT) and reads
-opencode's config files, so an existing setup works as is.
+```
+╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱
+ code
+█▀▀▀ █▀▀█ █▀▀█ ▀█▀ █▄ █ █▀▀▀
+▀▀▀█ █▀▀▀ █▀█▀  █  █ ▀█ █ ▀█
+▀▀▀▀ ▀    ▀  ▀ ▀▀▀ ▀  ▀ ▀▀▀▀
+╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱
+```
 
-<!-- screenshot: taken against the mock server, as in lmodels -->
-_Screenshot: to be added._
+springcode is a terminal coding agent. You type a task, and the model reads your
+code, edits files and runs commands, asking you before it changes anything. The
+command is `spring`.
+
+springcode is a Go rewrite of [opencode](https://github.com/sst/opencode) (MIT),
+with a [Charm](https://charm.land) (Bubble Tea) interface. It is built to waste
+none of your model's context. The sidebar shows exactly how many tokens the
+system prompt, the tools and the chat use, so nothing is hidden. It reads
+opencode's config files, so an existing opencode setup works unchanged.
+
+---
+
+## Contents
+
+- [Requirements](#requirements)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [The screen](#the-screen)
+- [Working with the agent](#working-with-the-agent)
+- [Keys](#keys)
+- [Command line](#command-line)
+- [Configuration](#configuration)
+- [Customising the sidebar](#customising-the-sidebar)
+- [Troubleshooting](#troubleshooting)
+- [What's next](#whats-next)
+- [Credits](#credits)
+
+---
+
+## Requirements
+
+- **Go 1.27+** to build it (`brew install go`).
+- **git** on your `PATH`, for the "Modified files" list. springcode still works
+  without it, but it can't show which files changed.
+- A model server with an **OpenAI-compatible API**, for example LM Studio,
+  OpenRouter, Ollama or Groq.
+- macOS or Linux.
 
 ## Install
 
 ```sh
-go build -o spring ./cmd/spring && ln -sf "$PWD/spring" ~/.local/bin/spring
+git clone https://github.com/fewmysteriessolved/springcode.git ~/Documents/visual_code/springcode
+cd ~/Documents/visual_code/springcode
+go build -o spring ./cmd/spring
+mkdir -p ~/.local/bin && ln -sf "$PWD/spring" ~/.local/bin/spring
 ```
 
-## Use
+Make sure `~/.local/bin` is on your `PATH`. To update, run `git pull` and the
+same `go build` line again.
+
+## Quick start
+
+### 1. Tell springcode about your model
+
+If you already use opencode, **skip this step**, because springcode reads
+`~/.config/opencode/opencode.jsonc`. If you don't use opencode, create
+`~/.config/springcode/springcode.jsonc`.
+
+**LM Studio server** (for example the lmonster server):
+
+```jsonc
+{
+  "model": "lmonster/qwen3.8-27b",
+  "providers": {
+    "lmonster": {
+      "name": "LMonster (LM Studio)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://lmonster.iawiki.org/v1",
+        "apiKey": "{env:LMONSTER_API_KEY}"
+      },
+      "models": {
+        "qwen3.8-27b":  { "modelID": "qwen/qwen3.8-27b" },
+        "muse-glimmer": { "modelID": "meta/muse-glimmer" }
+      }
+    }
+  }
+}
+```
+
+**OpenRouter:**
+
+```jsonc
+{
+  "model": "openrouter/qwen/qwen3-coder",
+  "provider": {
+    "openrouter": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "https://openrouter.ai/api/v1",
+        "apiKey": "{env:OPENROUTER_API_KEY}"
+      },
+      "models": { "qwen/qwen3-coder": {} }
+    }
+  }
+}
+```
+
+`{env:NAME}` is replaced with that environment variable, so API keys stay out of
+the file. Set the key in your shell, for example `set -gx LMONSTER_API_KEY sk-…`
+in fish or `export LMONSTER_API_KEY=sk-…` in zsh.
+
+### 2. Start it in your project
 
 ```sh
-spring                         # open the TUI in the current directory
-spring -m provider/model       # pick a model for this run
-spring -c                      # continue the newest session for this directory
-spring -s ID                   # open a session by ID
-spring --print "your prompt"   # one turn, no TUI
+cd ~/my-project
+spring
 ```
 
-`--print` writes the answer to stdout and one line per tool call
-(`<name>  <title>`) to stderr. Anything that would ask for permission is
-denied. Exit codes: 0 success, 1 runtime or provider error, 2 config error.
+### 3. Give it a task
+
+Type what you want and press **enter**:
+
+```
+› the tests in api_test.go fail since the last change, find out why and fix it
+```
+
+The agent reads files, searches the code and proposes changes. Before it writes
+a file or runs a command, an approval box appears above the input showing
+exactly what will happen:
+
+```
+╭───────────────────────────────────────────╮
+│ Allow edit: tui/api.go?                    │
+│ @@ -40,6 +40,9 @@                          │
+│ - return fetch(url)                        │
+│ + return withRetry(func() error { … })     │
+│ [y] yes  [a] always this session  [n] no   │
+╰───────────────────────────────────────────╯
+```
+
+Press **y** to allow it once, **a** to allow that kind of action for the rest of
+the session, or **n** to refuse. When you refuse, the model is told and
+continues another way.
+
+## The screen
+
+```
+┌─ chat ─────────────────────────────────────┬─ sidebar ───────────────────┐
+│ › add retry with backoff to the API client │ ╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱ │
+│                                            │  code   S P R I N G         │
+│   read  tui/api.go                         │ ╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱ │
+│   edit  tui/api.go +24 -3                  │ add retry with backoff      │
+│   @@ -40,6 +40,27 @@                       │ ~/…/lmodels                 │
+│   + func withRetry(...) {                  │                             │
+│   shell go test ./...                      │ Model                       │
+│                                            │ qwen3.8-27b                 │
+│ Added withRetry() with backoff.            │ LMonster (LM Studio)        │
+│ The tests pass.                            │                             │
+│                                            │ Context                     │
+│                                            │ 18.4k / 32.8k           56% │
+│                                            │ ███████████████░░░░░░░░░░░░ │
+│                                            │ system                 1.1k │
+│                                            │ tools                  2.3k │
+│ ╭────────────────────────────────────────╮ │ chat                  15.0k │
+│ │ › Type a message…                      │ │                             │
+│ ╰────────────────────────────────────────╯ │ Modified files              │
+│                                            │ tui/api.go           +24 -3 │
+├────────────────────────────────────────────┴─────────────────────────────┤
+│ BUILD │ qwen3.8-27b │ ctx 56% │ 1 files +24 -3 │ agents 0 │ mcp 0/0      │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+- **Chat (left):**
+  - Your messages and the model's answers.
+  - Each tool the agent uses gets one line, such as `read`, `edit` or `shell`.
+  - Edits show their diff right in the chat. Long diffs are folded, and **enter**
+    on an empty input expands them.
+- **Sidebar (right):**
+  - **Logo and session:** the session title (your first message) and the
+    project folder.
+  - **Model:** the model in use and its provider.
+  - **Context:** how much of the model's context window is used, as a
+    percentage. The breakdown into **system** (springcode's instructions),
+    **tools** (the tool definitions sent with every request) and **chat** (the
+    conversation so far) shows where the space goes. The numbers are estimated
+    when you start and become the server's real count after each reply. If the
+    window size is unknown, it shows `18.4k / ?`.
+  - **Modified files:** every file changed in this session, with lines added and
+    removed. It includes changes made by shell commands, not only by the edit
+    tool.
+- **Bottom bar:** a one-line summary that is always visible, even when the
+  sidebar is hidden.
+
+The sidebar hides itself when the terminal is narrower than 100 columns, and
+comes back when you widen it.
+
+## Working with the agent
+
+### What it can do
+
+| Tool | What it does | Asks first? |
+| --- | --- | --- |
+| `read` | read a file (2000 lines at a time) or a directory | no |
+| `list` | list a directory | no |
+| `glob` | find files by pattern, e.g. `**/*.go` | no |
+| `grep` | search file contents | no |
+| `edit` | replace exact text in a file | **yes**, shows the diff |
+| `write` | create or overwrite a file | **yes**, shows the diff |
+| `shell` | run a command (bash, zsh or sh) | **yes**, shows the command |
+
+Big outputs are cut off at 2000 lines or 50 KB, so one command can't fill up
+the context.
+
+### Stopping it
+
+Press **ctrl+c** while it is working. The answer so far is kept and marked
+`[interrupted]`, and you can carry on in the same session. Press ctrl+c again
+when it's idle to quit.
+
+### Switching models
+
+Press **ctrl+o** to pick another model from any provider in your config.
+Providers springcode can't talk to yet, such as native Anthropic, are shown
+greyed out. You can switch mid-session, and the conversation continues on the
+new model.
+
+### Sessions
+
+Every conversation is saved automatically.
+
+- **ctrl+s** lists the sessions for the current folder. Pick one to continue
+  it.
+- `spring -c` continues the newest session in this folder.
+- `spring -s <ID>` opens a specific session.
+
+Sessions are saved in `~/.local/share/springcode/sessions/`, one file per
+session.
+
+### Approval rules
+
+You can set defaults so you aren't asked every time. These are opencode's
+`permission` settings:
+
+```jsonc
+{
+  "permission": {
+    "edit": "allow",   // edit and write files without asking
+    "bash": "ask",     // ask before shell commands (the default)
+    "write": "deny"    // never create or overwrite files
+  }
+}
+```
+
+Each value is `allow`, `ask` or `deny`. `edit` also covers `write`, unless you
+set `write` yourself. `"permission": "allow"` allows everything.
 
 ## Keys
 
@@ -33,68 +262,88 @@ denied. Exit codes: 0 success, 1 runtime or provider error, 2 config error.
 | --- | --- |
 | `enter` | send the message |
 | `shift+enter` / `alt+enter` | new line |
+| `enter` on an empty input | expand folded diffs |
 | `ctrl+c` | stop the running turn; quit when idle |
 | `pgup` / `pgdn` | scroll the chat |
-| `ctrl+o` | model picker |
-| `ctrl+s` | session list |
-| `y` / `a` / `n` | permission dialog: allow once / allow always this session / deny |
+| `ctrl+o` | pick a model |
+| `ctrl+s` | open a session |
+| `y` / `a` / `n` / `esc` | approval box: yes / always this session / no / no |
 
-## Config files
+## Command line
 
-springcode reads opencode's config files and its own `springcode.jsonc`, which
-uses exactly the same syntax (JSONC, `{env:VAR}`, `model`, `providers`/`provider`,
-`mcp`, `permission`, `keybinds`) plus springcode's UI keys. Later files win and
-maps merge key by key. `configSource` picks which files are read:
+```sh
+spring                              # open springcode in the current folder
+spring -m lmonster/muse-glimmer     # use this model for this run
+spring -c                           # continue the newest session here
+spring -s 20261129-142233-ab12      # open a session by ID
+spring --print "explain main.go"    # one answer, no UI (for scripts)
+spring --config-source springcode   # which config files to read (see below)
+```
 
-| `configSource` | Order |
+`--print` prints the answer to stdout and one line per tool to stderr. It never
+asks for approval: anything that would ask is refused. The exit code is 0 when
+it worked, 1 on a model or server error, and 2 on a config error, which names
+the file and line.
+
+## Configuration
+
+springcode can read two config files with **the same syntax**:
+
+- **opencode's file:** `~/.config/opencode/opencode.jsonc`, or `$OPENCODE_CONFIG`.
+- **springcode's file:** `~/.config/springcode/springcode.jsonc`, or `$SPRINGCODE_CONFIG`.
+
+Either one can hold `model`, `providers` (or opencode's older `provider`), `mcp`,
+`permission` and `keybinds`. springcode's own interface settings go in either
+file too. A project can add `opencode.json` or `springcode.json` in its folder.
+
+Choose which files are used with `configSource` in springcode's global file:
+
+| `configSource` | Files read (later ones win) |
 | --- | --- |
-| `both` (default) | global opencode, global springcode, project `opencode.json(c)`, project `springcode.json(c)` |
-| `opencode` | global opencode, project `opencode.json(c)`; springcode files supply only the UI keys and `configSource` |
-| `springcode` | global springcode, project `springcode.json(c)`; opencode files are not read |
+| `"both"` (default) | opencode → springcode → project opencode → project springcode |
+| `"opencode"` | only opencode's files (springcode's file still sets the interface options) |
+| `"springcode"` | only springcode's files; opencode's are ignored |
 
-- The global opencode file is `$OPENCODE_CONFIG`, else `~/.config/opencode/opencode.jsonc` (or `opencode.json`).
-- The global springcode file is `$SPRINGCODE_CONFIG`, else `~/.config/springcode/springcode.jsonc`.
-- `configSource` is read only from the global springcode file. Any other value than
-  `both`, `opencode` or `springcode` is a config error (exit 2).
-- `spring --config-source both|opencode|springcode` overrides the file value for one run.
+For a single run, use `spring --config-source both|opencode|springcode`.
 
-Only OpenAI-compatible providers are supported for now. Sessions and file
-snapshots live under `$XDG_DATA_HOME/springcode` (default
-`~/.local/share/springcode`).
-
-### springcode.jsonc
+### Interface options
 
 ```jsonc
+// ~/.config/springcode/springcode.jsonc
 {
-  "configSource": "both",                      // both | opencode | springcode
-  "model": "local/qwen",
-  "providers": {
-    "local": {
-      "package": "@ai-sdk/openai-compatible",
-      "settings": { "baseURL": "http://localhost:8080/v1", "apiKey": "{env:LOCAL_API_KEY}" },
-      "models": { "qwen": { "limit": { "context": 32768 } } }
-    }
-  },
+  "configSource": "both",
   "sidebar": {
-    "sections": ["logo", "session", "model", "context", "files"], // order of sidebar sections
-    "minWidth": 100                            // hide the sidebar below this width
+    "sections": ["logo", "session", "model", "context", "files"], // which, and in what order
+    "minWidth": 100                                               // hide the sidebar below this width
   },
-  "statusbar": { "hidden": false }
+  "statusbar": { "hidden": false }                                // true hides the bottom bar
 }
 ```
 
-The default sidebar starts with the `logo` section (a gradient SPRING banner,
-no heading; it falls back to the word `spring` when the sidebar is narrower
-than 29 columns) and a `session` section (session title and working
-directory, with `~` for `$HOME`). The whole UI uses a warm palette: orange
-accent, coffee borders, honey highlights and sienna user bars. The colours
-live in `internal/ui/palette`.
+### Context window size
 
-## Adding a sidebar section
+The context percentage needs to know how big the model's window is. springcode
+asks LM Studio for it automatically. For other providers, or to override it, set
+it per model:
 
-Add one file to `internal/ui/sections` and register the section in `init()`:
+```jsonc
+"models": { "qwen3.8-27b": { "modelID": "qwen/qwen3.8-27b", "limit": { "context": 32768 } } }
+```
+
+## Customising the sidebar
+
+Every sidebar section is one small Go file in `internal/ui/sections`. To add your
+own, create a file like this:
 
 ```go
+package sections
+
+import (
+	"time"
+
+	"github.com/fewmysteriessolved/springcode/internal/ui/panel"
+)
+
 type clock struct{}
 
 func (clock) ID() string    { return "clock" }
@@ -106,14 +355,50 @@ func (clock) View(s panel.State, width int) string {
 func init() { panel.RegisterSection(clock{}) }
 ```
 
-Then list its ID in `sidebar.sections` in `springcode.jsonc`, for example
-`["logo", "session", "model", "clock", "context", "files"]`.
+Then add `"clock"` to `sidebar.sections` and rebuild. `panel.State` holds
+everything the sidebar knows: model, context breakdown, modified files, session
+title, folder and mode. The colours live in `internal/ui/palette`, and the
+prompts sent to the model are plain text files in `prompts/`, so you can read and
+change every token springcode sends.
 
-## Baseline
+## Troubleshooting
 
-First-request tokens: _to be measured on first real run_
+| You see | What it means |
+| --- | --- |
+| `Cloudflare tunnel error (530): server unreachable` | The server behind the tunnel is offline. Start LM Studio or `cloudflared`, then send again. |
+| `no model configured` (exit 2) | No `model` is set and no supported provider was found. Add a provider (see Quick start). |
+| `…opencode.jsonc:12: …` (exit 2) | A typo in that config file at that line. Comments and trailing commas are fine. |
+| `modified files unavailable: git not found` | Install git. Everything else keeps working. |
+| `modified files unavailable: project too large` | You started springcode in your home folder or `/`, or the folder was too big to snapshot within 10 s. Start it inside a project folder. |
+| `waiting for snapshot…` | springcode is noting the starting state of your files. Your message is sent as soon as that's done. Press esc to cancel. |
+| Context shows `? ` instead of a percentage | The window size is unknown. Set `limit.context` for the model. |
+| A provider is greyed out in ctrl+o | It isn't OpenAI-compatible. Native Anthropic and Gemini support is planned. |
+
+## What's next
+
+springcode is built in phases. Phase 1, the core you're reading about, is done.
+Coming up:
+
+1. **Agents:** your opencode `agents/*.md` files, `@muse <task>` to hand a task
+   to another model while your main chat stays on qwen, sub-agents running in
+   the background, and build/plan modes.
+2. **MCP servers:** from your config, switchable on and off while you work, with
+   each server's token cost shown in the context breakdown.
+3. **The rest of opencode:** context compaction, undo, custom commands,
+   `AGENTS.md`, webfetch, todo, themes and keybinds, LSP and Code Mode.
+4. **Benchmark:** springcode vs opencode on the same model and task (startup,
+   memory, tokens).
+
+### Baseline
+
+First-request tokens (system prompt and tools, empty chat): _to be measured on
+the first real run._
 
 ## Credits
 
-Prompts and tool descriptions come from opencode (MIT). See
-`prompts/CREDITS.md`.
+The system prompt and tool descriptions are adapted from
+[opencode](https://github.com/sst/opencode) (MIT). See `prompts/CREDITS.md`.
+The UI is built with Charm's [Bubble Tea](https://github.com/charmbracelet/bubbletea),
+[Lip Gloss](https://github.com/charmbracelet/lipgloss),
+[Bubbles](https://github.com/charmbracelet/bubbles) and
+[Glamour](https://github.com/charmbracelet/glamour).
