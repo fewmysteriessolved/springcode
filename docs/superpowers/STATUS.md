@@ -28,3 +28,5 @@ Read this first when resuming in a new session.
 | 9 Sidebar + status bar | done (c6edf8d) |
 | 10 Dialogs | done (686d74b) |
 | 11 Binary + E2E + README | done (4bffcc7) |
+
+**Final review:** clean after one fix wave (6e82300). Next: sidebar logo (approved design in ledger; palette scope pending), then finish the branch.
