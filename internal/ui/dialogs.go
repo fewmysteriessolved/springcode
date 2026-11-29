@@ -168,6 +168,10 @@ var stylePermBox = lipgloss.NewStyle().
 
 // openPermission shows the permission box for ev and makes room for it.
 func (a *app) openPermission(ev agent.PermissionEvent) {
+	// The agent is waiting: close anything else that would hide the box.
+	a.menu = nil
+	a.slashOff = a.input.Value()
+	a.exitArmed = false
 	a.perm = &permDialog{ev: ev}
 	a.layout()
 }

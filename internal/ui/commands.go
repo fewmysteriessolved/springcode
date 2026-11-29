@@ -30,7 +30,7 @@ const (
 )
 
 // exitTimeoutMsg clears the "press ctrl+c again" hint.
-type exitTimeoutMsg struct{}
+type exitTimeoutMsg struct{ seq int }
 
 // commandList returns the commands in display order. It is a function, not a
 // variable, because /help reads it.
@@ -98,7 +98,7 @@ func (a *app) newSession() tea.Cmd {
 	if ag == nil {
 		return nil
 	}
-	sess, err := a.deps.Store.New(ag.Dir, ag.Model)
+	sess, err := a.deps.Store.New(ag.Dir, a.modelRef)
 	if err != nil {
 		a.note("✗ " + err.Error())
 		return nil

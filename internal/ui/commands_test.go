@@ -294,7 +294,7 @@ func TestCtrlCTwiceQuits(t *testing.T) {
 func TestCtrlCHintTimesOut(t *testing.T) {
 	m, _ := newDialogApp(t, nil)
 	m, _ = press(m, "ctrl+c")
-	m, _ = m.Update(exitTimeoutMsg{})
+	m, _ = m.Update(exitTimeoutMsg{seq: m.(*app).exitSeq})
 	if strings.Contains(plain(m.View()), "press ctrl+c again") {
 		t.Error("hint survived the timeout")
 	}
@@ -347,5 +347,37 @@ func TestCtrlCClosesUIFirst(t *testing.T) {
 	m, _ = press(m, "ctrl+c")
 	if m.(*app).dlg != nil || m.(*app).exitArmed {
 		t.Error("dialog: ctrl+c should close it without arming")
+	}
+}
+
+func TestStaleExitTimeoutIgnored(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	m, _ = press(m, "ctrl+c")
+	stale := m.(*app).exitSeq
+	m = typeText(m, "x") // clears the hint
+	m, _ = press(m, "ctrl+c")
+	m, _ = m.Update(exitTimeoutMsg{seq: stale})
+	if !m.(*app).exitArmed {
+		t.Fatal("stale timer cleared the new hint")
+	}
+	_, cmd := press(m, "ctrl+c")
+	if !isQuit(cmd) {
+		t.Fatal("second ctrl+c inside the window did not quit")
+	}
+}
+
+func TestPermissionClosesMenu(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{Action: "shell", Resource: "ls", Reply: make(chan bool, 1)}})
+	a := m.(*app)
+	if a.menu != nil || a.perm == nil || !strings.Contains(plain(m.View()), "Allow shell") {
+		t.Errorf("menu=%v perm=%v", a.menu != nil, a.perm != nil)
+	}
+	m, _ = newDialogApp(t, nil)
+	m = typeText(m, "/s")
+	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{Action: "shell", Resource: "ls", Reply: make(chan bool, 1)}})
+	if _, open := m.(*app).slashCmds(); open {
+		t.Error("slash list still open over the permission box")
 	}
 }

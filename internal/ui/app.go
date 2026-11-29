@@ -59,6 +59,7 @@ type app struct {
 	slashOff      string // input text for which esc closed the slash list
 	menu          *cmdMenu
 	exitArmed     bool // first idle ctrl+c pressed
+	exitSeq       int  // counts armings, so a stale timer is ignored
 
 	perm     *permDialog // open permission request
 	dlg      *listDialog // open model picker or session list
@@ -235,7 +236,7 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case agentMsg:
 		return a.onAgent(m.ev)
 	case exitTimeoutMsg:
-		if a.exitArmed {
+		if a.exitArmed && m.seq == a.exitSeq {
 			a.exitArmed = false
 			a.layout()
 		}
@@ -315,8 +316,10 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, a.quit()
 		}
 		a.exitArmed = true
+		a.exitSeq++
 		a.layout()
-		return a, tea.Tick(exitWindow, func(time.Time) tea.Msg { return exitTimeoutMsg{} })
+		seq := a.exitSeq
+		return a, tea.Tick(exitWindow, func(time.Time) tea.Msg { return exitTimeoutMsg{seq: seq} })
 	case "ctrl+o":
 		a.openPicker()
 		return a, nil
