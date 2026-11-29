@@ -186,10 +186,29 @@ func (a *app) layout() {
 func (a *app) refresh() {
 	a.refreshes++
 	a.chat.frame = a.spin.View()
+	if a.deps.Agent != nil {
+		a.chat.dir = a.deps.Agent.Dir
+	}
 	a.view.SetContent(a.chat.View(a.chatWidth()))
 	if a.follow {
 		a.view.GotoBottom()
 	}
+}
+
+// moveCursor selects the previous or next collapsible row and scrolls it
+// into view.
+func (a *app) moveCursor(dir int) {
+	a.chat.MoveCursor(dir)
+	a.refresh()
+	if a.chat.Selected() < 0 {
+		return
+	}
+	a.follow = false
+	top := a.chat.cursorLine - a.view.Height/3
+	if top < 0 {
+		top = 0
+	}
+	a.view.SetYOffset(top)
 }
 
 // mainView is the chat column: transcript above the input box.
@@ -326,7 +345,23 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+p":
 		a.menu = &cmdMenu{}
 		return a, nil
+	case "alt+up", "alt+down":
+		dir := -1
+		if key == "alt+down" {
+			dir = 1
+		}
+		a.moveCursor(dir)
+		return a, nil
+	case " ":
+		if a.input.Value() == "" && a.chat.ToggleCursor() {
+			a.refresh()
+			return a, nil
+		}
 	case "esc":
+		if a.chat.ClearCursor() {
+			a.refresh()
+			return a, nil
+		}
 		if a.queued {
 			a.queued = false
 			a.note("send cancelled")
@@ -379,6 +414,10 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (a *app) submit() (tea.Model, tea.Cmd) {
 	text := strings.TrimSpace(a.input.Value())
+	if text == "" && a.chat.ToggleCursor() {
+		a.refresh()
+		return a, nil
+	}
 	if text == "" {
 		a.chat.ExpandDiffs()
 		a.refresh()
@@ -443,6 +482,7 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		return a, a.refreshFiles()
 	case agent.ReasoningEvent:
 		a.speed.delta(a.now(), len(e.Text), false)
+		a.chat.AddReasoning(e.Text)
 		return a, a.wait(a.events) // no re-render: the spinner tick redraws
 	case agent.ToolArgsEvent:
 		// First tool args count as the first visible output.
@@ -458,7 +498,7 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		a.usage = e.Breakdown
 		a.chat.Apply(ev)
 		if f := a.speed.end(a.now(), e); f != "" {
-			a.chat.AddFooter(f)
+			a.chat.AddThink(f)
 		}
 	case agent.ToolEndEvent:
 		a.chat.Apply(ev)

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -22,8 +23,28 @@ const (
 	itemAssistant
 	itemTool
 	itemNote
-	itemFooter // per-request timing row, sits directly under the output
+	itemThink // per-request timing row; collapsible when it holds reasoning
+	itemGroup // consecutive read-only tool calls, collapsible
 )
+
+// thinkMaxLines caps an expanded reasoning text.
+const thinkMaxLines = 200
+
+// readOnly reports whether a tool only looks at things, so consecutive calls
+// may be grouped. MCP tools are grouped too; edit, write and shell never are.
+func readOnly(name string) bool {
+	switch name {
+	case "read", "list", "glob", "grep":
+		return true
+	case "edit", "write", "shell":
+		return false
+	}
+	return mcpToolName(name)
+}
+
+// mcpToolName reports whether name is an MCP tool ("<server>_<tool>").
+// Set by the app from the registry; nil means no MCP tools.
+var mcpToolName = func(string) bool { return false }
 
 type item struct {
 	kind     itemKind
@@ -35,6 +56,10 @@ type item struct {
 	diff     string
 	expanded bool
 	final    bool // assistant text is complete: render markdown, once per width
+
+	open      bool    // think row or group is expanded
+	reasoning string  // think row: the request's reasoning text (UI only)
+	children  []*item // group: tool calls and think rows, in order
 
 	// markdown render cache for assistant items
 	cacheWidth int
@@ -52,6 +77,17 @@ type chat struct {
 	waiting   bool
 	waitSince time.Time
 	now       func() time.Time // injectable clock; nil means time.Now
+
+	dir        string          // project dir: tool paths under it are shown relative
+	reasonBuf  strings.Builder // reasoning of the request in flight
+	sel        int             // 1 + index of the selected collapsible row; 0 none
+	cursorLine int             // first view line of the cursor row, set by View
+}
+
+// reset replaces the transcript (resume, /new) and clears the cursor.
+func (c *chat) reset(items []*item) {
+	c.items, c.sel, c.waiting = items, 0, false
+	c.reasonBuf.Reset()
 }
 
 func (c *chat) clock() time.Time {
@@ -66,15 +102,56 @@ func (c *chat) AddUser(text string) {
 	c.startWaiting()
 }
 
-func (c *chat) startWaiting() { c.waiting, c.waitSince = true, c.clock() }
+// startWaiting marks the start of a model request: the thinking row shows,
+// and reasoning from an earlier request that never finished is dropped.
+func (c *chat) startWaiting() {
+	c.waiting, c.waitSince = true, c.clock()
+	c.reasonBuf.Reset()
+}
 
-func (c *chat) toolRunning() bool {
+// tools yields every tool item, including those inside groups.
+func (c *chat) tools(f func(*item) bool) {
 	for _, it := range c.items {
-		if it.kind == itemTool && it.running {
-			return true
+		if it.kind == itemTool && f(it) {
+			return
+		}
+		for _, ch := range it.children {
+			if ch.kind == itemTool && f(ch) {
+				return
+			}
 		}
 	}
-	return false
+}
+
+func (c *chat) toolRunning() bool {
+	running := false
+	c.tools(func(it *item) bool { running = it.running; return running })
+	return running
+}
+
+// last is the trailing top-level item, or nil.
+func (c *chat) last() *item {
+	if n := len(c.items); n > 0 {
+		return c.items[n-1]
+	}
+	return nil
+}
+
+// addTool appends a tool call, joining the trailing group (or promoting a
+// trailing single read-only call to a group) when both are read-only.
+func (c *chat) addTool(t *item) {
+	l := c.last()
+	if readOnly(t.name) && l != nil {
+		switch {
+		case l.kind == itemGroup:
+			l.children = append(l.children, t)
+			return
+		case l.kind == itemTool && readOnly(l.name):
+			c.items[len(c.items)-1] = &item{kind: itemGroup, children: []*item{l, t}}
+			return
+		}
+	}
+	c.items = append(c.items, t)
 }
 
 func (c *chat) Apply(ev agent.Event) {
@@ -97,18 +174,18 @@ func (c *chat) Apply(ev agent.Event) {
 		c.items = append(c.items, &item{kind: itemAssistant, text: e.Text})
 	case agent.ToolStartEvent:
 		c.finishAssistant()
-		c.items = append(c.items, &item{kind: itemTool, id: e.ID, name: e.Name, running: true})
+		c.addTool(&item{kind: itemTool, id: e.ID, name: e.Name, running: true})
 	case agent.ToolEndEvent:
-		for i := len(c.items) - 1; i >= 0; i-- {
-			it := c.items[i]
-			if it.kind == itemTool && it.id == e.ID {
-				it.running = false
-				it.err = e.Err
-				it.text = e.Result.Title
-				it.diff = e.Result.Diff
-				return
+		c.tools(func(it *item) bool {
+			if it.id != e.ID {
+				return false
 			}
-		}
+			it.running = false
+			it.err = e.Err
+			it.text = e.Result.Title
+			it.diff = e.Result.Diff
+			return true
+		})
 	case agent.TurnDoneEvent:
 		c.finishAssistant()
 		switch {
@@ -128,29 +205,127 @@ func (c *chat) finishAssistant() {
 	}
 }
 
-// AddFooter adds the dim timing row under the request's output.
-func (c *chat) AddFooter(text string) {
+// AddReasoning collects reasoning text of the request in flight. It is shown
+// only when its think row is expanded, and never stored or sent anywhere.
+func (c *chat) AddReasoning(text string) { c.reasonBuf.WriteString(text) }
+
+// AddThink adds the request's timing row and attaches its reasoning. A
+// request that produced no text lands inside a trailing tool group, so a run
+// of tool-only steps stays one row.
+func (c *chat) AddThink(summary string) {
 	c.finishAssistant()
-	c.items = append(c.items, &item{kind: itemFooter, text: text})
+	t := &item{kind: itemThink, text: summary, reasoning: strings.TrimSpace(c.reasonBuf.String())}
+	c.reasonBuf.Reset()
+	if l := c.last(); l != nil && l.kind == itemGroup {
+		l.children = append(l.children, t)
+		return
+	}
+	if l := c.last(); l != nil && l.kind == itemTool && readOnly(l.name) {
+		c.items[len(c.items)-1] = &item{kind: itemGroup, children: []*item{l, t}}
+		return
+	}
+	c.items = append(c.items, t)
 }
 
 // ExpandDiffs unfolds every folded diff.
 func (c *chat) ExpandDiffs() {
 	for _, it := range c.items {
 		it.expanded = true
+		for _, ch := range it.children {
+			ch.expanded = true
+		}
 	}
 }
 
+// collapsible reports whether a top-level row can be opened.
+func (c *chat) collapsible(it *item) bool {
+	switch it.kind {
+	case itemGroup:
+		return c.groupCalls(it) > 1 || len(it.children) > 1
+	case itemThink:
+		return it.reasoning != ""
+	}
+	return false
+}
+
+// SetOpen opens or closes every collapsible row (/expand, /collapse).
+func (c *chat) SetOpen(open bool) {
+	for _, it := range c.items {
+		if c.collapsible(it) {
+			it.open = open
+		}
+		for _, ch := range it.children {
+			if ch.kind == itemThink && ch.reasoning != "" {
+				ch.open = open
+			}
+		}
+	}
+}
+
+// MoveCursor moves the selection to the previous (-1) or next (+1)
+// collapsible row. From no selection it starts at the newest row.
+func (c *chat) MoveCursor(dir int) {
+	start := c.Selected()
+	if start < 0 {
+		start = len(c.items)
+		if dir > 0 {
+			start = -1
+		}
+	}
+	for i := start + dir; i >= 0 && i < len(c.items); i += dir {
+		if c.collapsible(c.items[i]) {
+			c.sel = i + 1
+			return
+		}
+	}
+}
+
+// Selected is the index of the selected row, or -1.
+func (c *chat) Selected() int {
+	if c.sel <= 0 || c.sel > len(c.items) {
+		return -1
+	}
+	return c.sel - 1
+}
+
+// ClearCursor drops the selection; false when nothing was selected.
+func (c *chat) ClearCursor() bool {
+	had := c.Selected() >= 0
+	c.sel = 0
+	return had
+}
+
+// ToggleCursor opens or closes the selected row; false when nothing is selected.
+func (c *chat) ToggleCursor() bool {
+	i := c.Selected()
+	if i < 0 {
+		return false
+	}
+	c.items[i].open = !c.items[i].open
+	return true
+}
+
+// View renders the transcript. Messages are separated by one blank line;
+// tool rows and think rows sit directly under the message they belong to.
 func (c *chat) View(width int) string {
 	var b strings.Builder
+	lines := 0
 	for i, it := range c.items {
 		if i > 0 {
 			b.WriteString("\n")
-			if it.kind != itemFooter {
+			lines++
+			if it.kind == itemUser || it.kind == itemAssistant || it.kind == itemNote {
 				b.WriteString("\n")
+				lines++
 			}
 		}
-		b.WriteString(c.render(it, width))
+		row := c.render(it, width)
+		if i == c.Selected() {
+			c.cursorLine = lines
+			row = styleSpin.Render("›") + strings.TrimPrefix(row, " ")
+		}
+		b.WriteString(row)
+		lines += strings.Count(row, "\n")
 	}
 	if c.waiting {
 		if len(c.items) > 0 {
@@ -179,21 +354,145 @@ func (c *chat) render(it *item, width int) string {
 		return bar(strings.TrimRight(it.markdown(width-2), "\n "), colAccent)
 	case itemNote:
 		return styleDim.Render(it.text)
-	case itemFooter:
-		return styleDim.Render("  " + it.text)
+	case itemThink:
+		return c.renderThink(it, width, "  ")
+	case itemGroup:
+		return c.renderGroup(it, width)
 	}
-	return c.renderTool(it, width)
+	return c.renderTool(it, width, "  ")
 }
 
-func (c *chat) renderTool(it *item, width int) string {
-	row := "  " + styleToolName.Render(it.name)
+// marker is ▸ / ▾ for a collapsible row, or nothing.
+func marker(collapsible, open bool) string {
+	switch {
+	case !collapsible:
+		return ""
+	case open:
+		return "▾ "
+	}
+	return "▸ "
+}
+
+func (c *chat) renderThink(it *item, width int, indent string) string {
+	row := indent + styleDim.Render(marker(it.reasoning != "", it.open)+it.text)
+	if !it.open || it.reasoning == "" {
+		return row
+	}
+	lines := splitLines(wrap(it.reasoning, width-len(indent)-4))
+	hidden := 0
+	if len(lines) > thinkMaxLines {
+		hidden = len(lines) - thinkMaxLines
+		lines = lines[:thinkMaxLines]
+	}
+	out := []string{row}
+	for _, l := range lines {
+		out = append(out, indent+"  "+styleDim.Render(l))
+	}
+	if hidden > 0 {
+		out = append(out, indent+"  "+styleDim.Render("… "+itoa(hidden)+" more lines"))
+	}
+	return joinLines(out)
+}
+
+// groupCalls counts the tool calls in a group.
+func (c *chat) groupCalls(g *item) int {
+	n := 0
+	for _, ch := range g.children {
+		if ch.kind == itemTool {
+			n++
+		}
+	}
+	return n
+}
+
+// groupSummary is "read 4 · grep 1 · a.go, b.go, c.go, …" plus running
+// spinner and failure count.
+func (c *chat) groupSummary(g *item) string {
+	var order []string
+	count := map[string]int{}
+	var files []string
+	failed, running := 0, false
+	for _, ch := range g.children {
+		if ch.kind != itemTool {
+			continue
+		}
+		if count[ch.name] == 0 {
+			order = append(order, ch.name)
+		}
+		count[ch.name]++
+		if ch.err != nil {
+			failed++
+		}
+		running = running || ch.running
+		if (ch.name == "read" || ch.name == "list") && ch.text != "" && !ch.running {
+			files = append(files, filepath.Base(strings.Fields(ch.text)[0]))
+		}
+	}
+	parts := make([]string, 0, len(order)+3)
+	for _, n := range order {
+		parts = append(parts, styleToolName.Render(n)+" "+itoa(count[n]))
+	}
+	if failed > 0 {
+		parts = append(parts, styleErr.Render("✗ "+itoa(failed)))
+	}
+	if len(files) > 0 {
+		list := files
+		if len(list) > 3 {
+			list = append(append([]string{}, list[:3]...), "…")
+		}
+		parts = append(parts, strings.Join(list, ", "))
+	}
+	out := strings.Join(parts, " · ")
+	if running {
+		out += "  " + styleDim.Render(c.frame)
+	}
+	return out
+}
+
+func (c *chat) renderGroup(g *item, width int) string {
+	if !c.collapsible(g) { // a single call, shown as its plain row
+		for _, ch := range g.children {
+			if ch.kind == itemTool {
+				return c.renderTool(ch, width, "  ")
+			}
+		}
+	}
+	row := "  " + styleDim.Render(marker(true, g.open)) + c.groupSummary(g)
+	if !g.open {
+		return row
+	}
+	out := []string{row}
+	for _, ch := range g.children {
+		if ch.kind == itemThink {
+			out = append(out, c.renderThink(ch, width, "    "))
+		} else {
+			out = append(out, c.renderTool(ch, width, "    "))
+		}
+	}
+	return joinLines(out)
+}
+
+// relPath shows a leading absolute path under dir relative to it.
+func relPath(dir, title string) string {
+	if dir == "" || !strings.HasPrefix(title, "/") {
+		return title
+	}
+	prefix := strings.TrimRight(dir, "/") + "/"
+	if strings.HasPrefix(title, prefix) {
+		return strings.TrimPrefix(title, prefix)
+	}
+	return title
+}
+
+func (c *chat) renderTool(it *item, width int, indent string) string {
+	row := indent + styleToolName.Render(it.name)
 	switch {
 	case it.running:
 		row += "  " + styleDim.Render(c.frame)
 	case it.err != nil:
 		row += "  " + styleErr.Render("✗ "+it.err.Error())
 	default:
-		row += "  " + it.text
+		row += "  " + relPath(c.dir, it.text)
 	}
 	if it.diff == "" || it.running {
 		return row

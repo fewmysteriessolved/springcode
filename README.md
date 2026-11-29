@@ -185,9 +185,17 @@ continues another way.
 
 - **Chat (left):**
   - Your messages and the model's answers.
-  - Each tool the agent uses gets one line, such as `read`, `edit` or `shell`.
-  - Edits show their diff right in the chat. Long diffs are folded, and **enter**
-    on an empty input expands them.
+  - Tool rows sit directly under the message they belong to. Paths are shown
+    relative to the project.
+  - Read-only steps that follow each other (`read`, `list`, `glob`, `grep` and
+    MCP tools) fold into **one row**, e.g. `▸ read 4 · grep 1 · util.go, save.go, …`.
+    Steps where the model only thought and called tools join the same row.
+  - `edit`, `write` and `shell` always get their own row. Edits show their
+    diff right in the chat. Long diffs are folded, and **enter** on an empty
+    input expands them.
+  - Rows marked **▸** can be opened: select one with **alt+↑ / alt+↓** and press
+    **enter** or **space**; **esc** clears the selection. `/expand` opens all
+    of them, `/collapse` closes them again.
 - **Sidebar (right):**
   - **Logo and session:** the session title (your first message) and the
     project folder.
@@ -217,8 +225,10 @@ continues another way.
 **Thinking time and speed.** While the model works before it shows anything,
 the chat shows `thinking… 4s`. Models that stream their reasoning (qwen3,
 deepseek) keep this row up until the answer or a tool call starts; the
-reasoning text itself is not shown or stored. When each model request ends, a
-dim line under its output reports `thought 3.2s · 412 tok · 41.3 tok/s`: the
+reasoning text is kept on screen only: never saved, never sent back. When each
+model request ends, a dim row under its output reports
+`▸ thought 1m53s · 4.8k tok · 42.7 tok/s`; open it to read the model's
+reasoning for that step (up to 200 lines). The numbers are: the
 time until the first answer text or tool call, the tokens generated and the
 speed from the first streamed token to the end. If the server doesn't report
 token counts, they are estimated and shown with `~`.
@@ -305,6 +315,8 @@ it. `up`/`down` move, `tab` completes, `enter` runs, `esc` closes the list.
 | `/sidebar` | show or hide the sidebar for this run |
 | `/statusbar` | show or hide the status bar for this run |
 | `/copy` | copy the last answer to the clipboard (OSC 52) |
+| `/expand` | open all thinking rows and tool groups |
+| `/collapse` | close them again |
 | `/help` | list keys and commands |
 | `/exit` (`/quit`) | quit at once |
 
@@ -378,7 +390,10 @@ running, the new mode starts with your next message.
 | --- | --- |
 | `enter` | send the message |
 | `shift+enter` / `alt+enter` | new line |
-| `enter` on an empty input | expand folded diffs |
+| `alt+↑` / `alt+↓` | select a ▸ row (thinking or tool group) |
+| `enter` / `space` on a selected row | open or close it |
+| `esc` | clear the selection |
+| `enter` on an empty input | expand folded diffs (when no row is selected) |
 | `ctrl+c` | stop the running turn; press twice to quit |
 | `pgup` / `pgdn` | scroll the chat |
 | `ctrl+o` | pick a model |
