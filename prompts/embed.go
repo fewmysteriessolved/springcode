@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-//go:embed system.txt tools/*.txt tools/*.json
+//go:embed system.txt plan.txt tools/*.txt tools/*.json
 var files embed.FS
 
 func read(name string) string {
@@ -26,3 +26,6 @@ func Schema(name string) string { return strings.TrimSpace(read("tools/" + name 
 
 // System returns the system prompt.
 func System() string { return read("system.txt") }
+
+// Plan returns the line appended to the system prompt in plan mode.
+func Plan() string { return read("plan.txt") }

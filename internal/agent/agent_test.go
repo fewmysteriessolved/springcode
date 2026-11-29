@@ -440,3 +440,117 @@ func TestPermissionEventCarriesPreview(t *testing.T) {
 		t.Fatal("no permission event")
 	}
 }
+
+func toolNames(t *testing.T, body []byte) []string {
+	t.Helper()
+	var req struct {
+		Messages []struct{ Role, Content string }
+		Tools    []struct{ Function struct{ Name string } }
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, x := range req.Tools {
+		names = append(names, x.Function.Name)
+	}
+	return names
+}
+
+func TestPlanModeHidesEditWrite(t *testing.T) {
+	m := testutil.NewMock(t, []string{delta("ok"), finish, "[DONE]"})
+	a, _ := newAgent(t, m, nil)
+	a.Plan = true
+	drain(t, run(context.Background(), a, "plan it"))
+	body := m.Requests()[0]
+	names := toolNames(t, body)
+	if len(names) == 0 {
+		t.Fatal("no tools sent at all")
+	}
+	for _, n := range names {
+		if n == "edit" || n == "write" {
+			t.Errorf("plan mode sent tool %q", n)
+		}
+	}
+	if !strings.Contains(string(body), "Plan mode: analyse the code and propose a plan. Do not change files; edit and write are unavailable.") {
+		t.Error("system message lacks the plan line")
+	}
+	if strings.Contains(SystemPrompt("x"), "Plan mode:") {
+		t.Error("plan line leaked into the build prompt")
+	}
+}
+
+func TestPlanModeShellAlwaysAsks(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "shell", `{"command":"echo hi"}`), finish, "[DONE]"},
+		[]string{delta("ok"), finish, "[DONE]"},
+	)
+	a, _ := newAgent(t, m, map[string]string{"bash": "allow"})
+	a.Plan = true
+	ch := run(context.Background(), a, "go")
+	asked := false
+	for {
+		e := next(t, ch)
+		if p, ok := e.(PermissionEvent); ok {
+			asked = true
+			p.Reply <- false
+		}
+		if _, ok := e.(TurnDoneEvent); ok {
+			break
+		}
+	}
+	if !asked {
+		t.Fatal("shell ran without asking in plan mode")
+	}
+}
+
+func TestPlanModeEditGuard(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "edit", `{"path":"a.txt","oldString":"hello","newString":"bye"}`), finish, "[DONE]"},
+		[]string{delta("ok"), finish, "[DONE]"},
+	)
+	a, dir := newAgent(t, m, map[string]string{"edit": "allow"})
+	a.Plan = true
+	evs := drain(t, run(context.Background(), a, "go"))
+	for _, e := range evs {
+		if _, ok := e.(PermissionEvent); ok {
+			t.Fatal("guard should not ask")
+		}
+	}
+	var got string
+	for _, msg := range a.Session.Messages {
+		if msg.Role == provider.ToolRole {
+			got = msg.Content
+		}
+	}
+	if got != "not available in plan mode" {
+		t.Errorf("tool result = %q", got)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "a.txt")); string(b) != "hello file\n" {
+		t.Errorf("file changed: %q", b)
+	}
+}
+
+func TestNoHiddenTokensPlan(t *testing.T) {
+	m := testutil.NewMock(t, []string{delta("a longer assistant answer to pad the chat"), finish, "[DONE]"})
+	a, _ := newAgent(t, m, nil)
+	a.Plan = true
+	a.Session.Append(provider.Message{Role: provider.User, Content: "earlier question about the repository layout"})
+	a.Session.Append(provider.Message{Role: provider.Assistant, Content: "earlier answer describing the layout in some detail"})
+	drain(t, run(context.Background(), a, "and now a follow up"))
+	body := m.Requests()[0]
+	chat := a.Session.Messages[:3]
+	est := tokens.Measure(a.SystemText(), a.ToolDefs(), a.Tools.Source, chat, 0).Total
+	got := len(body) / 4
+	diff := got - est
+	if diff < 0 {
+		diff = -diff
+	}
+	if float64(diff) > 0.10*float64(got) {
+		t.Fatalf("body/4 = %d, estimate = %d", got, est)
+	}
+	build := tokens.Measure(SystemPrompt(a.Dir), a.Tools.Defs(), a.Tools.Source, chat, 0).Total
+	if est >= build {
+		t.Errorf("plan estimate %d not below build %d", est, build)
+	}
+}

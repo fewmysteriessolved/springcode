@@ -52,6 +52,9 @@ type Agent struct {
 	Rules    permission.Rules
 	Session  *session.Session
 	Dir      string
+	// Plan is plan mode: edit and write are not sent, shell always asks and
+	// the plan line is appended to the system prompt. Set between turns.
+	Plan bool
 }
 
 const interrupted = "[interrupted]"
@@ -64,6 +67,34 @@ func SystemPrompt(dir string) string {
 		"${PLATFORM}", runtime.GOOS,
 	).Replace(prompts.System())
 }
+
+// SystemText is the system prompt actually sent: in plan mode the plan line
+// follows it after a blank line.
+func (a *Agent) SystemText() string {
+	s := SystemPrompt(a.Dir)
+	if a.Plan {
+		s += "\n\n" + strings.TrimSpace(prompts.Plan())
+	}
+	return s
+}
+
+// ToolDefs is the tool list actually sent: edit and write are left out in
+// plan mode.
+func (a *Agent) ToolDefs() []provider.ToolDef {
+	defs := a.Tools.Defs()
+	if !a.Plan {
+		return defs
+	}
+	out := defs[:0:0]
+	for _, d := range defs {
+		if !planBlocked(d.Name) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func planBlocked(name string) bool { return name == "edit" || name == "write" }
 
 // Run appends userText to the session and loops until the model answers
 // without tool calls, ctx is cancelled or an error occurs. The last event
@@ -109,8 +140,8 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 			return err, false
 		}
 	}
-	system := SystemPrompt(a.Dir)
-	defs := a.Tools.Defs()
+	system := a.SystemText()
+	defs := a.ToolDefs()
 	for {
 		chat := append([]provider.Message(nil), a.Session.Messages...)
 		req := provider.Request{
@@ -244,12 +275,20 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, c provider.ToolCal
 		msg := "unknown tool: " + c.Name
 		return finish(tool.Result{Output: msg}, nil, msg)
 	}
+	if a.Plan && planBlocked(c.Name) {
+		msg := "not available in plan mode"
+		return finish(tool.Result{Output: msg}, nil, msg)
+	}
 	args := json.RawMessage(c.Args)
 	if strings.TrimSpace(c.Args) == "" {
 		args = json.RawMessage("{}")
 	}
 	action, resource := t.Permission(args)
-	switch a.Rules.Decide(action, resource) {
+	decision := a.Rules.Decide(action, resource)
+	if a.Plan && action == "shell" && decision == permission.Allow {
+		decision = permission.Ask
+	}
+	switch decision {
 	case permission.Deny:
 		msg := "denied by config"
 		return finish(tool.Result{Output: msg}, nil, msg)
