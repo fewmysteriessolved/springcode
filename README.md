@@ -245,9 +245,10 @@ the context.
 
 ### Stopping it
 
-Press **ctrl+c** while it is working. The answer so far is kept and marked
-`[interrupted]`, and you can carry on in the same session. Press ctrl+c again
-when it's idle to quit.
+Press **esc** (or **ctrl+c**) while it is working — thinking and tool
+processing stop at once. The answer so far is kept and marked `[interrupted]`,
+and you can carry on in the same session. Press ctrl+c again when it's idle to
+quit.
 
 ### Switching models
 
@@ -379,6 +380,7 @@ running, the new mode starts with your next message.
 | `enter` | send the message |
 | `shift+enter` / `alt+enter` | new line |
 | `enter` on an empty input | expand folded diffs |
+| `esc` | stop the running turn (thinking and tools); closes lists and menus when idle |
 | `ctrl+c` | stop the running turn; press twice to quit |
 | `pgup` / `pgdn` | scroll the chat |
 | `ctrl+o` | pick a model |

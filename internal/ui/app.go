@@ -327,6 +327,12 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.menu = &cmdMenu{}
 		return a, nil
 	case "esc":
+		// Esc interrupts the turn: thinking and tool processing stop at once.
+		if a.running && !a.cancelled {
+			a.cancelled = true
+			a.cancel()
+			return a, nil
+		}
 		if a.queued {
 			a.queued = false
 			a.note("send cancelled")

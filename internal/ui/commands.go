@@ -78,7 +78,7 @@ func matchCommands(q string) []command {
 
 func helpText() string {
 	var b strings.Builder
-	b.WriteString("keys: enter send · alt+enter newline · tab build/plan · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\ncommands:")
+	b.WriteString("keys: enter send · alt+enter newline · tab build/plan · esc stop turn · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\ncommands:")
 	for _, c := range commandList() {
 		b.WriteString("\n  /" + c.Name + "  " + c.Desc)
 	}
