@@ -28,15 +28,20 @@ func (contextSection) View(s panel.State, width int) string {
 	head := spread(tokens.Fmt(b.Total)+" / "+limit, right, width)
 	row := func(label string, n int) string { return dim.Render(spread(label, tokens.Fmt(n), width)) }
 	rows := []string{head, gradientBar(b.Total, s.Window, width), row("system", b.System), row("tools", b.Tools)}
-	// With an MCP server running, split the tools by source.
+	// With the skill tool offered or an MCP server running, split the tools
+	// by source.
 	var running []string
 	for _, m := range s.MCPs {
 		if m.State == "running" {
 			running = append(running, m.Name)
 		}
 	}
-	if len(running) > 0 {
+	skillToks, skills := b.ToolsBy["skills"]
+	if skills || len(running) > 0 {
 		rows = append(rows, row("  builtin", b.ToolsBy["builtin"]))
+		if skills {
+			rows = append(rows, row("  skills", skillToks))
+		}
 		for _, n := range running {
 			label := "  " + truncRight(n, max(width-2-len(tokens.Fmt(b.ToolsBy[n]))-1, 1))
 			rows = append(rows, row(label, b.ToolsBy[n]))
