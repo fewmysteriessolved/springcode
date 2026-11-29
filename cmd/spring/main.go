@@ -32,6 +32,9 @@ const (
 	exitConfig  = 2
 )
 
+// version is set at release build time with -ldflags "-X main.version=v1.2.3".
+var version = "dev"
+
 func main() { os.Exit(run(os.Args[1:], os.Stdout, os.Stderr)) }
 
 // dataDir is $XDG_DATA_HOME/springcode, else ~/.local/share/springcode.
@@ -74,7 +77,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	var (
 		modelRef, sessionID, prompt, source string
-		cont                                bool
+		cont, showVersion                   bool
 	)
 	fs.StringVar(&modelRef, "m", "", "model as provider/model")
 	fs.BoolVar(&cont, "c", false, "continue the newest session for this directory")
@@ -83,11 +86,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&sessionID, "session", "", "open session by ID")
 	fs.StringVar(&source, "config-source", "", "config files to use: both, opencode or springcode")
 	fs.StringVar(&prompt, "print", "", "run one turn without the TUI and print the answer")
+	fs.BoolVar(&showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return exitOK
 		}
 		return exitConfig
+	}
+	if showVersion {
+		fmt.Fprintln(stdout, "spring", version)
+		return exitOK
 	}
 	printMode := false
 	fs.Visit(func(f *flag.Flag) {

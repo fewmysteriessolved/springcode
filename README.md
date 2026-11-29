@@ -44,7 +44,7 @@ opencode's config files, so an existing opencode setup works unchanged.
 
 ## Requirements
 
-- **Go 1.27+** to build it (`brew install go`).
+- **Go 1.27+**, only if you build it from source (`brew install go`).
 - **git** on your `PATH`, for the "Modified files" list. springcode still works
   without it, but it can't show which files changed.
 - A model server with an **OpenAI-compatible API**, for example LM Studio,
@@ -52,6 +52,17 @@ opencode's config files, so an existing opencode setup works unchanged.
 - macOS or Linux.
 
 ## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/fewmysteriessolved/springcode/main/install.sh | bash
+```
+
+This downloads the prebuilt `spring` for your Mac or Linux machine (arm64 or
+amd64), checks its SHA-256 and puts it in `~/.local/bin`. Run the same line
+again to update. To pick a release or folder:
+`… | bash -s -- --version v0.1.0 --dir /usr/local/bin`.
+
+### From source
 
 ```sh
 git clone https://github.com/fewmysteriessolved/springcode.git ~/Documents/visual_code/springcode

@@ -208,3 +208,13 @@ func TestConfigSourceFlag(t *testing.T) {
 		t.Fatalf("bad flag: exit %d, stderr %q", code, stderr)
 	}
 }
+
+func TestVersionFlag(t *testing.T) {
+	var out, errb bytes.Buffer
+	if code := run([]string{"-version"}, &out, &errb); code != exitOK {
+		t.Fatalf("exit %d (stderr %q)", code, errb.String())
+	}
+	if got := out.String(); got != "spring dev\n" {
+		t.Errorf("stdout = %q, want %q", got, "spring dev\n")
+	}
+}
