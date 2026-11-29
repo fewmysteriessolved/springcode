@@ -47,6 +47,10 @@ type app struct {
 	cancel    context.CancelFunc
 	events    chan agent.Event
 
+	perm     *permDialog // open permission request
+	dlg      *listDialog // open model picker or session list
+	modelRef string      // human provider/model ref of the active model
+
 	usage    tokens.Breakdown
 	files    []snapshot.FileStat
 	filesErr error
@@ -56,14 +60,19 @@ type app struct {
 func New(d Deps) tea.Model {
 	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot))
 	sp.Style = styleDim
+	ref := ""
+	if d.Config != nil {
+		ref = d.Config.Model
+	}
 	return &app{
-		deps:   d,
-		view:   viewport.New(80, 20),
-		input:  newInput(),
-		spin:   sp,
-		follow: true,
-		width:  80,
-		height: 24,
+		modelRef: ref,
+		deps:     d,
+		view:     viewport.New(80, 20),
+		input:    newInput(),
+		spin:     sp,
+		follow:   true,
+		width:    80,
+		height:   24,
 	}
 }
 
@@ -109,6 +118,9 @@ func (a *app) mainView() string {
 }
 
 func (a *app) View() string {
+	if v := a.dialogView(); v != "" {
+		return v
+	}
 	body := a.mainView()
 	if a.sidebarVisible() {
 		body = lipgloss.JoinHorizontal(lipgloss.Top, body, a.sidebarView(lipgloss.Height(body)))
@@ -124,6 +136,11 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
 		a.layout()
+		return a, nil
+	case windowMsg:
+		if m.ref == a.modelRef {
+			a.deps.Window = m.n
+		}
 		return a, nil
 	case filesMsg:
 		a.files, a.filesErr = m.stats, m.err
@@ -151,6 +168,12 @@ func (a *app) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch {
+	case a.perm != nil:
+		return a.onPermissionKey(m)
+	case a.dlg != nil:
+		return a.onListKey(m)
+	}
 	switch m.String() {
 	case "ctrl+c":
 		if a.running && !a.cancelled {
@@ -163,7 +186,10 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return a, tea.Quit
 	case "ctrl+o":
-		// Reserved for the model picker.
+		a.openPicker()
+		return a, nil
+	case "ctrl+s":
+		a.openSessions()
 		return a, nil
 	case "pgup", "pgdown":
 		var cmd tea.Cmd
@@ -212,9 +238,10 @@ func (a *app) wait(out <-chan agent.Event) tea.Cmd {
 func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 	switch e := ev.(type) {
 	case agent.PermissionEvent:
-		// The permission dialog arrives with the dialogs task; until then
-		// every request is denied so the agent loop never hangs.
-		e.Reply <- false
+		// The agent is blocked until the dialog is answered, so no wait is
+		// pending; answerPermission resumes reading events.
+		a.openPermission(e)
+		return a, nil
 	case agent.TurnDoneEvent:
 		a.chat.Apply(e)
 		a.running, a.cancelled = false, false

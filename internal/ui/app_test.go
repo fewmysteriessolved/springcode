@@ -112,22 +112,3 @@ func TestCtrlCCancelsTurnThenQuits(t *testing.T) {
 		t.Fatal("idle ctrl+c did not quit")
 	}
 }
-
-func TestPermissionEventAutoDenied(t *testing.T) {
-	reply := make(chan bool, 1)
-	m := newTestApp(func(ctx context.Context, text string, out chan<- agent.Event) {
-		out <- agent.PermissionEvent{ID: "1", Action: "bash", Resource: "ls", Reply: reply}
-		out <- agent.TurnDoneEvent{}
-	})
-	m = typeText(m, "x")
-	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	pump(t, m, cmd)
-	select {
-	case ok := <-reply:
-		if ok {
-			t.Error("permission should be denied")
-		}
-	default:
-		t.Error("permission not answered")
-	}
-}

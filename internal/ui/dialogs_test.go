@@ -1,0 +1,275 @@
+package ui
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/provider"
+	"github.com/fewmysteriessolved/springcode/internal/session"
+)
+
+func press(m tea.Model, s string) (tea.Model, tea.Cmd) {
+	switch s {
+	case "enter":
+		return m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	case "esc":
+		return m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	case "ctrl+o":
+		return m.Update(tea.KeyMsg{Type: tea.KeyCtrlO})
+	case "ctrl+s":
+		return m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	case "ctrl+c":
+		return m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	}
+	return m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)})
+}
+
+func testConfig() *config.Config {
+	return &config.Config{
+		Model: "lmonster/other",
+		Providers: map[string]config.Provider{
+			"lmonster": {ID: "lmonster", Name: "LMonster", BaseURL: "http://127.0.0.1:1/v1", Supported: true,
+				Models: map[string]config.Model{
+					"other":        {Name: "other", ModelID: "meta/other", Context: 1000},
+					"muse-glimmer": {Name: "muse-glimmer", ModelID: "meta/muse-glimmer", Context: 8192},
+				}},
+			"claude": {ID: "claude", Name: "Claude", Supported: false,
+				Models: map[string]config.Model{"sonnet": {Name: "sonnet", ModelID: "sonnet"}}},
+		},
+	}
+}
+
+func newDialogApp(t *testing.T, run func(ctx context.Context, text string, out chan<- agent.Event)) (tea.Model, *agent.Agent) {
+	t.Helper()
+	store := session.Store{Root: t.TempDir()}
+	sess, err := store.New("/proj", "meta/other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag := &agent.Agent{Model: "meta/other", Rules: permission.NewRules(nil), Session: sess, Dir: "/proj"}
+	m := New(Deps{Agent: ag, Config: testConfig(), Store: store, Run: run})
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	return m, ag
+}
+
+// selectRef moves the open dialog list's cursor onto the entry with the ref.
+func selectRef(t *testing.T, m tea.Model, ref string) {
+	t.Helper()
+	l := &m.(*app).dlg.list
+	for i, it := range l.Items() {
+		if pi, ok := it.(pickItem); ok && pi.ref == ref {
+			l.Select(i)
+			return
+		}
+	}
+	t.Fatalf("no entry %q", ref)
+}
+
+func permissionRun(replies chan bool, n int) func(context.Context, string, chan<- agent.Event) {
+	return func(ctx context.Context, text string, out chan<- agent.Event) {
+		for i := 0; i < n; i++ {
+			rc := make(chan bool, 1)
+			out <- agent.PermissionEvent{ID: "p", Action: "shell", Resource: "go test ./...", Reply: rc}
+			replies <- <-rc
+		}
+		out <- agent.TurnDoneEvent{}
+	}
+}
+
+func startTurn(t *testing.T, m tea.Model) (tea.Model, tea.Cmd) {
+	m = typeText(m, "go")
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	// Run until the dialog (or the end) is reached.
+	return m, cmd
+}
+
+func TestPermissionYes(t *testing.T) {
+	replies := make(chan bool, 1)
+	m, _ := newDialogApp(t, permissionRun(replies, 1))
+	m, cmd := startTurn(t, m)
+	msg := cmd() // batch
+	for _, c := range msg.(tea.BatchMsg) {
+		if c == nil {
+			continue
+		}
+		if am, ok := c().(agentMsg); ok {
+			m, _ = m.Update(am)
+		}
+	}
+	v := plain(m.View())
+	if !strings.Contains(v, "Allow shell: go test ./...?") || !strings.Contains(v, "[y] yes  [a] always this session  [n] no") {
+		t.Fatalf("dialog missing:\n%s", v)
+	}
+	m, cmd = press(m, "y")
+	m = pump(t, m, cmd)
+	if got := <-replies; !got {
+		t.Error("expected true reply")
+	}
+	if m.(*app).perm != nil {
+		t.Error("dialog still open")
+	}
+}
+
+func TestPermissionAlways(t *testing.T) {
+	replies := make(chan bool, 2)
+	m, ag := newDialogApp(t, permissionRun(replies, 1))
+	m, cmd := startTurn(t, m)
+	for _, c := range cmd().(tea.BatchMsg) {
+		if c == nil {
+			continue
+		}
+		if am, ok := c().(agentMsg); ok {
+			m, _ = m.Update(am)
+		}
+	}
+	m, cmd = press(m, "a")
+	m = pump(t, m, cmd)
+	if !<-replies {
+		t.Error("expected true reply")
+	}
+	if ag.Rules.Decide("shell", "anything") != permission.Allow {
+		t.Error("shell not allowed for the session")
+	}
+	if m.(*app).perm != nil {
+		t.Error("dialog open")
+	}
+}
+
+func TestPermissionEscDenies(t *testing.T) {
+	replies := make(chan bool, 1)
+	m, _ := newDialogApp(t, permissionRun(replies, 1))
+	m, cmd := startTurn(t, m)
+	for _, c := range cmd().(tea.BatchMsg) {
+		if c == nil {
+			continue
+		}
+		if am, ok := c().(agentMsg); ok {
+			m, _ = m.Update(am)
+		}
+	}
+	m, cmd = press(m, "esc")
+	pump(t, m, cmd)
+	if <-replies {
+		t.Error("esc should deny")
+	}
+}
+
+func TestPermissionCtrlCCancelsTurn(t *testing.T) {
+	replies := make(chan bool, 1)
+	m, _ := newDialogApp(t, permissionRun(replies, 1))
+	m, cmd := startTurn(t, m)
+	for _, c := range cmd().(tea.BatchMsg) {
+		if c == nil {
+			continue
+		}
+		if am, ok := c().(agentMsg); ok {
+			m, _ = m.Update(am)
+		}
+	}
+	m, cmd = press(m, "ctrl+c")
+	m = pump(t, m, cmd)
+	if <-replies {
+		t.Error("ctrl+c should not allow")
+	}
+	a := m.(*app)
+	if a.perm != nil || a.running {
+		t.Errorf("perm=%v running=%v", a.perm, a.running)
+	}
+}
+
+func TestPickerUnsupportedDisabled(t *testing.T) {
+	m, ag := newDialogApp(t, nil)
+	m, _ = press(m, "ctrl+o")
+	v := plain(m.View())
+	if !strings.Contains(v, "not supported yet") {
+		t.Fatalf("picker missing marker:\n%s", v)
+	}
+	selectRef(t, m, "claude/sonnet")
+	m, _ = press(m, "enter")
+	if m.(*app).dlg == nil {
+		t.Error("picker closed on unsupported entry")
+	}
+	if ag.Model != "meta/other" {
+		t.Errorf("model changed to %q", ag.Model)
+	}
+}
+
+func TestPickerSwitch(t *testing.T) {
+	m, ag := newDialogApp(t, nil)
+	m, _ = press(m, "ctrl+o")
+	selectRef(t, m, "lmonster/muse-glimmer")
+	m, cmd := press(m, "enter")
+	m = pump(t, m, cmd)
+	if ag.Model != "meta/muse-glimmer" {
+		t.Errorf("Agent.Model = %q", ag.Model)
+	}
+	if ag.Provider == nil {
+		t.Error("provider not set")
+	}
+	a := m.(*app)
+	if a.dlg != nil {
+		t.Error("picker still open")
+	}
+	if a.deps.Window != 8192 {
+		t.Errorf("window = %d", a.deps.Window)
+	}
+	if !strings.Contains(plain(m.View()), "muse-glimmer") {
+		t.Errorf("status bar lacks model:\n%s", plain(m.View()))
+	}
+}
+
+func TestPickerRefusedWhileBusy(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+	m, _ := newDialogApp(t, func(ctx context.Context, text string, out chan<- agent.Event) { <-block })
+	m, _ = startTurn(t, m)
+	m, _ = press(m, "ctrl+o")
+	a := m.(*app)
+	if a.dlg != nil {
+		t.Error("picker opened while busy")
+	}
+	if !strings.Contains(plain(m.View()), "busy") {
+		t.Errorf("no notice:\n%s", plain(m.View()))
+	}
+}
+
+func TestResumeSession(t *testing.T) {
+	m, ag := newDialogApp(t, nil)
+	store := m.(*app).deps.Store
+	old, err := store.New("/proj", "meta/other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := old.SetTitle("old chat"); err != nil {
+		t.Fatal(err)
+	}
+	old.Append(provider.Message{Role: provider.User, Content: "question one"})
+	old.Append(provider.Message{Role: provider.Assistant, Content: "answer one"})
+
+	m, _ = press(m, "ctrl+s")
+	if !strings.Contains(plain(m.View()), "old chat") {
+		t.Fatalf("session list missing title:\n%s", plain(m.View()))
+	}
+	// Entries are newest first; pick the stored one by title.
+	l := &m.(*app).dlg.list
+	for i, it := range l.Items() {
+		if si, ok := it.(sessionItem); ok && si.meta.ID == old.Meta.ID {
+			l.Select(i)
+		}
+	}
+	m, cmd := press(m, "enter")
+	m = pump(t, m, cmd)
+	v := plain(m.View())
+	if !strings.Contains(v, "question one") || !strings.Contains(v, "answer one") {
+		t.Errorf("chat not rebuilt:\n%s", v)
+	}
+	if ag.Session.Meta.ID != old.Meta.ID || len(ag.Session.Messages) != 2 {
+		t.Errorf("agent session not switched: %+v", ag.Session.Meta)
+	}
+}

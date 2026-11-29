@@ -44,3 +44,12 @@ func (r Rules) Decide(action, resource string) string {
 	}
 	return Ask
 }
+
+// Allow permanently allows an action for this Rules value (and any copy
+// sharing its map). Used for "always this session".
+func (r *Rules) Allow(action string) {
+	if r.byAction == nil {
+		r.byAction = map[string]string{}
+	}
+	r.byAction[action] = Allow
+}

@@ -64,10 +64,7 @@ func (a *app) modelNames() (provider, model string) {
 		}
 		return "", ""
 	}
-	refs := []string{c.Model}
-	if a.deps.Agent != nil {
-		refs = append([]string{a.deps.Agent.Model}, refs...)
-	}
+	refs := []string{a.modelRef, c.Model}
 	for _, ref := range refs {
 		if p, m, err := c.Resolve(ref); err == nil {
 			return p.Name, m.Name

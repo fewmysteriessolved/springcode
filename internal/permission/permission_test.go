@@ -24,3 +24,22 @@ func TestPermissionOverride(t *testing.T) {
 		t.Error("invalid value falls back to default")
 	}
 }
+
+func TestRulesAllow(t *testing.T) {
+	r := NewRules(nil)
+	if r.Decide("shell", "ls") != "ask" {
+		t.Fatal("shell should ask by default")
+	}
+	r.Allow("shell")
+	if r.Decide("shell", "ls") != "allow" {
+		t.Error("shell should be allowed after Allow")
+	}
+	if r.Decide("write", "x") != "ask" {
+		t.Error("other actions unchanged")
+	}
+	var zero Rules
+	zero.Allow("edit")
+	if zero.Decide("edit", "x") != "allow" {
+		t.Error("Allow on zero Rules")
+	}
+}
