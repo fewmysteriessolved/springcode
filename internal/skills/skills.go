@@ -26,16 +26,19 @@ type Skill struct {
 // means both. Claude turns the .claude folders on. Home is where
 // ~/.claude/skills lives; empty skips it. Disabled lists skill names to drop.
 type DiscoverOptions struct {
-	OpencodeGlobal, SpringGlobal, ProjectDir, Source, Home string
-	ExtraPaths                                             []string
-	Claude                                                 bool
-	Disabled                                               []string
+	OpencodeGlobal, SpringGlobal, ProjectDir string
+	// Source is skills.source: "both" (or ""), "opencode" or "springcode".
+	Source     string
+	ExtraPaths []string
+	Disabled   []string
 }
 
 // Discover reads skills in precedence order, later winning by name:
-// opencode global, springcode global, ~/.claude, project .opencode, project
-// .claude, then the extra paths. The result is sorted by name. A bad skill
-// gives one error and never stops the rest.
+// opencode global, opencode project (.opencode/skills), springcode global,
+// springcode project (.springcode/skills), then the extra paths. Source
+// picks the opencode folders, the springcode folders or both; other tools'
+// folders (such as .claude) are never read. The result is sorted by name. A
+// bad skill gives one error and never stops the rest.
 func Discover(opts DiscoverOptions) ([]Skill, []error) {
 	type root struct{ dir, source string }
 	var roots []root
@@ -44,21 +47,22 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 			roots = append(roots, root{dir, source})
 		}
 	}
-	if opts.Source != "springcode" && opts.OpencodeGlobal != "" {
-		add(filepath.Join(configDir(opts.OpencodeGlobal), "skills"), "opencode")
-	}
-	if opts.Source != "opencode" && opts.SpringGlobal != "" {
-		add(filepath.Join(configDir(opts.SpringGlobal), "skills"), "springcode")
-	}
-	if opts.Claude && opts.Home != "" {
-		add(filepath.Join(opts.Home, ".claude", "skills"), "claude")
-	}
-	if opts.ProjectDir != "" {
-		if opts.Source != "springcode" {
-			add(filepath.Join(opts.ProjectDir, ".opencode", "skills"), "project")
+	useOpencode := opts.Source != "springcode"
+	useSpring := opts.Source != "opencode"
+	if useOpencode {
+		if opts.OpencodeGlobal != "" {
+			add(filepath.Join(configDir(opts.OpencodeGlobal), "skills"), "opencode")
 		}
-		if opts.Claude {
-			add(filepath.Join(opts.ProjectDir, ".claude", "skills"), "project-claude")
+		if opts.ProjectDir != "" {
+			add(filepath.Join(opts.ProjectDir, ".opencode", "skills"), "opencode-project")
+		}
+	}
+	if useSpring {
+		if opts.SpringGlobal != "" {
+			add(filepath.Join(configDir(opts.SpringGlobal), "skills"), "springcode")
+		}
+		if opts.ProjectDir != "" {
+			add(filepath.Join(opts.ProjectDir, ".springcode", "skills"), "springcode-project")
 		}
 	}
 	for _, p := range opts.ExtraPaths {

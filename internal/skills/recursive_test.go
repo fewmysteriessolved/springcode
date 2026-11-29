@@ -6,15 +6,14 @@ import (
 	"testing"
 )
 
-// The Claude app syncs skills two folders deep:
-// ~/.claude/skills/synced/<bucket>/<name>/SKILL.md.
+// Skills can sit in grouping folders: <skills>/<group>/<bucket>/<name>/SKILL.md.
 func TestDiscoverNested(t *testing.T) {
-	home := t.TempDir()
-	root := filepath.Join(home, ".claude", "skills")
+	sp := t.TempDir()
+	root := filepath.Join(sp, "skills")
 	mk(t, root, "synced/b2e1_41bb/pdf", sk("pdf", "PDF tools"), "scripts/x.py")
 	mk(t, root, "synced/b2e1_41bb/docx", sk("docx", "Word files"))
 	mk(t, root, "plain", sk("plain", "one level"))
-	list, errs := Discover(DiscoverOptions{Home: home, Claude: true})
+	list, errs := Discover(DiscoverOptions{SpringGlobal: sp})
 	if len(errs) > 0 {
 		t.Fatalf("errors: %v", errs)
 	}
@@ -23,7 +22,7 @@ func TestDiscoverNested(t *testing.T) {
 		if !ok {
 			t.Fatalf("%s not found in %v", n, list)
 		}
-		if s.Source != "claude" {
+		if s.Source != "springcode" {
 			t.Errorf("%s source = %q", n, s.Source)
 		}
 	}

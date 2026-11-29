@@ -31,7 +31,7 @@ type Spring struct {
 	ConfigSource    string
 	MaxParallel     int      // subagents.maxParallel: sub-agents running at once
 	SkillPaths      []string // skills.paths: extra skill folders
-	SkillsClaude    bool     // skills.claude: read the .claude/skills folders
+	SkillsSource    string   // skills.source: both, opencode or springcode
 	SkillsDisabled  []string // skills.disabled: names of skills turned off
 }
 
@@ -56,7 +56,7 @@ func defaultSpring() Spring {
 		StatusbarItems:  []string{"mode", "model", "ctx", "speed", "files", "agents", "mcp"},
 		ConfigSource:    SourceBoth,
 		MaxParallel:     3,
-		SkillsClaude:    true,
+		SkillsSource:    SourceBoth,
 	}
 }
 
@@ -208,7 +208,7 @@ func springFromTree(tree map[string]any) (Spring, error) {
 		} `json:"subagents"`
 		Skills struct {
 			Paths    []string `json:"paths"`
-			Claude   *bool    `json:"claude"`
+			Source   *string  `json:"source"`
 			Disabled []string `json:"disabled"`
 		} `json:"skills"`
 	}
@@ -228,8 +228,11 @@ func springFromTree(tree map[string]any) (Spring, error) {
 		s.MaxParallel = *p
 	}
 	s.SkillPaths = raw.Skills.Paths
-	if raw.Skills.Claude != nil {
-		s.SkillsClaude = *raw.Skills.Claude
+	if raw.Skills.Source != nil {
+		if !validSource(*raw.Skills.Source) {
+			return s, fmt.Errorf("config: skills.source must be both, opencode or springcode")
+		}
+		s.SkillsSource = *raw.Skills.Source
 	}
 	s.SkillsDisabled = raw.Skills.Disabled
 	s.StatusbarHidden = raw.Statusbar.Hidden

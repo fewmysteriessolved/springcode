@@ -378,6 +378,7 @@ the change is saved at once and applies at once unless noted.
 | --- | --- |
 | Default model | opens the model picker; sets `model` and switches this session |
 | Config source | both → opencode → springcode (`configSource`, after a restart) |
+| Skills source | both → opencode → springcode (`skills.source`, after a restart) |
 | Show logo | on / off (`sidebar.logo`) |
 | Section: session, model, context, files, mcp | on / off (`sidebar.sections`, order kept) |
 | Sidebar min width | 80 / 100 / 120 / 140 (`sidebar.minWidth`) |
@@ -677,21 +678,24 @@ description: Write release notes from the git log in our house style
 `name` and `description` are both required. Other files in the folder are
 resources; the model reads them with `read` when the skill points at them.
 
-| Folder | Read when |
+springcode uses only its own skills and opencode's. `skills.source` picks which
+(it is separate from `configSource`):
+
+| Folder | Read when `skills.source` is |
 | --- | --- |
-| `~/.config/opencode/skills/` | `configSource` is `both` or `opencode` |
-| `~/.config/springcode/skills/` | `configSource` is `both` or `springcode` |
-| `~/.claude/skills/` | unless `skills.claude` is `false` |
-| `<project>/.opencode/skills/` | `configSource` is `both` or `opencode` |
-| `<project>/.claude/skills/` | unless `skills.claude` is `false` |
+| `~/.config/opencode/skills/` | `both` (default) or `opencode` |
+| `<project>/.opencode/skills/` | `both` or `opencode` |
+| `~/.config/springcode/skills/` | `both` or `springcode` |
+| `<project>/.springcode/skills/` | `both` or `springcode` |
 | folders in `skills.paths` | always |
 
-Each folder is searched up to 4 levels deep for folders holding a `SKILL.md`,
-so the skills the Claude app syncs to `~/.claude/skills/synced/<id>/<name>/` are
-found too. A skill's own sub-folders are its resources, not more skills; hidden
-folders and `node_modules` are skipped. Later ones win by name. Some synced
-Claude skills (computer-use, the browser ones) need tools only the Claude apps
-have: turn those off in `/skills`.
+Later rows win when two skills have the same name, so with `both` a springcode
+skill replaces an opencode one of the same name. Other tools' folders, such as
+`.claude/skills`, are never read. Each folder is searched up to 4 levels deep
+for folders holding a `SKILL.md`; a skill's own sub-folders are its resources,
+not more skills, and hidden folders and `node_modules` are skipped. Change the
+source in `/config` (**Skills source**) or in the file; it applies at the next
+start.
 
 The model gets a `skill` tool whose description lists each skill as
 `- name: description`; calling it with a name returns the body and the list of
@@ -705,8 +709,8 @@ the selected one off or on, saved at once as `skills.disabled`:
 ```jsonc
 {
   "skills": {
+    "source": "both",                // both | springcode | opencode
     "paths": ["~/team-skills"],      // extra folders to read
-    "claude": true,                  // false: ignore the .claude folders
     "disabled": ["release-notes"]    // skills to hide from the model
   }
 }

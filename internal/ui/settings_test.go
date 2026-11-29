@@ -591,3 +591,25 @@ func TestSaveErrUnsafeEditNote(t *testing.T) {
 		t.Errorf("note = %q", got)
 	}
 }
+
+func TestConfigSkillsSourceCycles(t *testing.T) {
+	path := springFile(t, "")
+	a, _ := configApp(t)
+	a.openConfig()
+	selectConfig(t, a, "Skills source")
+	a.Update(kp("enter"))
+	if v := at(readJSON(t, path), "skills", "source"); v != "opencode" {
+		t.Fatalf("file skills.source = %v", v)
+	}
+	if got := plain(a.View()); !strings.Contains(got, "restart to apply") {
+		t.Errorf("view:\n%s", got)
+	}
+	a.Update(kp("enter"))
+	if v := at(readJSON(t, path), "skills", "source"); v != "springcode" {
+		t.Fatalf("second press: skills.source = %v", v)
+	}
+	a.Update(kp("enter"))
+	if v := at(readJSON(t, path), "skills", "source"); v != "both" {
+		t.Fatalf("third press: skills.source = %v", v)
+	}
+}
