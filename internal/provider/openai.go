@@ -190,9 +190,13 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 			}
 			for _, tc := range ch.Delta.ToolCalls {
 				cur := calls[tc.Index]
-				if cur == nil {
+				first := cur == nil
+				if first {
 					cur = &ToolCall{}
 					calls[tc.Index] = cur
+				}
+				if (first || tc.Function.Arguments != "") && !send(Event{Kind: ToolCallDelta, Text: tc.Function.Arguments}) {
+					return nil
 				}
 				if tc.ID != "" {
 					cur.ID = tc.ID

@@ -56,7 +56,7 @@ func (s *speed) toolStart(now time.Time) {
 	}
 }
 
-// end finishes the request and returns the footer text ("" when none).
+// end finishes (no footer on cancelled/errored requests: they get no UsageEvent) the request and returns the footer text ("" when none).
 func (s *speed) end(now time.Time, e agent.UsageEvent) string {
 	if !s.active {
 		return ""

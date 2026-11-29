@@ -41,6 +41,10 @@ type PermissionEvent struct {
 // not stored in the session and not sent back to the model.
 type ReasoningEvent struct{ Text string }
 
+// ToolArgsEvent reports a streamed fragment of tool-call arguments (Bytes
+// long). It only marks that output has started; nothing is stored.
+type ToolArgsEvent struct{ Bytes int }
+
 // UsageEvent ends one model request. CompletionTokens is the server's count,
 // or an estimate (streamed bytes / 4) when Estimated is set.
 type UsageEvent struct {
@@ -187,6 +191,12 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 						cancelled = true
 						break stream
 					}
+				case provider.ToolCallDelta:
+					streamed += len(ev.Text)
+					if !a.emit(ctx, out, ToolArgsEvent{Bytes: len(ev.Text)}) {
+						cancelled = true
+						break stream
+					}
 				case provider.TextDelta:
 					text.WriteString(ev.Text)
 					streamed += len(ev.Text)
@@ -196,7 +206,6 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 					}
 				case provider.ToolCallDone:
 					calls = append(calls, ev.Call)
-					streamed += len(ev.Call.Args)
 				case provider.Usage:
 					prompt = ev.PromptTokens
 					completion = ev.CompletionTokens

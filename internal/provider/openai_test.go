@@ -216,3 +216,33 @@ func TestStreamReasoning(t *testing.T) {
 		t.Fatalf("reasoning=%q text=%q", reasoning, text)
 	}
 }
+
+func TestStreamToolCallDelta(t *testing.T) {
+	m := testutil.NewMock(t, []string{
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"read","arguments":""}}]}}]}`,
+		`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":1}"}}]}}]}`,
+		`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`,
+		"[DONE]",
+	})
+	ch, err := NewOpenAI(m.URL, "k", nil).Stream(context.Background(), Request{Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kinds []EventKind
+	var args string
+	for _, e := range collect(t, ch) {
+		switch e.Kind {
+		case ToolCallDelta:
+			kinds = append(kinds, e.Kind)
+			args += e.Text
+		case ToolCallDone:
+			kinds = append(kinds, e.Kind)
+			if e.Call.Args != `{"a":1}` {
+				t.Fatalf("call = %+v", e.Call)
+			}
+		}
+	}
+	if args != `{"a":1}` || len(kinds) != 3 || kinds[0] != ToolCallDelta || kinds[2] != ToolCallDone {
+		t.Fatalf("args=%q kinds=%v", args, kinds)
+	}
+}

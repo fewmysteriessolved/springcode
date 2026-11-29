@@ -146,3 +146,14 @@ func TestThinkingRowDuringReasoning(t *testing.T) {
 		t.Fatal("thinking row should end with text")
 	}
 }
+
+func TestToolOnlyReplySpeed(t *testing.T) {
+	a, clk := speedApp(t)
+	clk.add(1500 * time.Millisecond)
+	feed(a, agent.ToolArgsEvent{Bytes: 12})
+	clk.add(1500 * time.Millisecond)
+	feed(a, agent.UsageEvent{CompletionTokens: 90})
+	if v := plain(a.chat.View(80)); !strings.Contains(v, "thought 1.5s · 90 tok · 60.0 tok/s") {
+		t.Fatalf("tool-only footer:\n%s", v)
+	}
+}

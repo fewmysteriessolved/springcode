@@ -48,6 +48,10 @@ const (
 	// ReasoningDelta is streamed thinking (reasoning_content or reasoning),
 	// in Event.Text. It is never part of the answer.
 	ReasoningDelta
+	// ToolCallDelta is a streamed fragment of a tool call's arguments, in
+	// Event.Text. The first one per call may be empty. ToolCallDone still
+	// carries the complete call.
+	ToolCallDelta
 )
 
 type Event struct {

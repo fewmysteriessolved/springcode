@@ -415,6 +415,9 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		return a, a.refreshFiles()
 	case agent.ReasoningEvent:
 		a.speed.delta(a.now(), len(e.Text), false)
+	case agent.ToolArgsEvent:
+		// First tool args count as the first visible output.
+		a.speed.delta(a.now(), e.Bytes, true)
 	case agent.TextEvent:
 		a.speed.delta(a.now(), len(e.Text), true)
 		a.chat.Apply(ev)
