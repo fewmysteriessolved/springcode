@@ -1,0 +1,202 @@
+package ui
+
+import (
+	"context"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textarea"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/session"
+	"github.com/fewmysteriessolved/springcode/internal/snapshot"
+)
+
+// Deps is everything the UI needs from the rest of the program.
+type Deps struct {
+	Agent   *agent.Agent
+	Config  *config.Config
+	Spring  config.Spring
+	Tracker *snapshot.Tracker
+	Store   session.Store
+	Window  int
+	// Run starts one turn. When nil, Agent.Run is used. Tests fake it.
+	Run func(ctx context.Context, text string, out chan<- agent.Event)
+}
+
+// agentMsg carries one agent event into the Bubble Tea loop.
+type agentMsg struct{ ev agent.Event }
+
+type app struct {
+	deps  Deps
+	chat  chat
+	view  viewport.Model
+	input textarea.Model
+	spin  spinner.Model
+
+	width, height int
+	follow        bool // keep the viewport pinned to the bottom
+
+	running   bool
+	cancelled bool
+	cancel    context.CancelFunc
+	events    chan agent.Event
+}
+
+// New returns the root model.
+func New(d Deps) tea.Model {
+	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot))
+	sp.Style = styleDim
+	return &app{
+		deps:   d,
+		view:   viewport.New(80, 20),
+		input:  newInput(),
+		spin:   sp,
+		follow: true,
+		width:  80,
+		height: 24,
+	}
+}
+
+func (a *app) Init() tea.Cmd { return textarea.Blink }
+
+// chatWidth is the width available to the chat column.
+func (a *app) chatWidth() int { return a.width }
+
+func (a *app) layout() {
+	w := a.chatWidth()
+	a.input.SetWidth(max(w-styleInputBox.GetHorizontalFrameSize(), 10))
+	inputH := inputHeight + styleInputBox.GetVerticalFrameSize()
+	a.view.Width = w
+	a.view.Height = max(a.height-inputH, 1)
+	a.refresh()
+}
+
+// refresh re-renders the transcript, staying at the bottom when following.
+func (a *app) refresh() {
+	a.chat.frame = a.spin.View()
+	a.view.SetContent(a.chat.View(a.chatWidth()))
+	if a.follow {
+		a.view.GotoBottom()
+	}
+}
+
+// mainView is the chat column: transcript above the input box.
+func (a *app) mainView() string {
+	return lipgloss.JoinVertical(lipgloss.Left, a.view.View(), styleInputBox.Render(a.input.View()))
+}
+
+func (a *app) View() string { return a.mainView() }
+
+func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch m := msg.(type) {
+	case tea.WindowSizeMsg:
+		a.width, a.height = m.Width, m.Height
+		a.layout()
+		return a, nil
+	case agentMsg:
+		return a.onAgent(m.ev)
+	case spinner.TickMsg:
+		if !a.running {
+			return a, nil
+		}
+		var cmd tea.Cmd
+		a.spin, cmd = a.spin.Update(m)
+		a.refresh()
+		return a, cmd
+	case tea.KeyMsg:
+		return a.onKey(m)
+	}
+	return a.updateInput(msg)
+}
+
+func (a *app) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	a.input, cmd = a.input.Update(msg)
+	return a, cmd
+}
+
+func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch m.String() {
+	case "ctrl+c":
+		if a.running && !a.cancelled {
+			a.cancelled = true
+			a.cancel()
+			return a, nil
+		}
+		if a.cancel != nil {
+			a.cancel()
+		}
+		return a, tea.Quit
+	case "ctrl+o":
+		// Reserved for the model picker.
+		return a, nil
+	case "pgup", "pgdown":
+		var cmd tea.Cmd
+		a.view, cmd = a.view.Update(m)
+		a.follow = a.view.AtBottom()
+		return a, cmd
+	case "enter":
+		return a.submit()
+	}
+	return a.updateInput(m)
+}
+
+func (a *app) submit() (tea.Model, tea.Cmd) {
+	text := strings.TrimSpace(a.input.Value())
+	if text == "" {
+		a.chat.ExpandDiffs()
+		a.refresh()
+		return a, nil
+	}
+	if a.running {
+		return a, nil
+	}
+	a.input.Reset()
+	a.chat.AddUser(text)
+	a.follow = true
+	a.running, a.cancelled = true, false
+
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cancel = cancel
+	a.events = make(chan agent.Event)
+	run := a.deps.Run
+	if run == nil {
+		run = a.deps.Agent.Run
+	}
+	out := a.events
+	go run(ctx, text, out)
+	a.refresh()
+	return a, tea.Batch(a.wait(out), a.spin.Tick)
+}
+
+// wait reads one event from the turn's channel.
+func (a *app) wait(out <-chan agent.Event) tea.Cmd {
+	return func() tea.Msg { return agentMsg{ev: <-out} }
+}
+
+func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
+	switch e := ev.(type) {
+	case agent.PermissionEvent:
+		// The permission dialog arrives with the dialogs task; until then
+		// every request is denied so the agent loop never hangs.
+		e.Reply <- false
+	case agent.TurnDoneEvent:
+		a.chat.Apply(e)
+		a.running, a.cancelled = false, false
+		if a.cancel != nil {
+			a.cancel()
+			a.cancel = nil
+		}
+		a.refresh()
+		return a, nil
+	default:
+		a.chat.Apply(ev)
+	}
+	a.refresh()
+	return a, a.wait(a.events)
+}
