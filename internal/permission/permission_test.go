@@ -97,3 +97,35 @@ func TestWithDropsGrants(t *testing.T) {
 		t.Error("Set should replace an always grant")
 	}
 }
+
+func TestSkillAllowedByDefault(t *testing.T) {
+	if got := NewRules(nil).Decide("skill", "x"); got != Allow {
+		t.Errorf("skill: got %s want allow", got)
+	}
+}
+
+// TestRulesConcurrentSetDecide is run under -race: /config's Set and an
+// "always" grant may change rules while an agent goroutine decides.
+func TestRulesConcurrentSetDecide(t *testing.T) {
+	r := NewRules(nil)
+	cp := r // copies share the maps, so they must share the lock
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			cp.Decide("shell", "ls")
+			cp.Decide("edit", "a")
+		}
+	}()
+	for i := 0; i < 1000; i++ {
+		r.Set("shell", Allow)
+		r.Allow("edit")
+		_ = r.With(map[string]string{"read": Ask})
+	}
+	<-done
+	var zero Rules
+	zero.Set("shell", Deny) // the zero value still works
+	if zero.Decide("shell", "") != Deny {
+		t.Error("zero Rules lost a Set")
+	}
+}
