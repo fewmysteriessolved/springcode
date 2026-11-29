@@ -355,3 +355,17 @@ func runCommand(a *app, name string) {
 	}
 	panic("no command " + name)
 }
+
+func TestMCPToolsGroup(t *testing.T) {
+	c := &chat{}
+	readCall(c, "1", "a.go")
+	c.Apply(agent.ToolStartEvent{ID: "2", Name: "github_search"})
+	c.Apply(agent.ToolEndEvent{ID: "2", Result: tool.Result{Title: "3 results"}})
+	if len(c.items) != 1 || c.items[0].kind != itemGroup {
+		t.Fatalf("MCP call should join the group, got %d items", len(c.items))
+	}
+	c.Apply(agent.ToolStartEvent{ID: "3", Name: "shell"})
+	if len(c.items) != 2 {
+		t.Fatal("shell must get its own row")
+	}
+}

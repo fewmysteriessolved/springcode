@@ -30,21 +30,16 @@ const (
 // thinkMaxLines caps an expanded reasoning text.
 const thinkMaxLines = 200
 
-// readOnly reports whether a tool only looks at things, so consecutive calls
-// may be grouped. MCP tools are grouped too; edit, write and shell never are.
+// readOnly reports whether consecutive calls of a tool may be grouped: every
+// tool except the ones that change things (edit, write, shell, and task for
+// sub-agents), so read/list/glob/grep and MCP tools fold into one row.
 func readOnly(name string) bool {
 	switch name {
-	case "read", "list", "glob", "grep":
-		return true
-	case "edit", "write", "shell":
+	case "edit", "write", "shell", "task":
 		return false
 	}
-	return mcpToolName(name)
+	return true
 }
-
-// mcpToolName reports whether name is an MCP tool ("<server>_<tool>").
-// Set by the app from the registry; nil means no MCP tools.
-var mcpToolName = func(string) bool { return false }
 
 type item struct {
 	kind     itemKind
