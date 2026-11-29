@@ -30,3 +30,4 @@ Read this first when resuming in a new session.
 | 11 Binary + E2E + README | done (4bffcc7) |
 
 **Final review:** clean after one fix wave (6e82300). Next: sidebar logo (approved design in ledger; palette scope pending), then finish the branch.
+- Logo, session section, warm palette: done (bff2e9e)
