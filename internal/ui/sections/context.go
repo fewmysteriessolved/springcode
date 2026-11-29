@@ -25,9 +25,9 @@ func (contextSection) View(s panel.State, width int) string {
 		right = pink.Render(strconv.Itoa(pct) + "%")
 	}
 	head := spread(tokens.Fmt(b.Total)+" / "+limit, right, width)
-	parts := fmt.Sprintf("system %s · tools %s · chat %s", tokens.Fmt(b.System), tokens.Fmt(b.Tools), tokens.Fmt(b.Chat))
+	row := func(label string, n int) string { return dim.Render(spread(label, tokens.Fmt(n), width)) }
 	return head + "\n" + gradientBar(b.Total, s.Window, width) + "\n" +
-		dim.Width(width).Render(parts)
+		row("system", b.System) + "\n" + row("tools", b.Tools) + "\n" + row("chat", b.Chat)
 }
 
 // gradientBar is width cells; used/window of them are filled with a

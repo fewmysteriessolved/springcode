@@ -411,3 +411,32 @@ func TestLoopServerDropKeepsPartial(t *testing.T) {
 		t.Fatalf("requests = %d", n.Load())
 	}
 }
+
+func TestPermissionEventCarriesPreview(t *testing.T) {
+	m := testutil.NewMock(t,
+		[]string{toolCall("c1", "edit", `{"path":"a.txt","oldString":"hello","newString":"bye"}`), finish, "[DONE]"},
+		[]string{delta("ok"), finish, "[DONE]"},
+	)
+	a, dir := newAgent(t, m, nil)
+	ch := run(context.Background(), a, "go")
+	var saw bool
+	for {
+		e := next(t, ch)
+		if p, ok := e.(PermissionEvent); ok {
+			saw = true
+			if !strings.Contains(p.Preview, "-hello file") || !strings.Contains(p.Preview, "+bye file") {
+				t.Errorf("preview = %q", p.Preview)
+			}
+			if b, _ := os.ReadFile(filepath.Join(dir, "a.txt")); string(b) != "hello file\n" {
+				t.Errorf("preview wrote the file: %q", b)
+			}
+			p.Reply <- false
+		}
+		if _, ok := e.(TurnDoneEvent); ok {
+			break
+		}
+	}
+	if !saw {
+		t.Fatal("no permission event")
+	}
+}

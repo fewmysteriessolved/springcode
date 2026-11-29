@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
@@ -113,9 +114,6 @@ func (a *app) note(text string) {
 func (a *app) dialogView() string {
 	var box string
 	switch {
-	case a.perm != nil:
-		e := a.perm.ev
-		box = styleDialog.Render(fmt.Sprintf("Allow %s: %s?\n\n[y] yes  [a] always this session  [n] no", e.Action, e.Resource))
 	case a.dlg != nil:
 		box = styleDialog.Render(a.dlg.list.View())
 	default:
@@ -124,8 +122,53 @@ func (a *app) dialogView() string {
 	return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, box)
 }
 
-// openPermission shows the permission dialog for ev.
-func (a *app) openPermission(ev agent.PermissionEvent) { a.perm = &permDialog{ev: ev} }
+const previewMaxLines = 20
+
+// permView renders the permission request as a box that sits above the input,
+// so the conversation stays visible. It shows the action, the resource and,
+// when the tool supplied one, a preview of the change capped at 20 lines.
+func (a *app) permView() string {
+	if a.perm == nil {
+		return ""
+	}
+	e := a.perm.ev
+	inner := max(a.chatWidth()-stylePermBox.GetHorizontalFrameSize(), 10)
+	rows := []string{truncate(fmt.Sprintf("Allow %s: %s?", e.Action, e.Resource), inner)}
+	if e.Preview != "" {
+		lines := splitLines(strings.TrimRight(e.Preview, "\n"))
+		// At most 20 lines, fewer on a short terminal so the box fits and a
+		// few rows of chat stay visible.
+		limit := min(previewMaxLines, max(a.height-inputHeight-styleInputBox.GetVerticalFrameSize()-a.statusHeight()-4-6, 3))
+		hidden := 0
+		if len(lines) > limit {
+			hidden = len(lines) - limit
+			lines = lines[:limit]
+		}
+		rows = append(rows, "")
+		for _, l := range lines {
+			rows = append(rows, styleDiffLine(truncate(l, inner)))
+		}
+		if hidden > 0 {
+			rows = append(rows, styleDim.Render(fmt.Sprintf("… %d more lines", hidden)))
+		}
+	}
+	rows = append(rows, "", "[y] yes  [a] always this session  [n] no")
+	return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
+}
+
+// truncate cuts s to width columns.
+func truncate(s string, width int) string { return ansi.Truncate(s, width, "…") }
+
+var stylePermBox = lipgloss.NewStyle().
+	Border(lipgloss.RoundedBorder()).
+	BorderForeground(colPink).
+	Padding(0, 1)
+
+// openPermission shows the permission box for ev and makes room for it.
+func (a *app) openPermission(ev agent.PermissionEvent) {
+	a.perm = &permDialog{ev: ev}
+	a.layout()
+}
 
 // answerPermission replies to the open request and resumes the turn.
 func (a *app) answerPermission(allow, always bool) tea.Cmd {
@@ -135,7 +178,7 @@ func (a *app) answerPermission(allow, always bool) tea.Cmd {
 		a.deps.Agent.Rules.Allow(e.Action)
 	}
 	e.Reply <- allow
-	a.refresh()
+	a.layout()
 	return a.wait(a.events)
 }
 

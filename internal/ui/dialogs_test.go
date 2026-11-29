@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -271,5 +272,46 @@ func TestResumeSession(t *testing.T) {
 	}
 	if ag.Session.Meta.ID != old.Meta.ID || len(ag.Session.Messages) != 2 {
 		t.Errorf("agent session not switched: %+v", ag.Session.Meta)
+	}
+}
+
+func TestPermissionBoxShowsPreviewAboveInput(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	m, _ = m.Update(agentMsg{ev: agent.TextEvent{Text: "visible chat text"}})
+	var lines []string
+	lines = append(lines, "--- a.txt", "+++ a.txt", "@@ -1,40 +1,40 @@")
+	for i := 1; i <= 30; i++ {
+		lines = append(lines, fmt.Sprintf("+added%02d", i))
+	}
+	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "edit", Resource: "a.txt", Preview: strings.Join(lines, "\n"), Reply: make(chan bool, 1)}})
+	v := plain(m.View())
+	for _, want := range []string{"visible chat text", "Allow edit: a.txt?", "+added01", "more lines", "[y] yes"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("missing %q:\n%s", want, v)
+		}
+	}
+	if strings.Contains(v, "+added30") {
+		t.Errorf("preview not capped:\n%s", v)
+	}
+	if h := strings.Count(v, "\n") + 1; h != 30 {
+		t.Errorf("view is %d lines, want 30", h)
+	}
+	m, _ = press(m, "n")
+	if strings.Contains(plain(m.View()), "Allow edit") {
+		t.Error("box still shown after answering")
+	}
+}
+
+func TestPermissionPreviewCapAt20Lines(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 60})
+	var lines []string
+	for i := 1; i <= 50; i++ {
+		lines = append(lines, fmt.Sprintf("+added%02d", i))
+	}
+	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "write", Resource: "a.txt", Preview: strings.Join(lines, "\n"), Reply: make(chan bool, 1)}})
+	v := plain(m.View())
+	if !strings.Contains(v, "+added20") || strings.Contains(v, "+added21") || !strings.Contains(v, "… 30 more lines") {
+		t.Errorf("cap wrong:\n%s", v)
 	}
 }

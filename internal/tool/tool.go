@@ -34,6 +34,13 @@ type Tool interface {
 	Run(c Context, args json.RawMessage) (Result, error)
 }
 
+// Previewer is optionally implemented by tools that change files. Preview
+// returns a unified diff of what Run would change, computed without writing,
+// for the permission dialog. It returns "" when there is nothing to show.
+type Previewer interface {
+	Preview(c Context, args json.RawMessage) string
+}
+
 type Registry struct {
 	order  []Tool
 	byName map[string]Tool

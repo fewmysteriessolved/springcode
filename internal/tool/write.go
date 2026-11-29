@@ -17,6 +17,16 @@ func (writeTool) Permission(args json.RawMessage) (string, string) {
 	return "write", pathOf(args)
 }
 
+func (writeTool) Preview(c Context, args json.RawMessage) string {
+	var a struct{ Path, Content string }
+	if parse(args, &a) != nil {
+		return ""
+	}
+	old, _ := os.ReadFile(resolve(c, a.Path))
+	diff, _, _ := unifiedDiff(a.Path, string(old), a.Content)
+	return diff
+}
+
 func (writeTool) Run(c Context, args json.RawMessage) (Result, error) {
 	var a struct{ Path, Content string }
 	if err := parse(args, &a); err != nil {

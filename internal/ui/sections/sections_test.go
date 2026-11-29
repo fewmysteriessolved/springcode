@@ -22,10 +22,25 @@ func view(id string, s panel.State, w int) string {
 func TestContextSection(t *testing.T) {
 	s := panel.State{Window: 32768, Breakdown: tokens.Breakdown{System: 1100, Tools: 2300, Chat: 15000, Total: 18400}}
 	out := view("context", s, 60)
-	for _, want := range []string{"18.4k / 32.8k", "56%", "system 1.1k · tools 2.3k · chat 15.0k"} {
+	for _, want := range []string{"18.4k / 32.8k", "56%"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
+	}
+	rows := strings.Split(out, "\n")
+	if len(rows) != 5 {
+		t.Fatalf("want 5 rows, got %d:\n%s", len(rows), out)
+	}
+	for i, p := range [][2]string{{"system", "1.1k"}, {"tools", "2.3k"}, {"chat", "15.0k"}} {
+		r := rows[2+i]
+		if !strings.HasPrefix(r, p[0]) || !strings.HasSuffix(r, p[1]) || ansi.StringWidth(r) != 60 {
+			t.Errorf("row %q: want %s left, %s right, width 60", r, p[0], p[1])
+		}
+	}
+	// At the real sidebar width the breakdown must not wrap.
+	narrow := strings.Split(view("context", s, 29), "\n")
+	if len(narrow) != 5 {
+		t.Errorf("breakdown wraps at width 29: %d rows", len(narrow))
 	}
 	if bar := strings.Split(out, "\n")[1]; len([]rune(bar)) != 60 {
 		t.Errorf("bar is %d cells, want 60", len([]rune(bar)))

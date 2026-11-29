@@ -33,6 +33,7 @@ type ToolEndEvent struct {
 // buffered, so answering never blocks.
 type PermissionEvent struct {
 	ID, Action, Resource string
+	Preview              string // unified diff of the pending change, when the tool can show one
 	Reply                chan<- bool
 }
 
@@ -254,7 +255,11 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, c provider.ToolCal
 		return finish(tool.Result{Output: msg}, nil, msg)
 	case permission.Ask:
 		reply := make(chan bool, 1)
-		if !a.emit(ctx, out, PermissionEvent{ID: c.ID, Action: action, Resource: resource, Reply: reply}) {
+		preview := ""
+		if p, ok := t.(tool.Previewer); ok {
+			preview = p.Preview(tool.Context{Dir: a.Dir, Ctx: ctx}, args)
+		}
+		if !a.emit(ctx, out, PermissionEvent{ID: c.ID, Action: action, Resource: resource, Preview: preview, Reply: reply}) {
 			return "", false
 		}
 		select {

@@ -308,3 +308,30 @@ func TestPickShell(t *testing.T) {
 		}
 	}
 }
+
+func TestPreviewDoesNotWrite(t *testing.T) {
+	dir := t.TempDir()
+	put(t, dir, "a.txt", "one\ntwo\n")
+	reg := NewRegistry(Builtins()...)
+	c := Context{Dir: dir, Ctx: context.Background()}
+
+	ed, _ := reg.Get("edit")
+	d := ed.(Previewer).Preview(c, json.RawMessage(`{"path":"a.txt","oldString":"two","newString":"TWO"}`))
+	if !strings.Contains(d, "-two") || !strings.Contains(d, "+TWO") {
+		t.Errorf("edit preview = %q", d)
+	}
+	if got := ed.(Previewer).Preview(c, json.RawMessage(`{"path":"a.txt","oldString":"nope","newString":"x"}`)); got != "" {
+		t.Errorf("failing edit should preview nothing, got %q", got)
+	}
+	wr, _ := reg.Get("write")
+	d = wr.(Previewer).Preview(c, json.RawMessage(`{"path":"new.txt","content":"hello\n"}`))
+	if !strings.Contains(d, "+hello") {
+		t.Errorf("write preview = %q", d)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "a.txt")); string(b) != "one\ntwo\n" {
+		t.Errorf("edit preview wrote: %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new.txt")); err == nil {
+		t.Error("write preview created the file")
+	}
+}

@@ -18,24 +18,29 @@ func (editTool) Permission(args json.RawMessage) (string, string) {
 	return "edit", pathOf(args)
 }
 
-func (editTool) Run(c Context, args json.RawMessage) (Result, error) {
-	var a struct {
-		Path, OldString, NewString string
-		ReplaceAll                 bool
-	}
-	if err := parse(args, &a); err != nil {
-		return Result{}, err
-	}
+type editArgs struct {
+	Path, OldString, NewString string
+	ReplaceAll                 bool
+}
+
+// editPlan is the outcome of applying an edit in memory.
+type editPlan struct {
+	before, after string // line endings normalised to \n
+	disk          string // what to write, with the file's original line endings
+	n             int    // replacements made
+}
+
+// planEdit applies the edit to the file's current content without writing.
+func planEdit(c Context, a editArgs) (editPlan, error) {
 	if a.OldString == a.NewString {
-		return Result{}, errors.New("No changes to apply: oldString and newString are identical.")
+		return editPlan{}, errors.New("No changes to apply: oldString and newString are identical.")
 	}
 	if a.OldString == "" {
-		return Result{}, errors.New("oldString must not be empty. Use write to create or overwrite a file.")
+		return editPlan{}, errors.New("oldString must not be empty. Use write to create or overwrite a file.")
 	}
-	full := resolve(c, a.Path)
-	raw, err := os.ReadFile(full)
+	raw, err := os.ReadFile(resolve(c, a.Path))
 	if err != nil {
-		return Result{}, fmt.Errorf("File not found: %s", a.Path)
+		return editPlan{}, fmt.Errorf("File not found: %s", a.Path)
 	}
 	src := string(raw)
 	crlf := strings.Contains(src, "\r\n")
@@ -52,24 +57,50 @@ func (editTool) Run(c Context, args json.RawMessage) (Result, error) {
 		if hint := closestLine(text, oldS); hint != "" {
 			msg += "\n\nClosest line: " + hint
 		}
-		return Result{}, errors.New(msg)
+		return editPlan{}, errors.New(msg)
 	case n > 1 && !a.ReplaceAll:
-		return Result{}, fmt.Errorf("oldString matches %d times, but expected exactly one. Add more surrounding context to make it unique, or set replaceAll to true to replace every occurrence.", n)
+		return editPlan{}, fmt.Errorf("oldString matches %d times, but expected exactly one. Add more surrounding context to make it unique, or set replaceAll to true to replace every occurrence.", n)
 	}
 	out := strings.ReplaceAll(text, oldS, newS)
 	if !a.ReplaceAll {
 		out = strings.Replace(text, oldS, newS, 1)
+		n = 1
 	}
 	disk := out
 	if crlf {
 		disk = strings.ReplaceAll(out, "\n", "\r\n")
 	}
-	if err := os.WriteFile(full, []byte(disk), 0o644); err != nil {
+	return editPlan{before: text, after: out, disk: disk, n: n}, nil
+}
+
+func (editTool) Preview(c Context, args json.RawMessage) string {
+	var a editArgs
+	if parse(args, &a) != nil {
+		return ""
+	}
+	p, err := planEdit(c, a)
+	if err != nil {
+		return ""
+	}
+	diff, _, _ := unifiedDiff(a.Path, p.before, p.after)
+	return diff
+}
+
+func (editTool) Run(c Context, args json.RawMessage) (Result, error) {
+	var a editArgs
+	if err := parse(args, &a); err != nil {
 		return Result{}, err
 	}
-	diff, add, del := unifiedDiff(a.Path, text, out)
+	p, err := planEdit(c, a)
+	if err != nil {
+		return Result{}, err
+	}
+	if err := os.WriteFile(resolve(c, a.Path), []byte(p.disk), 0o644); err != nil {
+		return Result{}, err
+	}
+	diff, add, del := unifiedDiff(a.Path, p.before, p.after)
 	return Result{
-		Output: fmt.Sprintf("Edited %s (%d replacement%s)", a.Path, n, map[bool]string{true: "", false: "s"}[n == 1]),
+		Output: fmt.Sprintf("Edited %s (%d replacement%s)", a.Path, p.n, map[bool]string{true: "", false: "s"}[p.n == 1]),
 		Title:  fmt.Sprintf("%s +%d -%d", a.Path, add, del),
 		Diff:   diff,
 	}, nil

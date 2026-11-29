@@ -131,7 +131,11 @@ func (a *app) layout() {
 	a.input.SetWidth(max(w-styleInputBox.GetHorizontalFrameSize(), 10))
 	inputH := inputHeight + styleInputBox.GetVerticalFrameSize()
 	a.view.Width = w
-	a.view.Height = max(a.height-inputH-a.statusHeight(), 1)
+	permH := 0
+	if p := a.permView(); p != "" {
+		permH = lipgloss.Height(p)
+	}
+	a.view.Height = max(a.height-inputH-a.statusHeight()-permH, 1)
 	a.refresh()
 }
 
@@ -146,7 +150,12 @@ func (a *app) refresh() {
 
 // mainView is the chat column: transcript above the input box.
 func (a *app) mainView() string {
-	return lipgloss.JoinVertical(lipgloss.Left, a.view.View(), styleInputBox.Render(a.input.View()))
+	parts := []string{a.view.View()}
+	if p := a.permView(); p != "" {
+		parts = append(parts, p)
+	}
+	parts = append(parts, styleInputBox.Render(a.input.View()))
+	return lipgloss.JoinVertical(lipgloss.Left, parts...)
 }
 
 func (a *app) View() string {
