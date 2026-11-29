@@ -1,0 +1,481 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/fewmysteriessolved/springcode/internal/agents"
+	"github.com/fewmysteriessolved/springcode/internal/provider"
+	"github.com/fewmysteriessolved/springcode/internal/session"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
+)
+
+// Sub-agent states, as SubStateEvent.State.
+const (
+	StateQueued    = "queued"
+	StateWaiting   = "waiting for model"
+	StateRunning   = "running"
+	StateDone      = "done"
+	StateFailed    = "failed"
+	StateCancelled = "cancelled"
+)
+
+const defaultMaxParallel = 3
+
+// SubEvent is one event of a sub-agent: one of its agent events
+// (PermissionEvent included: answer it as the parent's), a SubStateEvent or
+// a SubDoneEvent.
+type SubEvent struct {
+	ID, Agent string
+	Ev        Event
+}
+
+// SubStateEvent reports a sub-agent's new state. Err is set for
+// StateFailed.
+type SubStateEvent struct {
+	ID, State string
+	Err       error
+}
+
+// SubDoneEvent follows the done or failed state. Its report is already
+// queued for TakeResults. FromModel tells whether the main model launched
+// the sub-agent (only then should an idle parent start a turn).
+type SubDoneEvent struct {
+	ID, Report string
+	FromModel  bool
+}
+
+type RunnerOptions struct {
+	Defs   []agents.Def
+	Parent *Agent
+	Store  session.Store
+	// MaxParallel is how many sub-agents run at once; 0 means 3.
+	MaxParallel int
+	// Resolve turns an agent's "provider/model" into a provider and model
+	// ID. Agents without a model use the parent's.
+	Resolve func(modelRef string) (provider.Provider, string, error)
+	// Ensure makes sure the model is available, asking the user to load it
+	// if needed; the sub-agent waits as StateWaiting meanwhile. nil means
+	// always available. It is not called for agents without a model.
+	Ensure func(ctx context.Context, modelRef string) error
+}
+
+// Runner runs the parent's sub-agents in the background: at most
+// MaxParallel at once, the rest queued in order. Its methods are safe for
+// concurrent use.
+type Runner struct {
+	opts RunnerOptions
+	defs map[string]agents.Def
+
+	mu       sync.Mutex
+	children map[string]*child
+	queue    []*child
+	running  int
+	results  []provider.Message
+
+	evMu    sync.Mutex
+	evQueue []SubEvent
+	pumping bool
+	events  chan SubEvent
+
+	wg sync.WaitGroup // one per run goroutine
+}
+
+// child is one sub-agent. Its fields are guarded by Runner.mu; ag is only
+// used by the goroutine of its current run.
+type child struct {
+	id   string
+	def  agents.Def
+	ag   *Agent
+	base context.Context // values of the Start ctx, never its cancellation
+
+	fromModel bool
+	state     string
+	next      string             // the user text of the next run
+	inbox     []string           // follow-ups that arrived while it ran
+	cancel    context.CancelFunc // set while a run goroutine exists
+}
+
+func NewRunner(opts RunnerOptions) *Runner {
+	if opts.MaxParallel <= 0 {
+		opts.MaxParallel = defaultMaxParallel
+	}
+	r := &Runner{opts: opts, defs: map[string]agents.Def{}, children: map[string]*child{}, events: make(chan SubEvent)}
+	for _, d := range opts.Defs {
+		r.defs[d.Name] = d
+	}
+	return r
+}
+
+// SubDefs are the agents that can run as sub-agents, sorted by name.
+func (r *Runner) SubDefs() []agents.Def {
+	var out []agents.Def
+	for _, d := range r.opts.Defs {
+		if d.IsSub() {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// Events delivers every sub-agent's events, in order per sub-agent. It must
+// be read: undelivered events pile up in memory (never blocking a
+// sub-agent or the caller of Start).
+func (r *Runner) Events() <-chan SubEvent { return r.events }
+
+// Start launches agent def on prompt and returns its ID (its session ID)
+// at once. With sessionID set it sends prompt as a follow-up to that
+// sub-agent instead, under the agent it already has: queued for its current
+// run, or as a new run on its session if it has finished. fromModel marks
+// launches by the main model: CancelFromModel stops those. ctx only lends
+// its values; its cancellation does not stop the sub-agent.
+func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID string, fromModel bool) (string, error) {
+	if sessionID != "" {
+		return r.followUp(sessionID, prompt, fromModel)
+	}
+	d, ok := r.defs[def]
+	if !ok || !d.IsSub() {
+		names := make([]string, 0)
+		for _, s := range r.SubDefs() {
+			names = append(names, s.Name)
+		}
+		return "", fmt.Errorf("unknown agent %q; available: %s", def, strings.Join(names, ", "))
+	}
+	p := r.opts.Parent
+	prov, model := p.Provider, p.Model
+	if d.Model != "" {
+		if r.opts.Resolve == nil {
+			return "", fmt.Errorf("agent %s: cannot resolve model %s", d.Name, d.Model)
+		}
+		var err error
+		if prov, model, err = r.opts.Resolve(d.Model); err != nil {
+			return "", fmt.Errorf("agent %s: %w", d.Name, err)
+		}
+	}
+	parentID := ""
+	if p.Session != nil {
+		parentID = p.Session.Meta.ID
+	}
+	sess, err := r.opts.Store.NewChild(p.Dir, model, parentID, description)
+	if err != nil {
+		return "", err
+	}
+	allowed := toolFilter(d.Tools)
+	ag := &Agent{
+		Provider: prov,
+		Model:    model,
+		Tools:    tool.NewRegistry(filterTools(p.Tools.List(), allowed)...),
+		Rules:    p.Rules.With(d.Permission),
+		Session:  sess,
+		Dir:      p.Dir,
+		Plan:     p.Plan,
+		Prompt:   d.Prompt,
+		Steps:    d.Steps,
+	}
+	if p.Extra != nil {
+		extra := p.Extra
+		ag.Extra = func() []tool.Tool { return filterTools(extra(), allowed) }
+	}
+	c := &child{id: sess.Meta.ID, def: d, ag: ag, base: context.WithoutCancel(ctx), fromModel: fromModel, next: prompt}
+	ag.inbox = func() []provider.Message { return r.takeInbox(c) }
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.children[c.id] = c
+	r.schedule(c)
+	return c.id, nil
+}
+
+func (r *Runner) followUp(id, prompt string, fromModel bool) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c, ok := r.children[id]
+	if !ok {
+		return "", fmt.Errorf("unknown sub-agent session %q", id)
+	}
+	switch c.state {
+	case StateQueued, StateWaiting, StateRunning:
+		c.inbox = append(c.inbox, prompt)
+	default:
+		c.fromModel, c.next = fromModel, prompt
+		r.schedule(c)
+	}
+	return id, nil
+}
+
+// takeInbox hands a running child's follow-ups to its loop.
+func (r *Runner) takeInbox(c *child) []provider.Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var msgs []provider.Message
+	for _, t := range c.inbox {
+		msgs = append(msgs, provider.Message{Role: provider.User, Content: t})
+	}
+	c.inbox = nil
+	return msgs
+}
+
+// schedule runs c if a slot is free, else queues it. r.mu is held.
+func (r *Runner) schedule(c *child) {
+	if r.running < r.opts.MaxParallel {
+		r.launch(c)
+		return
+	}
+	r.queue = append(r.queue, c)
+	r.setState(c, StateQueued, nil)
+}
+
+// launch starts a run goroutine for c in a free slot. r.mu is held.
+func (r *Runner) launch(c *child) {
+	r.running++
+	ctx, cancel := context.WithCancel(c.base)
+	c.cancel = cancel
+	text := c.next
+	c.next = ""
+	if c.def.Model != "" && r.opts.Ensure != nil {
+		r.setState(c, StateWaiting, nil)
+	} else {
+		r.setState(c, StateRunning, nil)
+	}
+	r.wg.Add(1)
+	go r.run(ctx, cancel, c, text)
+}
+
+// setState records and announces a state. r.mu is held, so state events
+// keep their order even across runs of the same child.
+func (r *Runner) setState(c *child, state string, err error) {
+	c.state = state
+	r.emit(SubEvent{ID: c.id, Agent: c.def.Name, Ev: SubStateEvent{ID: c.id, State: state, Err: err}})
+}
+
+func (r *Runner) run(ctx context.Context, cancel context.CancelFunc, c *child, text string) {
+	defer r.wg.Done()
+	defer cancel()
+	if c.def.Model != "" && r.opts.Ensure != nil {
+		if err := r.opts.Ensure(ctx, c.def.Model); err != nil {
+			r.finish(ctx, c, err)
+			return
+		}
+		r.mu.Lock()
+		r.setState(c, StateRunning, nil)
+		r.mu.Unlock()
+	}
+	for {
+		done := r.turn(ctx, c, text)
+		if done.Err != nil || ctx.Err() != nil {
+			r.finish(ctx, c, done.Err)
+			return
+		}
+		r.mu.Lock()
+		if len(c.inbox) > 0 {
+			// Follow-ups that came during the last request: one more run.
+			text = strings.Join(c.inbox, "\n\n")
+			c.inbox = nil
+			r.mu.Unlock()
+			continue
+		}
+		r.finishLocked(c, StateDone, report(c.ag.Session), nil)
+		r.mu.Unlock()
+		return
+	}
+}
+
+// turn runs one Run of the child's agent, forwarding its events, and
+// returns its TurnDoneEvent.
+func (r *Runner) turn(ctx context.Context, c *child, text string) TurnDoneEvent {
+	out := make(chan Event)
+	go func() {
+		c.ag.Run(ctx, text, out)
+		close(out)
+	}()
+	var done TurnDoneEvent
+	for ev := range out {
+		if d, ok := ev.(TurnDoneEvent); ok {
+			done = d
+		}
+		r.emit(SubEvent{ID: c.id, Agent: c.def.Name, Ev: ev})
+	}
+	return done
+}
+
+// report is the final answer of the last run.
+func report(s *session.Session) string {
+	if n := len(s.Messages); n > 0 && s.Messages[n-1].Role == provider.Assistant {
+		return s.Messages[n-1].Content
+	}
+	return ""
+}
+
+// finish ends a run that stopped early: cancelled if ctx was, else failed.
+func (r *Runner) finish(ctx context.Context, c *child, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if ctx.Err() != nil {
+		r.finishLocked(c, StateCancelled, "", nil)
+		return
+	}
+	if err == nil {
+		err = errors.New("stopped")
+	}
+	r.finishLocked(c, StateFailed, "", err)
+}
+
+// finishLocked ends c's run: it frees the slot, queues the result, announces
+// the state and starts the next queued child. r.mu is held.
+func (r *Runner) finishLocked(c *child, state, rep string, err error) {
+	if c.cancel != nil {
+		c.cancel = nil
+		r.running--
+	}
+	c.inbox = nil
+	switch state {
+	case StateFailed:
+		rep = "failed: " + err.Error()
+	case StateCancelled:
+		rep = StateCancelled
+	}
+	r.results = append(r.results, provider.Message{
+		Role:    provider.User,
+		Content: `<background-result agent="` + c.def.Name + `" id="` + c.id + `">` + rep + `</background-result>`,
+	})
+	r.setState(c, state, err)
+	if state != StateCancelled {
+		r.emit(SubEvent{ID: c.id, Agent: c.def.Name, Ev: SubDoneEvent{ID: c.id, Report: rep, FromModel: c.fromModel}})
+	}
+	for r.running < r.opts.MaxParallel && len(r.queue) > 0 {
+		next := r.queue[0]
+		r.queue = r.queue[1:]
+		r.launch(next)
+	}
+}
+
+// TakeResults returns the reports finished since the last call, in
+// completion order, as background-result user messages. Each is returned
+// once. Cancelled sub-agents report "cancelled", so the model is not left
+// waiting.
+func (r *Runner) TakeResults() []provider.Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := r.results
+	r.results = nil
+	return out
+}
+
+// CancelFromModel stops every sub-agent the main model launched: queued
+// ones at once, running ones as soon as their run sees the cancellation.
+// Sub-agents launched with @ keep running.
+func (r *Runner) CancelFromModel() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var kept, dropped []*child
+	for _, c := range r.queue {
+		if c.fromModel {
+			dropped = append(dropped, c)
+		} else {
+			kept = append(kept, c)
+		}
+	}
+	r.queue = kept
+	for _, c := range dropped {
+		r.finishLocked(c, StateCancelled, "", nil)
+	}
+	for _, c := range r.children {
+		if c.fromModel && c.cancel != nil {
+			c.cancel()
+		}
+	}
+}
+
+// Allow is "always" for one sub-agent: it allows action in that agent's
+// rules only. Call it before answering that agent's PermissionEvent.
+func (r *Runner) Allow(id, action string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.children[id]; ok {
+		c.ag.Rules.Allow(action)
+	}
+}
+
+// emit queues e for Events without blocking. One pump goroutine at a time
+// delivers the queue in order, and ends when it is empty.
+func (r *Runner) emit(e SubEvent) {
+	r.evMu.Lock()
+	defer r.evMu.Unlock()
+	r.evQueue = append(r.evQueue, e)
+	if !r.pumping {
+		r.pumping = true
+		go r.pump()
+	}
+}
+
+func (r *Runner) pump() {
+	for {
+		r.evMu.Lock()
+		if len(r.evQueue) == 0 {
+			r.pumping = false
+			r.evQueue = nil
+			r.evMu.Unlock()
+			return
+		}
+		e := r.evQueue[0]
+		r.evQueue[0] = SubEvent{}
+		r.evQueue = r.evQueue[1:]
+		r.evMu.Unlock()
+		r.events <- e
+	}
+}
+
+// toolFilter applies an agent's tools map: an exact name wins, then the
+// longest matching glob ("mcp_*"); tools not named stay on. subagent is
+// always off, so sub-agents never nest.
+func toolFilter(tools map[string]bool) func(string) bool {
+	pats := make([]string, 0, len(tools))
+	for p := range tools {
+		pats = append(pats, p)
+	}
+	sort.Slice(pats, func(i, j int) bool {
+		if len(pats[i]) != len(pats[j]) {
+			return len(pats[i]) > len(pats[j])
+		}
+		return pats[i] < pats[j]
+	})
+	return func(name string) bool {
+		if name == "subagent" {
+			return false
+		}
+		if on, ok := tools[name]; ok {
+			return on
+		}
+		for _, p := range pats {
+			if ok, _ := path.Match(p, name); ok {
+				return tools[p]
+			}
+		}
+		return true
+	}
+}
+
+func filterTools(ts []tool.Tool, allowed func(string) bool) []tool.Tool {
+	var out []tool.Tool
+	for _, t := range ts {
+		if allowed(t.Name()) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// agentOf is the agent name of sub-agent id.
+func (r *Runner) agentOf(id string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.children[id]; ok {
+		return c.def.Name
+	}
+	return ""
+}

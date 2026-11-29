@@ -74,6 +74,20 @@ type Agent struct {
 	// which come and go while a turn runs). It must be safe to call from the
 	// agent's goroutine. nil means none.
 	Extra func() []tool.Tool
+	// Prompt, when set, follows the system prompt after a blank line (an
+	// agent definition's prompt).
+	Prompt string
+	// Steps limits the tool rounds of one Run; 0 means no limit. When they
+	// are used up, one last request without tools asks for the report.
+	Steps int
+	// Runner owns this agent's background sub-agents. Their finished
+	// reports join the history at the start of every request. nil means
+	// none.
+	Runner *Runner
+
+	// inbox returns follow-up messages queued for a sub-agent while it
+	// runs; they join the history like Runner's results.
+	inbox func() []provider.Message
 }
 
 const interrupted = "[interrupted]"
@@ -87,10 +101,13 @@ func SystemPrompt(dir string) string {
 	).Replace(prompts.System())
 }
 
-// SystemText is the system prompt actually sent: in plan mode the plan line
-// follows it after a blank line.
+// SystemText is the system prompt actually sent: Prompt, then in plan mode
+// the plan line, each after a blank line.
 func (a *Agent) SystemText() string {
 	s := SystemPrompt(a.Dir)
+	if a.Prompt != "" {
+		s += "\n\n" + a.Prompt
+	}
 	if a.Plan {
 		s += "\n\n" + strings.TrimSpace(prompts.Plan())
 	}
@@ -129,10 +146,15 @@ func (a *Agent) DefsOf(r *tool.Registry) []provider.ToolDef {
 func planBlocked(name string) bool { return name == "edit" || name == "write" }
 
 // Run appends userText to the session and loops until the model answers
-// without tool calls, ctx is cancelled or an error occurs. The last event
-// sent is always a TurnDoneEvent.
+// without tool calls, ctx is cancelled or an error occurs. An empty
+// userText adds no user message: the turn answers what is already queued
+// (sub-agent results). The last event sent is always a TurnDoneEvent.
+// When ctx is cancelled, the sub-agents the model launched are cancelled too.
 func (a *Agent) Run(ctx context.Context, userText string, out chan<- Event) {
 	err, intr := a.loop(ctx, userText, out)
+	if ctx.Err() != nil && a.Runner != nil {
+		a.Runner.CancelFromModel()
+	}
 	done := TurnDoneEvent{Err: err, Interrupted: intr}
 	if ctx.Err() == nil {
 		select {
@@ -164,18 +186,36 @@ func (a *Agent) emit(ctx context.Context, out chan<- Event, e Event) bool {
 }
 
 func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (error, bool) {
-	if err := a.Session.Append(provider.Message{Role: provider.User, Content: userText}); err != nil {
-		return err, false
-	}
-	if a.Session.Meta.Title == "" {
-		if err := a.Session.SetTitle(userText); err != nil {
+	if userText != "" {
+		if err := a.Session.Append(provider.Message{Role: provider.User, Content: userText}); err != nil {
 			return err, false
+		}
+		if a.Session.Meta.Title == "" {
+			if err := a.Session.SetTitle(userText); err != nil {
+				return err, false
+			}
 		}
 	}
 	system := a.SystemText()
+	rounds, asked := 0, false
 	for {
+		for _, m := range a.pending() {
+			if err := a.Session.Append(m); err != nil {
+				return err, false
+			}
+		}
+		final := a.Steps > 0 && rounds >= a.Steps
+		if final && !asked {
+			asked = true
+			if err := a.Session.Append(provider.Message{Role: provider.User, Content: prompts.AgentReport()}); err != nil {
+				return err, false
+			}
+		}
 		reg := a.Registry()
 		defs := a.DefsOf(reg)
+		if final {
+			defs = nil
+		}
 		chat := append([]provider.Message(nil), a.Session.Messages...)
 		req := provider.Request{
 			Model:    a.Model,
@@ -254,7 +294,8 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		if !a.emit(ctx, out, ue) {
 			return a.saveInterrupted(text.String()), true
 		}
-		if len(calls) == 0 {
+		// After the report request, tool calls are dropped: none were offered.
+		if len(calls) == 0 || final {
 			if err := a.Session.Append(provider.Message{Role: provider.Assistant, Content: text.String()}); err != nil {
 				return err, false
 			}
@@ -263,7 +304,21 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		if intr, err := a.runTools(ctx, out, reg, text.String(), calls); intr || err != nil {
 			return err, intr
 		}
+		rounds++
 	}
+}
+
+// pending is what joins the history before a request: finished sub-agent
+// reports and queued follow-ups.
+func (a *Agent) pending() []provider.Message {
+	var msgs []provider.Message
+	if a.Runner != nil {
+		msgs = a.Runner.TakeResults()
+	}
+	if a.inbox != nil {
+		msgs = append(msgs, a.inbox()...)
+	}
+	return msgs
 }
 
 // saveInterrupted stores the partial assistant text with an interrupted marker.

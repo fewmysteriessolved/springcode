@@ -61,3 +61,22 @@ func TestRulesAllow(t *testing.T) {
 		t.Error("Allow on zero Rules")
 	}
 }
+
+func TestRulesWith(t *testing.T) {
+	base := NewRules(map[string]string{"read": "ask"})
+	r := base.With(map[string]string{"bash": "allow", "edit": "deny", "bogus": "maybe"})
+	if r.Decide("shell", "") != "allow" || r.Decide("edit", "") != "deny" || r.Decide("write", "") != "deny" || r.Decide("read", "") != "ask" {
+		t.Error("overlay not applied over the base rules")
+	}
+	if base.Decide("shell", "") != "ask" || base.Decide("edit", "") != "ask" {
+		t.Error("overlay changed the base rules")
+	}
+	r.Allow("glob")
+	base.Allow("shell")
+	if r.Decide("shell", "") != "allow" || base.Decide("edit", "") != "ask" {
+		t.Error("copies share their map")
+	}
+	if NewRules(nil).Decide("subagent", "muse") != "allow" {
+		t.Error("launching a sub-agent should not ask by default")
+	}
+}

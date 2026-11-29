@@ -16,6 +16,9 @@ type Rules struct {
 var defaults = map[string]string{
 	"read": Allow, "glob": Allow, "grep": Allow, "list": Allow,
 	"write": Ask, "edit": Ask, "shell": Ask,
+	// Launching a sub-agent only starts work; each of its tool calls is
+	// still decided by its own rules.
+	"subagent": Allow,
 }
 
 // NewRules layers a config permission map over the defaults. The config key
@@ -27,6 +30,22 @@ func NewRules(cfg map[string]string) Rules {
 	for k, v := range defaults {
 		by[k] = v
 	}
+	layer(by, cfg)
+	return Rules{byAction: by}
+}
+
+// With returns a copy of r with cfg layered over it, by the same key rules
+// as NewRules. r is not changed, and the copy does not share r's map.
+func (r Rules) With(cfg map[string]string) Rules {
+	by := make(map[string]string, len(r.byAction)+len(cfg))
+	for k, v := range r.byAction {
+		by[k] = v
+	}
+	layer(by, cfg)
+	return Rules{byAction: by}
+}
+
+func layer(by, cfg map[string]string) {
 	for k, v := range cfg {
 		if v != Allow && v != Ask && v != Deny {
 			continue
@@ -41,7 +60,6 @@ func NewRules(cfg map[string]string) Rules {
 		}
 		by[k] = v
 	}
-	return Rules{byAction: by}
 }
 
 // Decide returns "allow", "ask" or "deny" for an action. Unknown actions ask.

@@ -24,10 +24,13 @@ import (
 const maxTitleRunes = 60
 
 type Meta struct {
-	ID      string    `json:"id"`
-	Title   string    `json:"title"`
-	Dir     string    `json:"dir"`
-	Model   string    `json:"model"`
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	Dir   string `json:"dir"`
+	Model string `json:"model"`
+	// Parent is the ID of the session that started this one as a
+	// sub-agent; empty for a main session.
+	Parent  string    `json:"parent,omitempty"`
 	Created time.Time `json:"created"`
 	Updated time.Time `json:"updated"`
 }
@@ -79,7 +82,18 @@ func fromRec(r msgRec) provider.Message {
 
 func (s Store) file(id string) string { return filepath.Join(s.Root, id+".jsonl") }
 
-func (s Store) New(dir, model string) (*Session, error) {
+func (s Store) New(dir, model string) (*Session, error) { return s.create(dir, model, "", "") }
+
+// NewChild creates a sub-agent's session: Meta.Parent is parent and the
+// title is set from the start. List leaves child sessions out.
+func (s Store) NewChild(dir, model, parent, title string) (*Session, error) {
+	if r := []rune(title); len(r) > maxTitleRunes {
+		title = string(r[:maxTitleRunes])
+	}
+	return s.create(dir, model, parent, title)
+}
+
+func (s Store) create(dir, model, parent, title string) (*Session, error) {
 	if err := os.MkdirAll(s.Root, 0o755); err != nil {
 		return nil, err
 	}
@@ -92,6 +106,8 @@ func (s Store) New(dir, model string) (*Session, error) {
 		ID:      now.Format("20060102-150405") + hex.EncodeToString(rnd[:]),
 		Dir:     dir,
 		Model:   model,
+		Parent:  parent,
+		Title:   title,
 		Created: now,
 		Updated: now,
 	}
@@ -221,7 +237,8 @@ func readMeta(r *bufio.Reader) (Meta, int, error) {
 	return *l.Meta, len(b), nil
 }
 
-// List returns sessions whose Dir matches, newest first. Only the first line
+// List returns the main sessions whose Dir matches, newest first; sub-agent
+// sessions (Parent set) are left out. Only the first line
 // of each file is read; Updated comes from the file mtime.
 func (s Store) List(dir string) ([]Meta, error) {
 	ents, err := os.ReadDir(s.Root)
@@ -246,7 +263,7 @@ func (s Store) List(dir string) ([]Meta, error) {
 			mt = st.ModTime()
 		}
 		f.Close()
-		if err != nil || m.Dir != dir {
+		if err != nil || m.Dir != dir || m.Parent != "" {
 			continue
 		}
 		if !mt.IsZero() {
