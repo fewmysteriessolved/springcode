@@ -104,11 +104,13 @@ func TestCtrlCCancelsTurnThenQuits(t *testing.T) {
 	if !strings.Contains(plain(m.View()), "[interrupted]") {
 		t.Error("missing interrupted marker")
 	}
-	_, quit = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
-	if quit == nil {
-		t.Fatal("idle ctrl+c returned no cmd")
+	// Idle: the first ctrl+c only arms the exit hint, the second quits.
+	m, arm := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if isQuit(arm) {
+		t.Fatal("first idle ctrl+c quit")
 	}
-	if _, ok := quit().(tea.QuitMsg); !ok {
-		t.Fatal("idle ctrl+c did not quit")
+	_, quit = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if !isQuit(quit) {
+		t.Fatal("second idle ctrl+c did not quit")
 	}
 }

@@ -27,6 +27,8 @@ func press(m tea.Model, s string) (tea.Model, tea.Cmd) {
 		return m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
 	case "ctrl+c":
 		return m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	case "tab":
+		return m.Update(tea.KeyMsg{Type: tea.KeyTab})
 	}
 	return m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)})
 }

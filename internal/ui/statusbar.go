@@ -24,7 +24,11 @@ func (i statusItem) View(s panel.State) string { return i.view(s) }
 func init() {
 	for _, i := range []statusItem{
 		{"mode", func(s panel.State) string {
-			return lipgloss.NewStyle().Background(colAccent).Foreground(colInk).Bold(true).Render(s.Mode)
+			bg := colAccent
+			if s.Mode == modePlan {
+				bg = colSienna
+			}
+			return lipgloss.NewStyle().Background(bg).Foreground(colInk).Bold(true).Render(s.Mode)
 		}},
 		{"model", func(s panel.State) string { return styleDim.Render(s.ModelName) }},
 		{"ctx", func(s panel.State) string {

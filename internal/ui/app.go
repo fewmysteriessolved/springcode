@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textarea"
@@ -51,6 +52,14 @@ type app struct {
 	cancel    context.CancelFunc
 	events    chan agent.Event
 
+	mode          string // modeBuild or modePlan
+	sidebarHidden bool   // /sidebar toggle, this run only
+	statusbarOff  bool   // /statusbar toggle, this run only
+	slashSel      int    // selected row of the slash list
+	slashOff      string // input text for which esc closed the slash list
+	menu          *cmdMenu
+	exitArmed     bool // first idle ctrl+c pressed
+
 	perm     *permDialog // open permission request
 	dlg      *listDialog // open model picker or session list
 	modelRef string      // human provider/model ref of the active model
@@ -84,6 +93,8 @@ func New(d Deps) tea.Model {
 		modelRef:     ref,
 		trackerReady: d.StartTracker == nil,
 		deps:         d,
+		mode:         modeBuild,
+		statusbarOff: d.Spring.StatusbarHidden,
 		view:         viewport.New(80, 20),
 		input:        newInput(),
 		spin:         sp,
@@ -136,11 +147,13 @@ func (a *app) layout() {
 	a.input.SetWidth(max(w-styleInputBox.GetHorizontalFrameSize(), 10))
 	inputH := inputHeight + styleInputBox.GetVerticalFrameSize()
 	a.view.Width = w
-	permH := 0
-	if p := a.permView(); p != "" {
-		permH = lipgloss.Height(p)
+	aboveH := 0
+	for _, p := range []string{a.permView(), a.slashView(), a.exitHint()} {
+		if p != "" {
+			aboveH += lipgloss.Height(p)
+		}
 	}
-	a.view.Height = max(a.height-inputH-a.statusHeight()-permH, 1)
+	a.view.Height = max(a.height-inputH-a.statusHeight()-aboveH, 1)
 	a.refresh()
 }
 
@@ -157,6 +170,12 @@ func (a *app) refresh() {
 func (a *app) mainView() string {
 	parts := []string{a.view.View()}
 	if p := a.permView(); p != "" {
+		parts = append(parts, p)
+	}
+	if p := a.slashView(); p != "" {
+		parts = append(parts, p)
+	}
+	if p := a.exitHint(); p != "" {
 		parts = append(parts, p)
 	}
 	parts = append(parts, styleInputBox.Render(a.input.View()))
@@ -215,6 +234,12 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case agentMsg:
 		return a.onAgent(m.ev)
+	case exitTimeoutMsg:
+		if a.exitArmed {
+			a.exitArmed = false
+			a.layout()
+		}
+		return a, nil
 	case spinner.TickMsg:
 		if !a.running {
 			return a, nil
@@ -235,14 +260,40 @@ func (a *app) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return a, cmd
 }
 
+// exitHint is the dim line above the input after the first idle ctrl+c.
+func (a *app) exitHint() string {
+	if !a.exitArmed {
+		return ""
+	}
+	return styleDim.Render("press ctrl+c again to exit")
+}
+
 func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	key := m.String()
+	if key != "ctrl+c" && a.exitArmed {
+		a.exitArmed = false
+		a.layout()
+	}
 	switch {
 	case a.perm != nil:
 		return a.onPermissionKey(m)
 	case a.dlg != nil:
 		return a.onListKey(m)
+	case a.menu != nil:
+		return a.onMenuKey(m)
 	}
-	switch m.String() {
+	if cmds, open := a.slashCmds(); open {
+		if cmd, handled := a.onSlashKey(m, cmds); handled {
+			return a, cmd
+		}
+	}
+	switch key {
+	case "tab":
+		a.toggleMode()
+		return a, nil
+	case "ctrl+p":
+		a.menu = &cmdMenu{}
+		return a, nil
 	case "esc":
 		if a.queued {
 			a.queued = false
@@ -260,10 +311,12 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.cancel()
 			return a, nil
 		}
-		if a.cancel != nil {
-			a.cancel()
+		if a.exitArmed {
+			return a, a.quit()
 		}
-		return a, tea.Quit
+		a.exitArmed = true
+		a.layout()
+		return a, tea.Tick(exitWindow, func(time.Time) tea.Msg { return exitTimeoutMsg{} })
 	case "ctrl+o":
 		a.openPicker()
 		return a, nil
@@ -278,7 +331,16 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		return a.submit()
 	}
-	return a.updateInput(m)
+	before := a.input.Value()
+	_, cmd := a.updateInput(m)
+	if v := a.input.Value(); v != before {
+		a.slashSel = 0
+		if v != a.slashOff {
+			a.slashOff = ""
+		}
+		a.layout()
+	}
+	return a, cmd
 }
 
 func (a *app) submit() (tea.Model, tea.Cmd) {
@@ -300,6 +362,8 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	a.input.Reset()
+	a.slashOff, a.slashSel = "", 0
+	a.applyMode()
 	a.chat.AddUser(text)
 	a.follow = true
 	a.running, a.cancelled = true, false
@@ -313,7 +377,7 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 	}
 	out := a.events
 	go run(ctx, text, out)
-	a.refresh()
+	a.layout()
 	return a, tea.Batch(a.wait(out), a.spin.Tick)
 }
 
@@ -337,6 +401,7 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 			a.cancel()
 			a.cancel = nil
 		}
+		a.applyMode()
 		a.refresh()
 		return a, a.refreshFiles()
 	case agent.UsageEvent:

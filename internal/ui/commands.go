@@ -1,0 +1,317 @@
+package ui
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	osc52 "github.com/aymanbagabas/go-osc52/v2"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+// command is one entry of the slash list and the ctrl+p menu. Adding a
+// command means adding one entry to commandList.
+type command struct {
+	Name    string
+	Aliases []string
+	Desc    string
+	Key     string // key hint, shown in the menu; "" when none
+	Run     func(a *app) tea.Cmd
+}
+
+const (
+	modeBuild = "BUILD"
+	modePlan  = "PLAN"
+
+	maxSlashRows = 8
+	exitWindow   = 2 * time.Second
+)
+
+// exitTimeoutMsg clears the "press ctrl+c again" hint.
+type exitTimeoutMsg struct{}
+
+// commandList returns the commands in display order. It is a function, not a
+// variable, because /help reads it.
+func commandList() []command {
+	return []command{
+		{Name: "model", Aliases: []string{"models"}, Desc: "switch model", Key: "ctrl+o",
+			Run: func(a *app) tea.Cmd { a.openPicker(); return nil }},
+		{Name: "sessions", Desc: "resume a session", Key: "ctrl+s",
+			Run: func(a *app) tea.Cmd { a.openSessions(); return nil }},
+		{Name: "new", Desc: "start a new session", Run: (*app).newSession},
+		{Name: "plan", Desc: "plan mode: no file changes",
+			Run: func(a *app) tea.Cmd { a.setMode(modePlan); return nil }},
+		{Name: "build", Desc: "build mode: full tools",
+			Run: func(a *app) tea.Cmd { a.setMode(modeBuild); return nil }},
+		{Name: "sidebar", Desc: "toggle the sidebar",
+			Run: func(a *app) tea.Cmd { a.sidebarHidden = !a.sidebarHidden; a.layout(); return nil }},
+		{Name: "statusbar", Desc: "toggle the status bar",
+			Run: func(a *app) tea.Cmd { a.statusbarOff = !a.statusbarOff; a.layout(); return nil }},
+		{Name: "copy", Desc: "copy the last answer", Run: (*app).copyLast},
+		{Name: "help", Desc: "show keys and commands", Run: func(a *app) tea.Cmd { a.note(helpText()); return nil }},
+		{Name: "exit", Aliases: []string{"quit"}, Desc: "quit springcode", Key: "ctrl+c", Run: (*app).quit},
+	}
+}
+
+// matchCommands returns the commands whose name or alias starts with q
+// (case-insensitive), in registry order.
+func matchCommands(q string) []command {
+	q = strings.ToLower(q)
+	var out []command
+	for _, c := range commandList() {
+		names := append([]string{c.Name}, c.Aliases...)
+		for _, n := range names {
+			if strings.HasPrefix(n, q) {
+				out = append(out, c)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func helpText() string {
+	var b strings.Builder
+	b.WriteString("keys: enter send · alt+enter newline · tab build/plan · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\ncommands:")
+	for _, c := range commandList() {
+		b.WriteString("\n  /" + c.Name + "  " + c.Desc)
+	}
+	return b.String()
+}
+
+func (a *app) quit() tea.Cmd {
+	if a.cancel != nil {
+		a.cancel()
+	}
+	return tea.Quit
+}
+
+// newSession starts a fresh session in the same directory.
+func (a *app) newSession() tea.Cmd {
+	if a.running {
+		a.note("busy: wait for the turn to finish before starting a new session")
+		return nil
+	}
+	ag := a.deps.Agent
+	if ag == nil {
+		return nil
+	}
+	sess, err := a.deps.Store.New(ag.Dir, ag.Model)
+	if err != nil {
+		a.note("✗ " + err.Error())
+		return nil
+	}
+	ag.Session = sess
+	a.showSession()
+	a.refresh()
+	return nil
+}
+
+// writeOSC52 sends the clipboard escape to the terminal; tests replace it.
+var writeOSC52 = func(text string) {
+	seq := osc52.New(text)
+	if os.Getenv("TMUX") != "" {
+		seq = seq.Tmux()
+	}
+	_, _ = seq.WriteTo(os.Stderr)
+}
+
+func (a *app) copyLast() tea.Cmd {
+	for i := len(a.chat.items) - 1; i >= 0; i-- {
+		if it := a.chat.items[i]; it.kind == itemAssistant && strings.TrimSpace(it.text) != "" {
+			writeOSC52(it.text)
+			a.note("copied")
+			return nil
+		}
+	}
+	a.note("nothing to copy")
+	return nil
+}
+
+// setMode switches BUILD/PLAN. While a turn runs the agent keeps its mode;
+// applyMode hands the new one over when the turn ends.
+func (a *app) setMode(mode string) {
+	if a.mode == mode {
+		return
+	}
+	a.mode = mode
+	if a.running {
+		a.note("mode: " + mode + " (from next message)")
+		return
+	}
+	a.applyMode()
+}
+
+// applyMode copies the mode to the agent and re-estimates the usage when it changed.
+func (a *app) applyMode() {
+	ag := a.deps.Agent
+	if ag == nil || ag.Plan == (a.mode == modePlan) {
+		return
+	}
+	ag.Plan = a.mode == modePlan
+	a.usage = a.estimateUsage()
+}
+
+func (a *app) toggleMode() {
+	if a.mode == modePlan {
+		a.setMode(modeBuild)
+	} else {
+		a.setMode(modePlan)
+	}
+}
+
+// slashQuery reports the text after "/" and whether the slash list is open.
+func (a *app) slashQuery() (string, bool) {
+	v := a.input.Value()
+	if !strings.HasPrefix(v, "/") || strings.ContainsAny(v, " \t\n") || v == a.slashOff {
+		return "", false
+	}
+	return v[1:], true
+}
+
+// slashCmds is the slash list's current matches.
+func (a *app) slashCmds() ([]command, bool) {
+	q, ok := a.slashQuery()
+	if !ok {
+		return nil, false
+	}
+	return matchCommands(q), true
+}
+
+func (a *app) slashSelected(cmds []command) int {
+	return max(min(a.slashSel, len(cmds)-1), 0)
+}
+
+// slashView renders the list above the input; "" when closed or empty.
+func (a *app) slashView() string {
+	cmds, open := a.slashCmds()
+	if !open || len(cmds) == 0 {
+		return ""
+	}
+	sel := a.slashSelected(cmds)
+	start := max(min(sel-maxSlashRows+1, len(cmds)-maxSlashRows), 0)
+	end := min(start+maxSlashRows, len(cmds))
+	rows := make([]string, 0, end-start)
+	for i := start; i < end; i++ {
+		row := "/" + cmds[i].Name + "  " + cmds[i].Desc
+		if i == sel {
+			row = lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render(row)
+		} else {
+			row = "/" + cmds[i].Name + "  " + styleDim.Render(cmds[i].Desc)
+		}
+		rows = append(rows, row)
+	}
+	return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
+}
+
+// onSlashKey handles keys while the slash list is open; handled is false for
+// keys that go on to the input.
+func (a *app) onSlashKey(m tea.KeyMsg, cmds []command) (tea.Cmd, bool) {
+	sel := a.slashSelected(cmds)
+	switch m.String() {
+	case "up", "down":
+		if len(cmds) > 0 {
+			d := 1
+			if m.String() == "up" {
+				d = len(cmds) - 1
+			}
+			a.slashSel = (sel + d) % len(cmds)
+		}
+	case "tab":
+		if len(cmds) > 0 {
+			a.input.SetValue("/" + cmds[sel].Name)
+			a.slashSel = 0
+		}
+	case "esc", "ctrl+c":
+		a.slashOff = a.input.Value()
+	case "enter":
+		if len(cmds) == 0 {
+			a.note("unknown command: " + strings.TrimSpace(a.input.Value()))
+			a.input.Reset()
+			break
+		}
+		a.input.Reset()
+		a.slashSel = 0
+		cmd := cmds[sel].Run(a)
+		a.layout()
+		return cmd, true
+	default:
+		return nil, false
+	}
+	a.layout()
+	return nil, true
+}
+
+// cmdMenu is the ctrl+p menu.
+type cmdMenu struct {
+	filter string
+	sel    int
+}
+
+func (a *app) menuCmds() []command { return matchCommands(a.menu.filter) }
+
+func (a *app) onMenuKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	cmds := a.menuCmds()
+	n := len(cmds)
+	switch m.String() {
+	case "esc", "ctrl+c", "ctrl+p":
+		a.menu = nil
+	case "up":
+		if n > 0 {
+			a.menu.sel = (a.menu.sel + n - 1) % n
+		}
+	case "down":
+		if n > 0 {
+			a.menu.sel = (a.menu.sel + 1) % n
+		}
+	case "enter":
+		if n == 0 {
+			return a, nil
+		}
+		c := cmds[max(min(a.menu.sel, n-1), 0)]
+		a.menu = nil
+		cmd := c.Run(a)
+		a.layout()
+		return a, cmd
+	case "backspace":
+		if r := []rune(a.menu.filter); len(r) > 0 {
+			a.menu.filter = string(r[:len(r)-1])
+			a.menu.sel = 0
+		}
+	default:
+		if m.Type == tea.KeyRunes || m.Type == tea.KeySpace {
+			a.menu.filter += strings.TrimSpace(string(m.Runes))
+			a.menu.sel = 0
+		}
+	}
+	return a, nil
+}
+
+func (a *app) menuView() string {
+	cmds := a.menuCmds()
+	w, _ := a.dialogSize()
+	inner := w
+	nameW := 0
+	for _, c := range commandList() {
+		nameW = max(nameW, len(c.Name))
+	}
+	sel := max(min(a.menu.sel, len(cmds)-1), 0)
+	rows := []string{styleDim.Render("> ") + a.menu.filter + styleDim.Render("▏"), ""}
+	for i, c := range cmds {
+		left := fmt.Sprintf("%-*s  %s", nameW, c.Name, c.Desc)
+		pad := max(inner-lipgloss.Width(left)-lipgloss.Width(c.Key), 1)
+		var row string
+		if i == sel {
+			row = lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render(left) + strings.Repeat(" ", pad) + styleDim.Render(c.Key)
+		} else {
+			row = left + strings.Repeat(" ", pad) + styleDim.Render(c.Key)
+		}
+		rows = append(rows, row)
+	}
+	if len(cmds) == 0 {
+		rows = append(rows, styleDim.Render("no matching command"))
+	}
+	return styleDialog.Width(inner + 6).Render(strings.Join(rows, "\n"))
+}

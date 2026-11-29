@@ -116,6 +116,8 @@ func (a *app) dialogView() string {
 	switch {
 	case a.dlg != nil:
 		box = styleDialog.Render(a.dlg.list.View())
+	case a.menu != nil:
+		box = a.menuView()
 	default:
 		return ""
 	}
@@ -361,7 +363,7 @@ func (a *app) estimateUsage() tokens.Breakdown {
 	if ag.Session != nil {
 		msgs = ag.Session.Messages
 	}
-	return tokens.Measure(agent.SystemPrompt(ag.Dir), ag.Tools.Defs(), ag.Tools.Source, msgs, 0)
+	return tokens.Measure(ag.SystemText(), ag.ToolDefs(), ag.Tools.Source, msgs, 0)
 }
 
 // itemsFromMessages rebuilds transcript items. Tool results become collapsed

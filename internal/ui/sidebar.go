@@ -64,10 +64,10 @@ func (a *app) refreshFiles() tea.Cmd {
 }
 
 func (a *app) sidebarVisible() bool {
-	return a.width >= a.deps.Spring.SidebarMinWidth && a.width > sidebarWidth+20
+	return !a.sidebarHidden && a.width >= a.deps.Spring.SidebarMinWidth && a.width > sidebarWidth+20
 }
 
-func (a *app) statusbarVisible() bool { return !a.deps.Spring.StatusbarHidden }
+func (a *app) statusbarVisible() bool { return !a.statusbarOff }
 
 // state builds the snapshot handed to sections and status items.
 func (a *app) state() panel.State {
@@ -77,7 +77,7 @@ func (a *app) state() panel.State {
 		Files:        a.files,
 		FilesErr:     a.filesErr,
 		FilesPending: !a.trackerReady,
-		Mode:         "BUILD",
+		Mode:         a.mode,
 		Busy:         a.running,
 	}
 	s.ProviderName, s.ModelName = a.modelNames()
