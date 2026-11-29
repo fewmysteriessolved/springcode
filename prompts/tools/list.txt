@@ -1,0 +1,1 @@
+List the entries of a directory, one per line. Directories end with "/". Not recursive; use glob for that.

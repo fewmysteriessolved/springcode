@@ -1,0 +1,177 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+const ocFile = `{
+  "model": "oc/a",
+  "provider": {"oc": {"npm": "@ai-sdk/openai-compatible", "options": {"baseURL": "http://oc"},
+    "models": {"a": {}}}}
+}`
+
+const spFile = `{
+  // springcode file
+  "model": "sp/b",
+  "providers": {"sp": {"package": "@ai-sdk/openai-compatible", "settings": {"baseURL": "http://sp"},
+    "models": {"b": {}}}},
+  "sidebar": {"sections": ["logo", "files"], "minWidth": 80},
+  "statusbar": {"hidden": true}
+}`
+
+// srcEnv writes global files into a temp dir and returns options.
+func srcEnv(t *testing.T, oc, sp string) (LoadOptions, string) {
+	t.Helper()
+	d := t.TempDir()
+	o := LoadOptions{
+		OpencodeGlobal: filepath.Join(d, "opencode.jsonc"),
+		SpringGlobal:   filepath.Join(d, "springcode.jsonc"),
+		ProjectDir:     filepath.Join(d, "proj"),
+	}
+	if err := os.Mkdir(o.ProjectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if oc != "" {
+		writeFile(t, o.OpencodeGlobal, oc)
+	}
+	if sp != "" {
+		writeFile(t, o.SpringGlobal, sp)
+	}
+	return o, d
+}
+
+func TestSourceBothMerge(t *testing.T) {
+	o, _ := srcEnv(t, ocFile, spFile)
+	cfg, sp, err := LoadAll(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model != "sp/b" {
+		t.Errorf("model = %q, want springcode's", cfg.Model)
+	}
+	if _, ok := cfg.Providers["oc"]; !ok {
+		t.Error("opencode provider missing")
+	}
+	if _, ok := cfg.Providers["sp"]; !ok {
+		t.Error("springcode provider missing")
+	}
+	if sp.ConfigSource != SourceBoth || sp.SidebarMinWidth != 80 || !sp.StatusbarHidden {
+		t.Errorf("spring = %+v", sp)
+	}
+}
+
+func TestSourceOpencodeIgnoresSpringProviders(t *testing.T) {
+	o, _ := srcEnv(t, ocFile, spFile)
+	o.Source = SourceOpencode
+	cfg, sp, err := LoadAll(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.Providers["sp"]; ok {
+		t.Error("springcode provider present")
+	}
+	if cfg.Model != "oc/a" {
+		t.Errorf("model = %q", cfg.Model)
+	}
+	if !reflect.DeepEqual(sp.SidebarSections, []string{"logo", "files"}) || sp.SidebarMinWidth != 80 {
+		t.Errorf("sidebar keys not applied: %+v", sp)
+	}
+}
+
+func TestSourceSpringcodeIgnoresOpencode(t *testing.T) {
+	o, _ := srcEnv(t, ocFile, spFile)
+	writeFile(t, filepath.Join(o.ProjectDir, "opencode.json"), `{"provider":{"poc":{"models":{}}}}`)
+	o.Source = SourceSpringcode
+	cfg, _, err := LoadAll(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.Providers["oc"]; ok {
+		t.Error("opencode global provider present")
+	}
+	if _, ok := cfg.Providers["poc"]; ok {
+		t.Error("opencode project provider present")
+	}
+	if _, ok := cfg.Providers["sp"]; !ok {
+		t.Error("springcode provider missing")
+	}
+}
+
+func TestSameSyntax(t *testing.T) {
+	t.Setenv("LMONSTER_API_KEY", "k1")
+	text, err := os.ReadFile("testdata/v2.jsonc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := srcEnv(t, string(text), "")
+	a.Source = SourceOpencode
+	b, _ := srcEnv(t, "", string(text))
+	b.Source = SourceSpringcode
+	ca, _, err := LoadAll(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb, _, err := LoadAll(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ca, cb) {
+		t.Errorf("configs differ:\n%+v\n%+v", ca, cb)
+	}
+}
+
+func TestBadConfigSource(t *testing.T) {
+	o, _ := srcEnv(t, ocFile, "{\n  // c\n  \"configSource\":\n    \"bogus\"\n}")
+	_, _, err := LoadAll(o)
+	var se *SyntaxError
+	if !errors.As(err, &se) {
+		t.Fatalf("err = %v, want SyntaxError", err)
+	}
+	if filepath.Base(se.File) != "springcode.jsonc" || se.Line != 4 ||
+		se.Msg != "configSource must be both, opencode or springcode" {
+		t.Errorf("got %v", se)
+	}
+}
+
+func TestFlagOverridesSource(t *testing.T) {
+	o, _ := srcEnv(t, ocFile, `{"configSource": "springcode", "providers": {"sp": {"models": {}}}}`)
+	cfg, sp, err := LoadAll(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.Providers["oc"]; ok || sp.ConfigSource != SourceSpringcode {
+		t.Fatalf("file value not honoured: %v %q", cfg.Providers, sp.ConfigSource)
+	}
+	o.Source = SourceOpencode
+	cfg, sp, err = LoadAll(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.Providers["oc"]; !ok || sp.ConfigSource != SourceOpencode {
+		t.Fatalf("flag not honoured: %v %q", cfg.Providers, sp.ConfigSource)
+	}
+	o.Source = "nope"
+	if _, _, err = LoadAll(o); err == nil {
+		t.Fatal("bad flag value accepted")
+	}
+}
+
+func TestProjectSpringcodeWins(t *testing.T) {
+	o, _ := srcEnv(t, ocFile, spFile)
+	writeFile(t, filepath.Join(o.ProjectDir, "opencode.json"), `{"model": "proj/oc"}`)
+	writeFile(t, filepath.Join(o.ProjectDir, "springcode.jsonc"), `{"model": "proj/sp", "sidebar": {"minWidth": 60}}`)
+	cfg, sp, err := LoadAll(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Model != "proj/sp" || sp.SidebarMinWidth != 60 {
+		t.Errorf("model %q minWidth %d", cfg.Model, sp.SidebarMinWidth)
+	}
+	if _, ok := cfg.Providers["oc"]; !ok {
+		t.Error("global providers lost in merge")
+	}
+}

@@ -1,0 +1,69 @@
+// Package permission decides whether a tool call is allowed, needs the
+// user's approval, or is denied.
+package permission
+
+const (
+	Allow = "allow"
+	Ask   = "ask"
+	Deny  = "deny"
+)
+
+// Rules maps an action to allow, ask or deny.
+type Rules struct {
+	byAction map[string]string
+}
+
+var defaults = map[string]string{
+	"read": Allow, "glob": Allow, "grep": Allow, "list": Allow,
+	"write": Ask, "edit": Ask, "shell": Ask,
+}
+
+// NewRules layers a config permission map over the defaults. The config key
+// "bash" is an alias for the shell action. As in opencode, the "edit" key
+// governs both edit and write; an explicit valid "write" key still wins.
+// Invalid values are ignored.
+func NewRules(cfg map[string]string) Rules {
+	by := make(map[string]string, len(defaults))
+	for k, v := range defaults {
+		by[k] = v
+	}
+	for k, v := range cfg {
+		if v != Allow && v != Ask && v != Deny {
+			continue
+		}
+		switch k {
+		case "bash":
+			k = "shell"
+		case "edit":
+			if w := cfg["write"]; w != Allow && w != Ask && w != Deny {
+				by["write"] = v
+			}
+		}
+		by[k] = v
+	}
+	return Rules{byAction: by}
+}
+
+// Decide returns "allow", "ask" or "deny" for an action. Unknown actions ask.
+func (r Rules) Decide(action, resource string) string {
+	if v, ok := r.byAction[action]; ok {
+		return v
+	}
+	return Ask
+}
+
+// Allow permanently allows an action for this Rules value (and any copy
+// sharing its map). Used for "always this session".
+func (r *Rules) Allow(action string) {
+	if r.byAction == nil {
+		r.byAction = map[string]string{}
+	}
+	r.byAction[action] = Allow
+	// write and edit share one permission, so "always" on either covers both.
+	switch action {
+	case "edit":
+		r.byAction["write"] = Allow
+	case "write":
+		r.byAction["edit"] = Allow
+	}
+}

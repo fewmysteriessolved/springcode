@@ -17,14 +17,18 @@ Read this first when resuming in a new session.
 
 | Task | State |
 |---|---|
-| 1 Config | not started |
-| 2 Provider | not started |
-| 3 Tokens | not started |
-| 4 Tools + permissions | not started |
-| 5 Snapshot | not started |
-| 6 Sessions | not started |
-| 7 Agent loop | not started |
-| 8 UI shell | not started |
-| 9 Sidebar + status bar | not started |
-| 10 Dialogs | not started |
-| 11 Binary + E2E + README | not started |
+| 1 Config | done (f8b41eb) |
+| 2 Provider | done (843a16c) |
+| 3 Tokens | done (92f8ba2) |
+| 4 Tools + permissions | done (03c81ef) |
+| 5 Snapshot | done (58fbed2) |
+| 6 Sessions | done (60e79eb) |
+| 7 Agent loop | done (8ec3045) |
+| 8 UI shell | done (f215734) |
+| 9 Sidebar + status bar | done (c6edf8d) |
+| 10 Dialogs | done (686d74b) |
+| 11 Binary + E2E + README | done (4bffcc7) |
+
+**Final review:** clean after one fix wave (6e82300). Next: sidebar logo (approved design in ledger; palette scope pending), then finish the branch.
+- Logo, session section, warm palette: done (bff2e9e)
+- springcode.jsonc + configSource: done (2b7db0c)

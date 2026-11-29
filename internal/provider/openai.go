@@ -1,0 +1,215 @@
+package provider
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+)
+
+type openAI struct {
+	baseURL, apiKey string
+	hc              *http.Client
+}
+
+// NewOpenAI returns a streaming OpenAI chat-completions client. A nil hc
+// means a client with no overall timeout; cancel streams through ctx.
+func NewOpenAI(baseURL, apiKey string, hc *http.Client) Provider {
+	if hc == nil {
+		hc = &http.Client{}
+	}
+	return &openAI{baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, hc: hc}
+}
+
+type wireToolCall struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Function struct {
+		Name      string `json:"name,omitempty"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+type wireMessage struct {
+	Role       string         `json:"role"`
+	Content    *string        `json:"content"`
+	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
+}
+
+func buildBody(req Request) ([]byte, error) {
+	msgs := make([]wireMessage, 0, len(req.Messages))
+	for _, m := range req.Messages {
+		wm := wireMessage{Role: string(m.Role), ToolCallID: m.ToolCallID}
+		if m.Content != "" || len(m.ToolCalls) == 0 {
+			c := m.Content
+			wm.Content = &c
+		}
+		for i, tc := range m.ToolCalls {
+			w := wireToolCall{Index: i, ID: tc.ID, Type: "function"}
+			w.Function.Name = tc.Name
+			w.Function.Arguments = tc.Args
+			wm.ToolCalls = append(wm.ToolCalls, w)
+		}
+		msgs = append(msgs, wm)
+	}
+	type fn struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters,omitempty"`
+	}
+	type tool struct {
+		Type     string `json:"type"`
+		Function fn     `json:"function"`
+	}
+	var tools []tool
+	for _, t := range req.Tools {
+		tools = append(tools, tool{"function", fn{t.Name, t.Description, t.Schema}})
+	}
+	return json.Marshal(struct {
+		Model         string          `json:"model"`
+		Messages      []wireMessage   `json:"messages"`
+		Tools         []tool          `json:"tools,omitempty"`
+		Stream        bool            `json:"stream"`
+		StreamOptions map[string]bool `json:"stream_options"`
+	}{req.Model, msgs, tools, true, map[string]bool{"include_usage": true}})
+}
+
+func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) {
+	body, err := buildBody(req)
+	if err != nil {
+		return nil, err
+	}
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	hr.Header.Set("Content-Type", "application/json")
+	hr.Header.Set("Accept", "text/event-stream")
+	if o.apiKey != "" {
+		hr.Header.Set("Authorization", "Bearer "+o.apiKey)
+	}
+	resp, err := o.hc.Do(hr)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, errors.New(OneLine(resp.StatusCode, b))
+	}
+	ch := make(chan Event, 16)
+	go func() {
+		defer close(ch)
+		defer resp.Body.Close()
+		send := func(e Event) bool {
+			select {
+			case ch <- e:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+		err := o.readStream(resp.Body, send)
+		if ctx.Err() != nil {
+			return
+		}
+		send(Event{Kind: Done, Err: err})
+	}()
+	return ch, nil
+}
+
+type chunk struct {
+	Choices []struct {
+		Delta struct {
+			Content   string         `json:"content"`
+			ToolCalls []wireToolCall `json:"tool_calls"`
+		} `json:"delta"`
+		FinishReason *string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+// readStream parses SSE lines, sending events (except the final Done). It
+// returns nil on a clean end and an error if the stream broke.
+func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	calls := map[int]*ToolCall{}
+	flush := func() bool {
+		idx := make([]int, 0, len(calls))
+		for i := range calls {
+			idx = append(idx, i)
+		}
+		sort.Ints(idx)
+		for _, i := range idx {
+			if !send(Event{Kind: ToolCallDone, Call: *calls[i]}) {
+				return false
+			}
+		}
+		calls = map[int]*ToolCall{}
+		return true
+	}
+	finished := false
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			flush()
+			return nil
+		}
+		var c chunk
+		if err := json.Unmarshal([]byte(data), &c); err != nil {
+			return fmt.Errorf("bad stream chunk: %w", err)
+		}
+		for _, ch := range c.Choices {
+			if ch.Delta.Content != "" && !send(Event{Kind: TextDelta, Text: ch.Delta.Content}) {
+				return nil
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				cur := calls[tc.Index]
+				if cur == nil {
+					cur = &ToolCall{}
+					calls[tc.Index] = cur
+				}
+				if tc.ID != "" {
+					cur.ID = tc.ID
+				}
+				if tc.Function.Name != "" {
+					cur.Name = tc.Function.Name
+				}
+				cur.Args += tc.Function.Arguments
+			}
+			if ch.FinishReason != nil && *ch.FinishReason != "" {
+				finished = true
+				if !flush() {
+					return nil
+				}
+			}
+		}
+		if c.Usage != nil && !send(Event{Kind: Usage, PromptTokens: c.Usage.PromptTokens, CompletionTokens: c.Usage.CompletionTokens}) {
+			return nil
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if !finished {
+		return errors.New("stream ended unexpectedly")
+	}
+	flush()
+	return nil
+}

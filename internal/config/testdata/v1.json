@@ -1,0 +1,16 @@
+{
+  "provider": {
+    "openrouter": {
+      "name": "OpenRouter",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": { "baseURL": "https://openrouter.ai/api/v1", "apiKey": "{env:OPENROUTER_API_KEY}" },
+      "models": {
+        "qwen/qwen3-coder": { "name": "Qwen3 Coder", "limit": { "context": 262144 } }
+      }
+    },
+    "claude": {
+      "npm": "@ai-sdk/anthropic",
+      "models": { "sonnet": { "id": "claude-sonnet-4" } }
+    }
+  }
+}

@@ -1,0 +1,354 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	"github.com/charmbracelet/bubbles/textarea"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/session"
+	"github.com/fewmysteriessolved/springcode/internal/snapshot"
+	"github.com/fewmysteriessolved/springcode/internal/tokens"
+)
+
+// Deps is everything the UI needs from the rest of the program.
+type Deps struct {
+	Agent  *agent.Agent
+	Config *config.Config
+	Spring config.Spring
+	// StartTracker takes the snapshot baseline. It runs off the UI loop; nil
+	// means no tracker. Messages wait until it has finished.
+	StartTracker func() (*snapshot.Tracker, error)
+	Store        session.Store
+	// Window is the configured context window; 0 means look it up async.
+	Window int
+	// Run starts one turn. When nil, Agent.Run is used. Tests fake it.
+	Run func(ctx context.Context, text string, out chan<- agent.Event)
+}
+
+// agentMsg carries one agent event into the Bubble Tea loop.
+type agentMsg struct{ ev agent.Event }
+
+type app struct {
+	deps  Deps
+	chat  chat
+	view  viewport.Model
+	input textarea.Model
+	spin  spinner.Model
+
+	width, height int
+	follow        bool // keep the viewport pinned to the bottom
+
+	running   bool
+	cancelled bool
+	cancel    context.CancelFunc
+	events    chan agent.Event
+
+	perm     *permDialog // open permission request
+	dlg      *listDialog // open model picker or session list
+	modelRef string      // human provider/model ref of the active model
+
+	usage    tokens.Breakdown
+	files    []snapshot.FileStat
+	filesErr error
+
+	filesBusy  bool // a Tracker.Stats command is in flight
+	filesDirty bool // another refresh was requested meanwhile
+
+	tracker      *snapshot.Tracker
+	trackerReady bool // StartTracker finished (or there is none)
+	queued       bool // a message is waiting for the tracker
+
+	// sessionTitle is copied from the agent's session on the UI goroutine
+	// (on load and on each agent event), never read from the session while a
+	// turn may be writing it.
+	sessionTitle string
+}
+
+// New returns the root model.
+func New(d Deps) tea.Model {
+	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot))
+	sp.Style = styleDim
+	ref := ""
+	if d.Config != nil {
+		ref = d.Config.Model
+	}
+	a := &app{
+		modelRef:     ref,
+		trackerReady: d.StartTracker == nil,
+		deps:         d,
+		view:         viewport.New(80, 20),
+		input:        newInput(),
+		spin:         sp,
+		follow:       true,
+		width:        80,
+		height:       24,
+	}
+	if d.StartTracker == nil {
+		a.filesErr = errNoTracker
+	}
+	a.showSession() // -c / -s start with an existing session
+	return a
+}
+
+func (a *app) Init() tea.Cmd {
+	cmds := []tea.Cmd{textarea.Blink}
+	if a.deps.StartTracker != nil {
+		start := a.deps.StartTracker
+		cmds = append(cmds, func() tea.Msg {
+			t, err := start()
+			return trackerMsg{tracker: t, err: err}
+		})
+	}
+	if a.deps.Window == 0 && a.deps.Config != nil {
+		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
+			cmds = append(cmds, windowCmd(a.modelRef, m, p))
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+// chatWidth is the width available to the chat column.
+func (a *app) chatWidth() int {
+	if a.sidebarVisible() {
+		return a.width - sidebarWidth
+	}
+	return a.width
+}
+
+// statusHeight is the rows the status bar takes.
+func (a *app) statusHeight() int {
+	if a.statusbarVisible() {
+		return 1
+	}
+	return 0
+}
+
+func (a *app) layout() {
+	w := a.chatWidth()
+	a.input.SetWidth(max(w-styleInputBox.GetHorizontalFrameSize(), 10))
+	inputH := inputHeight + styleInputBox.GetVerticalFrameSize()
+	a.view.Width = w
+	permH := 0
+	if p := a.permView(); p != "" {
+		permH = lipgloss.Height(p)
+	}
+	a.view.Height = max(a.height-inputH-a.statusHeight()-permH, 1)
+	a.refresh()
+}
+
+// refresh re-renders the transcript, staying at the bottom when following.
+func (a *app) refresh() {
+	a.chat.frame = a.spin.View()
+	a.view.SetContent(a.chat.View(a.chatWidth()))
+	if a.follow {
+		a.view.GotoBottom()
+	}
+}
+
+// mainView is the chat column: transcript above the input box.
+func (a *app) mainView() string {
+	parts := []string{a.view.View()}
+	if p := a.permView(); p != "" {
+		parts = append(parts, p)
+	}
+	parts = append(parts, styleInputBox.Render(a.input.View()))
+	return lipgloss.JoinVertical(lipgloss.Left, parts...)
+}
+
+func (a *app) View() string {
+	if v := a.dialogView(); v != "" {
+		return v
+	}
+	body := a.mainView()
+	if a.sidebarVisible() {
+		body = lipgloss.JoinHorizontal(lipgloss.Top, body, a.sidebarView(lipgloss.Height(body)))
+	}
+	if a.statusbarVisible() {
+		body = lipgloss.JoinVertical(lipgloss.Left, body, renderStatusbar(a.state(), a.width))
+	}
+	return body
+}
+
+func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch m := msg.(type) {
+	case tea.WindowSizeMsg:
+		a.width, a.height = m.Width, m.Height
+		a.layout()
+		return a, nil
+	case windowMsg:
+		if m.ref == a.modelRef {
+			a.deps.Window = m.n
+		}
+		return a, nil
+	case trackerMsg:
+		a.tracker, a.trackerReady = m.tracker, true
+		if m.err != nil {
+			a.filesErr = fmt.Errorf("modified files unavailable: %s", trackerReason(m.err))
+		}
+		cmds := []tea.Cmd{a.refreshFiles()}
+		if m.err != nil {
+			cmds = nil
+		}
+		if a.queued {
+			a.queued = false
+			_, c := a.submit()
+			cmds = append(cmds, c)
+		}
+		return a, tea.Batch(cmds...)
+	case filesMsg:
+		a.filesBusy = false
+		if m.err == nil {
+			a.files, a.filesErr = m.stats, nil
+		} // a failed Stats keeps the last good list
+		if a.filesDirty {
+			a.filesDirty = false
+			return a, a.refreshFiles()
+		}
+		return a, nil
+	case agentMsg:
+		return a.onAgent(m.ev)
+	case spinner.TickMsg:
+		if !a.running {
+			return a, nil
+		}
+		var cmd tea.Cmd
+		a.spin, cmd = a.spin.Update(m)
+		a.refresh()
+		return a, cmd
+	case tea.KeyMsg:
+		return a.onKey(m)
+	}
+	return a.updateInput(msg)
+}
+
+func (a *app) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
+	var cmd tea.Cmd
+	a.input, cmd = a.input.Update(msg)
+	return a, cmd
+}
+
+func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch {
+	case a.perm != nil:
+		return a.onPermissionKey(m)
+	case a.dlg != nil:
+		return a.onListKey(m)
+	}
+	switch m.String() {
+	case "esc":
+		if a.queued {
+			a.queued = false
+			a.note("send cancelled")
+			return a, nil
+		}
+	case "ctrl+c":
+		if a.queued {
+			a.queued = false
+			a.note("send cancelled")
+			return a, nil
+		}
+		if a.running && !a.cancelled {
+			a.cancelled = true
+			a.cancel()
+			return a, nil
+		}
+		if a.cancel != nil {
+			a.cancel()
+		}
+		return a, tea.Quit
+	case "ctrl+o":
+		a.openPicker()
+		return a, nil
+	case "ctrl+s":
+		a.openSessions()
+		return a, nil
+	case "pgup", "pgdown":
+		var cmd tea.Cmd
+		a.view, cmd = a.view.Update(m)
+		a.follow = a.view.AtBottom()
+		return a, cmd
+	case "enter":
+		return a.submit()
+	}
+	return a.updateInput(m)
+}
+
+func (a *app) submit() (tea.Model, tea.Cmd) {
+	text := strings.TrimSpace(a.input.Value())
+	if text == "" {
+		a.chat.ExpandDiffs()
+		a.refresh()
+		return a, nil
+	}
+	if a.running {
+		return a, nil
+	}
+	if !a.trackerReady {
+		// The baseline must be taken before the agent can edit anything.
+		if !a.queued {
+			a.queued = true
+			a.note("waiting for snapshot…")
+		}
+		return a, nil
+	}
+	a.input.Reset()
+	a.chat.AddUser(text)
+	a.follow = true
+	a.running, a.cancelled = true, false
+
+	ctx, cancel := context.WithCancel(context.Background())
+	a.cancel = cancel
+	a.events = make(chan agent.Event)
+	run := a.deps.Run
+	if run == nil {
+		run = a.deps.Agent.Run
+	}
+	out := a.events
+	go run(ctx, text, out)
+	a.refresh()
+	return a, tea.Batch(a.wait(out), a.spin.Tick)
+}
+
+// wait reads one event from the turn's channel.
+func (a *app) wait(out <-chan agent.Event) tea.Cmd {
+	return func() tea.Msg { return agentMsg{ev: <-out} }
+}
+
+func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
+	a.syncTitle()
+	switch e := ev.(type) {
+	case agent.PermissionEvent:
+		// The agent is blocked until the dialog is answered, so no wait is
+		// pending; answerPermission resumes reading events.
+		a.openPermission(e)
+		return a, nil
+	case agent.TurnDoneEvent:
+		a.chat.Apply(e)
+		a.running, a.cancelled = false, false
+		if a.cancel != nil {
+			a.cancel()
+			a.cancel = nil
+		}
+		a.refresh()
+		return a, a.refreshFiles()
+	case agent.UsageEvent:
+		a.usage = e.Breakdown
+		a.chat.Apply(ev)
+	case agent.ToolEndEvent:
+		a.chat.Apply(ev)
+		a.refresh()
+		return a, tea.Batch(a.wait(a.events), a.refreshFiles())
+	default:
+		a.chat.Apply(ev)
+	}
+	a.refresh()
+	return a, a.wait(a.events)
+}

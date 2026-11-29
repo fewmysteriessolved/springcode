@@ -1,0 +1,22 @@
+{
+  // owner's config shape (v2)
+  "model": "lmonster/unsloth-qwen3.8-27b",
+  "providers": {
+    "lmonster": {
+      "name": "LMonster",
+      "env": ["LMONSTER_API_KEY"],
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {
+        "baseURL": "https://lmonster.iawiki.org/v1",
+        "apiKey": "{env:LMONSTER_API_KEY}", /* resolved from env */
+      },
+      "models": {
+        "muse-glimmer": { "modelID": "meta/muse-glimmer" },
+        "unsloth-qwen3.8-27b": {
+          "modelID": "unsloth/qwen3.8-27b",
+          "limit": { "context": 32768 },
+        },
+      },
+    },
+  },
+}

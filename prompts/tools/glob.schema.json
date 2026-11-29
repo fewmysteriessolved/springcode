@@ -1,0 +1,1 @@
+{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern to match files against"},"path":{"type":"string","description":"Directory to search. Defaults to the current working directory."},"limit":{"type":"integer","minimum":1,"description":"Maximum number of matching files to return (default: 100)"}},"required":["pattern"]}

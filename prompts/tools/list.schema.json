@@ -1,0 +1,1 @@
+{"type":"object","properties":{"path":{"type":"string","description":"Directory to list. Defaults to the current working directory."}}}

@@ -1,0 +1,308 @@
+// Package session persists conversations as append-only JSONL files.
+//
+// File format: line 1 is {"meta":{...}}; every later line is {"msg":{...}}.
+package session
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fewmysteriessolved/springcode/internal/provider"
+)
+
+const maxTitleRunes = 60
+
+type Meta struct {
+	ID      string    `json:"id"`
+	Title   string    `json:"title"`
+	Dir     string    `json:"dir"`
+	Model   string    `json:"model"`
+	Created time.Time `json:"created"`
+	Updated time.Time `json:"updated"`
+}
+
+type Store struct{ Root string }
+
+type Session struct {
+	Meta     Meta
+	Messages []provider.Message
+
+	path string
+	mu   sync.Mutex
+}
+
+// On-disk records (provider types carry no JSON tags).
+type toolCallRec struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Args string `json:"args"`
+}
+
+type msgRec struct {
+	Role       provider.Role `json:"role"`
+	Content    string        `json:"content,omitempty"`
+	ToolCalls  []toolCallRec `json:"tool_calls,omitempty"`
+	ToolCallID string        `json:"tool_call_id,omitempty"`
+}
+
+type line struct {
+	Meta *Meta   `json:"meta,omitempty"`
+	Msg  *msgRec `json:"msg,omitempty"`
+}
+
+func toRec(m provider.Message) msgRec {
+	r := msgRec{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID}
+	for _, c := range m.ToolCalls {
+		r.ToolCalls = append(r.ToolCalls, toolCallRec{c.ID, c.Name, c.Args})
+	}
+	return r
+}
+
+func fromRec(r msgRec) provider.Message {
+	m := provider.Message{Role: r.Role, Content: r.Content, ToolCallID: r.ToolCallID}
+	for _, c := range r.ToolCalls {
+		m.ToolCalls = append(m.ToolCalls, provider.ToolCall{ID: c.ID, Name: c.Name, Args: c.Args})
+	}
+	return m
+}
+
+func (s Store) file(id string) string { return filepath.Join(s.Root, id+".jsonl") }
+
+func (s Store) New(dir, model string) (*Session, error) {
+	if err := os.MkdirAll(s.Root, 0o755); err != nil {
+		return nil, err
+	}
+	var rnd [2]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	meta := Meta{
+		ID:      now.Format("20060102-150405") + hex.EncodeToString(rnd[:]),
+		Dir:     dir,
+		Model:   model,
+		Created: now,
+		Updated: now,
+	}
+	b, err := metaLine(meta)
+	if err != nil {
+		return nil, err
+	}
+	p := s.file(meta.ID)
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	return &Session{Meta: meta, path: p}, nil
+}
+
+func metaLine(m Meta) ([]byte, error) {
+	b, err := json.Marshal(line{Meta: &m})
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+// Append writes one message line and fsyncs. It does not rewrite the file.
+func (x *Session) Append(m provider.Message) error {
+	b, err := json.Marshal(line{Msg: ptr(toRec(m))})
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	f, err := os.OpenFile(x.path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	x.Messages = append(x.Messages, m)
+	x.Meta.Updated = time.Now()
+	return nil
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// SetTitle truncates t to 60 runes and rewrites the meta line via temp+rename.
+func (x *Session) SetTitle(t string) error {
+	if r := []rune(t); len(r) > maxTitleRunes {
+		t = string(r[:maxTitleRunes])
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	data, err := os.ReadFile(x.path)
+	if err != nil {
+		return err
+	}
+	i := bytes.IndexByte(data, '\n')
+	if i < 0 {
+		return errors.New("session: missing meta line")
+	}
+	meta := x.Meta
+	meta.Title = t
+	meta.Updated = time.Now()
+	head, err := metaLine(meta)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(x.path), ".title-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(head); err == nil {
+		_, err = tmp.Write(data[i+1:])
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), x.path); err != nil {
+		return err
+	}
+	x.Meta = meta
+	return nil
+}
+
+func readMeta(r *bufio.Reader) (Meta, int, error) {
+	b, err := r.ReadBytes('\n')
+	if err != nil && (err != io.EOF || len(b) == 0) {
+		return Meta{}, 0, err
+	}
+	var l line
+	if err := json.Unmarshal(b, &l); err != nil {
+		return Meta{}, 0, err
+	}
+	if l.Meta == nil || l.Meta.ID == "" {
+		return Meta{}, 0, errors.New("session: bad meta line")
+	}
+	return *l.Meta, len(b), nil
+}
+
+// List returns sessions whose Dir matches, newest first. Only the first line
+// of each file is read; Updated comes from the file mtime.
+func (s Store) List(dir string) ([]Meta, error) {
+	ents, err := os.ReadDir(s.Root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []Meta
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		f, err := os.Open(filepath.Join(s.Root, e.Name()))
+		if err != nil {
+			continue
+		}
+		m, _, err := readMeta(bufio.NewReader(f))
+		var mt time.Time
+		if st, serr := f.Stat(); serr == nil {
+			mt = st.ModTime()
+		}
+		f.Close()
+		if err != nil || m.Dir != dir {
+			continue
+		}
+		if !mt.IsZero() {
+			m.Updated = mt
+		}
+		out = append(out, m)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
+	return out, nil
+}
+
+// Open loads a session. A torn (unparseable or unterminated) final line is
+// dropped and truncated from the file so later appends stay line-aligned.
+func (s Store) Open(id string) (*Session, error) {
+	p := s.file(id)
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	r := bufio.NewReader(f)
+	meta, good0, err := readMeta(r)
+	if err != nil {
+		return nil, err
+	}
+	x := &Session{Meta: meta, path: p}
+	if st, err := f.Stat(); err == nil {
+		x.Meta.Updated = st.ModTime()
+	}
+	good := int64(good0) // offset just past the last intact line
+	torn := false
+	for {
+		b, err := r.ReadBytes('\n')
+		if len(b) > 0 {
+			var l line
+			complete := b[len(b)-1] == '\n'
+			if jerr := json.Unmarshal(b, &l); jerr == nil && l.Msg != nil && complete {
+				x.Messages = append(x.Messages, fromRec(*l.Msg))
+				good += int64(len(b))
+			} else if !complete {
+				torn = true
+			} else {
+				good += int64(len(b)) // corrupt complete line mid-file: skip
+			}
+		}
+		if err != nil {
+			if err != io.EOF {
+				return nil, err
+			}
+			break
+		}
+	}
+	if torn {
+		if err := os.Truncate(p, good); err != nil {
+			return nil, err
+		}
+	}
+	return x, nil
+}
