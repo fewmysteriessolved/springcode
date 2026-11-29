@@ -451,14 +451,14 @@ func (a *app) cancelModelSubs() bool {
 	if a.deps.Runner == nil {
 		return false
 	}
-	any := false
+	found := false
 	for _, s := range a.subOrder {
-		any = any || (s.fromModel && !s.finished())
+		found = found || (s.fromModel && !s.finished())
 	}
-	if any {
+	if found {
 		a.deps.Runner.CancelFromModel()
 	}
-	return any
+	return found
 }
 
 // subsWorking reports whether a sub-agent is queued, waiting or running.
