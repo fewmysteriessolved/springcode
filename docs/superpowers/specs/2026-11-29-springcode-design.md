@@ -181,3 +181,67 @@ Each phase can be used on its own. The design covers all of them; planning start
 **Alternatives rejected:**
 - Hiding tool rows entirely, because you lose oversight.
 - Grouping edits too, because changes must stay visible.
+
+## Addendum (2026-11-29): agents and skills (owner approved)
+
+**Why:** use different models for different jobs. For example, `@muse` handles easy tasks while the main chat stays on qwen. Reusable instructions (skills) are loaded only when they are needed, so they cost almost no context.
+
+### Agents
+- **Sources, read in this order (later wins, same name replaces):**
+  1. `~/.config/opencode/agents/*.md`
+  2. `~/.config/springcode/agents/*.md`
+  3. `<project>/.opencode/agents/*.md`
+  4. the `agents` block (opencode's older `agent` block also works) in the active config files
+
+  `configSource` decides which of these are read, the same way it does for the config files.
+- **Fields, in front matter or the config block:**
+  - `description` (required for sub-agents)
+  - `mode`: `primary`, `subagent` or `all`. The default is `all`.
+  - `model`: `provider/model`. The default is the current model.
+  - `prompt`: the markdown body, or the `prompt` key. `{file:path}` is relative to the file.
+  - `tools`: a map of tool name to on/off
+  - `permission`: same syntax as the top-level `permission`
+  - `steps`: maximum tool rounds. The default is 25.
+  - `temperature`
+  - `disable`
+  - `hidden`: callable only by the model, not offered for `@`
+- **Primary agents:** Tab cycles BUILD → PLAN → each primary agent (mode `primary` or `all`, not hidden). The mode pill shows the name in capitals. A primary agent's model, prompt, tools and permissions apply to the main chat.
+- **Sub-agents** (mode `subagent` or `all`):
+  - **`@name <task>`** in the input runs that agent directly. The main model is not involved. Typing `@` opens a picker.
+  - **The `subagent` tool**, matching opencode: `{agent, description, prompt, sessionID?}`. The main model picks an agent by its description. `sessionID` sends a follow-up to an existing sub-agent.
+  - **Background by default** (as in opencode 2.3). The tool returns at once with `running`. When the sub-agent finishes, its final report reaches the parent as a user-role message `<background-result agent="…" id="…">report</background-result>`. If the parent is busy, it arrives at the next request. If the parent is idle, a new parent turn starts automatically, but only when the main model launched the sub-agent. For `@name` launches, the report is shown and goes into history for the next turn.
+  - **Fresh context:** each sub-agent has its own session file (`Meta.Parent` is set). Only the report enters the parent.
+  - **No nesting:** sub-agents never get the `subagent` tool.
+  - **Steps limit:** when `steps` tool rounds are used up, one final request without tools asks for the report.
+  - **Parallelism:** up to `subagents.maxParallel` (springcode setting, default 3) run at once. Extra ones wait as `queued`.
+  - **Permissions:** permission prompts from sub-agents use the same dialog, labelled `muse wants to …`. Grants are per agent.
+  - **Display:** in the chat, one collapsible row: `◆ muse · fix typo · 4 calls · 3.1k tok · 12s · done`. It expands to that sub-agent's transcript, using the same tidy rendering. The sidebar section `agents` lists each sub-agent with its model, state and tokens. The status item becomes the real running/total count.
+- **Models on LM Studio:**
+  - springcode never unloads a model.
+  - When a sub-agent's model is not loaded (`GET /api/v1/models`), it asks `load <model> on <provider>? y/n`.
+  - y loads it with `POST /api/v1/models/load`, in add mode. Meanwhile the agent waits as `waiting for model`.
+  - n fails that sub-agent with `model not loaded`.
+  - Providers that are not LM Studio skip this check.
+- **Tokens:** the `subagent` tool definition lists the available agents and is counted under tools. Each sub-agent's usage shows on its row and in the sidebar. A sub-agent's own context never counts towards the parent's.
+
+### Skills
+- **What a skill is:** a folder holding `SKILL.md`, with front matter `name` and `description` (both required) and a markdown body. Other files in the folder are resources.
+- **Sources, read in this order (later wins):**
+  1. `~/.config/opencode/skills/`
+  2. `~/.config/springcode/skills/`
+  3. `~/.claude/skills/`
+  4. `<project>/.opencode/skills/`
+  5. `<project>/.claude/skills/`
+  6. extra folders from `skills.paths`
+
+  `configSource` filters the opencode and springcode folders as it does for config. The `.claude` folders are read unless `skills.claude: false`.
+- **The `skill` tool:** `{name}` returns the body plus the relative paths of the skill's other files, which the model reads with `read`. The tool description lists every enabled skill as `- name: description`. Nothing else is sent until a skill is used.
+  - It is read-only: allowed without asking, and grouped in the chat.
+  - It is counted under `ToolsBy["skills"]`, shown as its own sub-row in the context breakdown.
+  - An agent can turn it off with `tools: {skill: false}`.
+- **`/skills`:** lists the skills with their source and description. Space disables or enables a skill, saved as `skills.disabled` in springcode.jsonc.
+
+### Rejected alternatives
+- **Blocking sub-agents:** simpler, but the main chat would freeze, and opencode 2.3 runs them in the background.
+- **Putting whole skills in the system prompt:** this wastes context, which is the exact bloat springcode exists to avoid.
+- **Allowing sub-agent nesting:** runaway cost, and hard to show.
