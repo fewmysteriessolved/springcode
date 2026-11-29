@@ -154,3 +154,37 @@ func TestLoadSpringOverrides(t *testing.T) {
 		t.Fatalf("got %+v", s)
 	}
 }
+
+func TestMCPFlatShape(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "opencode.json"), `{"mcp":{
+		"hexstrike-ai":{"type":"local","command":["hexstrike","--x"],"disabled":true},
+		"remote":{"type":"remote","url":"https://e.x/mcp","enabled":false},
+		"on":{"type":"local","command":["a"]}}}`)
+	cfg, err := Load(filepath.Join(dir, "none.json"), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := cfg.MCP["hexstrike-ai"]
+	if !h.Disabled || h.Type != "local" || len(h.Command) != 2 {
+		t.Fatalf("hexstrike: %+v", h)
+	}
+	if r := cfg.MCP["remote"]; !r.Disabled || r.URL != "https://e.x/mcp" {
+		t.Fatalf("remote: %+v", r)
+	}
+	if cfg.MCP["on"].Disabled {
+		t.Fatal("on should be enabled")
+	}
+}
+
+func TestPermissionBareString(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "opencode.json"), `{"permission":"allow"}`)
+	cfg, err := Load(filepath.Join(dir, "none.json"), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Permission["bash"] != "allow" || cfg.Permission["edit"] != "allow" || cfg.Permission["write"] != "allow" {
+		t.Fatalf("got %v", cfg.Permission)
+	}
+}

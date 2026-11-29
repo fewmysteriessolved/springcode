@@ -192,17 +192,17 @@ type rawMCP struct {
 	Cwd      string   `json:"cwd"`
 	URL      string   `json:"url"`
 	Disabled bool     `json:"disabled"`
+	Enabled  *bool    `json:"enabled"`
 }
 
 type rawConfig struct {
 	Model       string                 `json:"model"`
 	ProvidersV2 map[string]rawProvider `json:"providers"`
 	ProvidersV1 map[string]rawProvider `json:"provider"`
-	MCP         struct {
-		Servers map[string]rawMCP `json:"servers"`
-	} `json:"mcp"`
-	Permission map[string]any `json:"permission"`
-	Keybinds   map[string]any `json:"keybinds"`
+	// MCP is either {"servers": {name: server}} or flat {name: server}.
+	MCP        map[string]json.RawMessage `json:"mcp"`
+	Permission json.RawMessage            `json:"permission"`
+	Keybinds   map[string]any             `json:"keybinds"`
 }
 
 func normalize(tree map[string]any) (*Config, error) {
@@ -218,7 +218,7 @@ func normalize(tree map[string]any) (*Config, error) {
 		Model:      raw.Model,
 		Providers:  map[string]Provider{},
 		MCP:        map[string]MCPServer{},
-		Permission: stringValues(raw.Permission),
+		Permission: permissions(raw.Permission),
 		Keybinds:   stringValues(raw.Keybinds),
 	}
 	for _, src := range []map[string]rawProvider{raw.ProvidersV1, raw.ProvidersV2} {
@@ -226,10 +226,40 @@ func normalize(tree map[string]any) (*Config, error) {
 			cfg.Providers[id] = buildProvider(id, rp)
 		}
 	}
-	for name, s := range raw.MCP.Servers {
-		cfg.MCP[name] = MCPServer(s)
+	servers := map[string]json.RawMessage{}
+	for name, msg := range raw.MCP {
+		if name == "servers" {
+			var nested map[string]json.RawMessage
+			if json.Unmarshal(msg, &nested) == nil {
+				for n, m := range nested {
+					servers[n] = m
+				}
+				continue
+			}
+		}
+		servers[name] = msg
+	}
+	for name, msg := range servers {
+		var s rawMCP
+		if err := json.Unmarshal(msg, &s); err != nil {
+			return nil, fmt.Errorf("config: mcp %q: %w", name, err)
+		}
+		cfg.MCP[name] = MCPServer{Type: s.Type, Command: s.Command, Cwd: s.Cwd, URL: s.URL,
+			Disabled: s.Disabled || (s.Enabled != nil && !*s.Enabled)}
 	}
 	return cfg, nil
+}
+
+// permissions accepts an object (string values kept) or a bare string, which
+// applies to edit, bash and write.
+func permissions(msg json.RawMessage) map[string]string {
+	var s string
+	if json.Unmarshal(msg, &s) == nil && s != "" {
+		return map[string]string{"edit": s, "bash": s, "write": s}
+	}
+	var m map[string]any
+	_ = json.Unmarshal(msg, &m)
+	return stringValues(m)
 }
 
 func buildProvider(id string, rp rawProvider) Provider {
