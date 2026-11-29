@@ -22,6 +22,10 @@ type Config struct {
 	MCP        map[string]MCPServer
 	Permission map[string]string
 	Keybinds   map[string]string
+	// AgentBlocks holds the raw `agent` and `agents` blocks (name to agent
+	// object), one per config file in file order, the older `agent` block
+	// before `agents` within a file. internal/agents parses them.
+	AgentBlocks []map[string]json.RawMessage
 }
 
 type Provider struct {
@@ -118,7 +122,20 @@ func loadFiles(paths []string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	return normalize(merged)
+	cfg, err := normalize(merged)
+	if err != nil {
+		return nil, err
+	}
+	// Agents replace by name, so the files are kept apart rather than merged.
+	cfg.AgentBlocks = nil
+	for _, p := range paths {
+		tree, err := readTree(p)
+		if err != nil {
+			return nil, err
+		}
+		cfg.AgentBlocks = append(cfg.AgentBlocks, agentBlocks(tree)...)
+	}
+	return cfg, nil
 }
 
 var hujsonPos = regexp.MustCompile(`^hujson: line (\d+), column \d+: (.*)$`)
@@ -143,6 +160,7 @@ func readTree(path string) (map[string]any, error) {
 	}
 	tree = expandEnv(tree).(map[string]any)
 	resolveMCPPaths(tree, filepath.Dir(path))
+	resolveSkillPaths(tree, filepath.Dir(path))
 	return tree, nil
 }
 
@@ -297,6 +315,22 @@ func resolveMCPPaths(tree map[string]any, dir string) {
 }
 
 // expandHome replaces a leading "~" or "~/" with the home directory.
+// resolveSkillPaths makes the skills.paths one file defines absolute: ~ is
+// the home directory and a relative path is resolved against dir.
+func resolveSkillPaths(tree map[string]any, dir string) {
+	sk, _ := tree["skills"].(map[string]any)
+	ps, _ := sk["paths"].([]any)
+	for i, v := range ps {
+		if p, ok := v.(string); ok && p != "" {
+			p = expandHome(p)
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(dir, p)
+			}
+			ps[i] = p
+		}
+	}
+}
+
 func expandHome(p string) string {
 	if p != "~" && !strings.HasPrefix(p, "~/") {
 		return p
@@ -428,6 +462,28 @@ func normalize(tree map[string]any) (*Config, error) {
 			Environment: s.Environment, Headers: s.Headers, Disabled: disabled}
 	}
 	return cfg, nil
+}
+
+// agentBlocks returns the `agent` and `agents` blocks of one file's tree,
+// the older `agent` first so `agents` wins.
+func agentBlocks(tree map[string]any) []map[string]json.RawMessage {
+	var out []map[string]json.RawMessage
+	for _, key := range []string{"agent", "agents"} {
+		m, ok := tree[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		block := map[string]json.RawMessage{}
+		for name, v := range m {
+			if b, err := json.Marshal(v); err == nil {
+				block[name] = b
+			}
+		}
+		if len(block) > 0 {
+			out = append(out, block)
+		}
+	}
+	return out
 }
 
 // permissions accepts an object (string values kept) or a bare string, which

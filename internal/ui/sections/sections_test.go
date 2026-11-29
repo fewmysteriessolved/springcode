@@ -237,6 +237,33 @@ func TestContextSectionPerServer(t *testing.T) {
 	}
 }
 
+// The skill tool gets its own sub-row, with or without an MCP server.
+func TestContextSectionSkillsRow(t *testing.T) {
+	s := panel.State{
+		Window: 32768,
+		Breakdown: tokens.Breakdown{System: 1100, Tools: 1700, Chat: 100, Total: 2900,
+			ToolsBy: map[string]int{"builtin": 1400, "skills": 300}},
+	}
+	rows := strings.Split(view("context", s, 29), "\n")
+	want := [][2]string{{"system", "1.1k"}, {"tools", "1.7k"}, {"  builtin", "1.4k"}, {"  skills", "300"}, {"chat", "100"}}
+	if len(rows) != 2+len(want) {
+		t.Fatalf("want %d rows, got %d:\n%s", 2+len(want), len(rows), strings.Join(rows, "\n"))
+	}
+	for i, p := range want {
+		r := rows[2+i]
+		if !strings.HasPrefix(r, p[0]) || !strings.HasSuffix(r, p[1]) || ansi.StringWidth(r) != 29 {
+			t.Errorf("row %q: want %q left, %q right, width 29", r, p[0], p[1])
+		}
+	}
+	// With a server running too: builtin, skills, then the server.
+	s.Breakdown.ToolsBy["github"] = 1200
+	s.MCPs = []panel.MCPServer{{Name: "github", State: "running"}}
+	rows = strings.Split(view("context", s, 29), "\n")
+	if len(rows) != 8 || !strings.HasPrefix(rows[4], "  builtin") || !strings.HasPrefix(rows[5], "  skills") || !strings.HasPrefix(rows[6], "  github") {
+		t.Errorf("rows wrong:\n%s", strings.Join(rows, "\n"))
+	}
+}
+
 func TestModelSectionLast(t *testing.T) {
 	s := panel.State{ModelName: "m", ProviderName: "p"}
 	if out := view("model", s, 30); strings.Contains(out, "last:") {

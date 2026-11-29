@@ -1,0 +1,4 @@
+running (sessionID: ${ID})
+The sub-agent is working in the background. You will receive a <background-result agent="${AGENT}" id="${ID}"> message when it finishes.
+DO NOT sleep, poll, check on its progress, or duplicate its work. Work on non-overlapping tasks, or briefly tell the user what you launched and end your response.
+To send it a follow-up or change its instructions, call subagent again with this sessionID.

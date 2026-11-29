@@ -138,7 +138,7 @@ func TestLoadSpringDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(s.SidebarSections, ",") != "logo,session,model,context,files,mcp" || s.SidebarMinWidth != 100 || s.StatusbarHidden || !s.SidebarLogo {
+	if strings.Join(s.SidebarSections, ",") != "logo,session,model,context,files,agents,mcp" || s.SidebarMinWidth != 100 || s.StatusbarHidden || !s.SidebarLogo {
 		t.Fatalf("got %+v", s)
 	}
 	if got := strings.Join(s.StatusbarItems, ","); got != "mode,model,ctx,speed,files,agents,mcp" {

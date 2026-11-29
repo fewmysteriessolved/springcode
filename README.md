@@ -35,6 +35,8 @@ opencode's config files, so an existing opencode setup works unchanged.
 - [Keys](#keys)
 - [Command line](#command-line)
 - [Configuration](#configuration)
+- [Agents](#agents)
+- [Skills](#skills)
 - [Customising the sidebar](#customising-the-sidebar)
 - [Troubleshooting](#troubleshooting)
 - [What's next](#whats-next)
@@ -322,8 +324,9 @@ it. `up`/`down` move, `tab` completes, `enter` runs, `esc` closes the list.
 | `/model` (`/models`) | pick a model (`ctrl+o`) |
 | `/sessions` | open a session (`ctrl+s`) |
 | `/mcp` | manage the MCP servers (see below) |
+| `/skills` | turn skills on or off (see [Skills](#skills)) |
 | `/config` | change settings (see below) |
-| `/new` | start a new session |
+| `/new` | start a new session (refused while sub-agents run) |
 | `/plan` | switch to PLAN mode |
 | `/build` | switch to BUILD mode |
 | `/sidebar` | show or hide the sidebar for this run |
@@ -409,7 +412,8 @@ at once and are saved to `statusbar.items` in springcode's file, like `/config`.
 
 ## Modes
 
-`tab` switches between **BUILD** (orange pill) and **PLAN** (sienna pill).
+`tab` switches between **BUILD** (orange pill), **PLAN** (sienna pill) and then
+each of your [primary agents](#agents).
 BUILD is the default and has every tool. In PLAN the model gets no `edit` or
 `write` tool, `shell` and every MCP tool always ask for approval (even if
 allowed in your config or with "always"), and a one-line instruction asks
@@ -431,7 +435,8 @@ running, the new mode starts with your next message.
 | `ctrl+o` | pick a model |
 | `ctrl+s` | open a session |
 | `ctrl+p` | open the command menu |
-| `tab` | switch between BUILD and PLAN (completes a command while the `/` list is open) |
+| `tab` | switch between BUILD, PLAN and your primary agents (completes a command while the `/` list is open) |
+| `@` | at the start of the input, open the agent picker; `@name <task>` runs that agent |
 | `/` | at the start of the input, open the command list |
 | `y` / `a` / `n` / `esc` | approval box: yes / always this session / no / no |
 
@@ -447,7 +452,8 @@ spring --config-source springcode   # which config files to read (see below)
 ```
 
 `--print` prints the answer to stdout and one line per tool to stderr. It never
-asks for approval: anything that would ask is refused. The exit code is 0 when
+asks for approval: anything that would ask is refused. If the model started
+sub-agents, it waits for them and answers their reports before exiting. The exit code is 0 when
 it worked, 1 on a model or server error, and 2 on a config error, which names
 the file and line.
 
@@ -479,7 +485,7 @@ For a single run, use `spring --config-source both|opencode|springcode`.
 {
   "configSource": "both",
   "sidebar": {
-    "sections": ["logo", "session", "model", "context", "files", "mcp"], // which, and in what order
+    "sections": ["logo", "session", "model", "context", "files", "agents", "mcp"], // which, and in what order
     "logo": true,                                                        // false hides the logo
     "minWidth": 100                                                      // hide the sidebar below this width
   },
@@ -553,6 +559,155 @@ before the first request, and MCP tools that would ask are refused like
 everything else — allow them in `permission` to use them there. Remote
 servers use streamable HTTP only (no SSE fallback).
 
+## Agents
+
+An agent is a model plus its own instructions. Use them to hand easy jobs to a
+small model while your main chat stays on a big one. springcode reads opencode's
+agent files, so existing ones work.
+
+| Folder | Read when |
+| --- | --- |
+| `~/.config/opencode/agents/*.md` | `configSource` is `both` or `opencode` |
+| `~/.config/springcode/agents/*.md` | `configSource` is `both` or `springcode` |
+| `<project>/.opencode/agents/*.md` | `configSource` is `both` or `opencode` |
+| the `agents` block in a config file | with that file (opencode's older `agent` block works too) |
+
+Later ones win when two share a name; the file name is the agent's name.
+A file that can't be read is skipped and the reason is shown when springcode
+starts.
+
+`~/.config/springcode/agents/muse.md`:
+
+```markdown
+---
+description: Quick, easy tasks: renames, small edits, simple questions
+mode: subagent
+model: lmonster/muse-glimmer
+steps: 10
+tools:
+  shell: false
+---
+You are Muse. Do the task you are given, briefly. Finish with a short report
+of what you did.
+```
+
+The body is the agent's prompt. The fields:
+
+| Field | Meaning |
+| --- | --- |
+| `description` | what the agent is for. The main model picks sub-agents by it. **An agent without one is not offered as a sub-agent.** |
+| `mode` | `primary`, `subagent` or `all` (the default) |
+| `model` | `provider/model`. Default: the model you are using right now |
+| `prompt` | the instructions, if not in the body. `{file:path}` reads a file next to the agent file |
+| `tools` | tool name to `true`/`false`; `{ "skill": false }` hides the skill tool |
+| `permission` | same syntax as the top-level `permission` |
+| `steps` | most tool rounds per run (default 25). Then it is asked for its report |
+| `temperature` | accepted but **not used yet** |
+| `disable` | `true` turns the agent off |
+| `hidden` | the model can call it, but it isn't offered for `@` |
+
+### Running a sub-agent
+
+- **`@name <task>`** in the input runs that agent directly; the main model is
+  not involved. Typing `@` opens a picker.
+- **The model starts one itself.** When there is at least one sub-agent, the
+  main model gets a `subagent` tool whose description lists the agents. It
+  returns at once, and the sub-agent works in the background in its own session
+  with fresh context. When it finishes, its final report reaches the main model
+  as a `<background-result agent="muse" id="…">…</background-result>` message.
+  If the main model is busy it arrives with the next request; if it is idle, a
+  new turn starts on its own. Reports from `@` launches are shown and added to
+  the history, but do not start a turn. The model can send a follow-up to a
+  sub-agent by passing its `sessionID`.
+- Sub-agents cannot start sub-agents, and use the normal built-in tools minus
+  what their `tools` turn off, even while a primary agent is selected.
+- At most `subagents.maxParallel` run at once (default 3); the rest show as
+  `queued`:
+
+```jsonc
+{ "subagents": { "maxParallel": 2 } }
+```
+
+In the chat a sub-agent is one row, `◆ muse · fix typo · 4 calls · 3.1k tok · 12s · done`,
+that opens to its transcript. The sidebar's **Agents** section lists each one
+with its model, state and tokens, and the bottom bar's `agents` item counts
+running over total. When a sub-agent asks to edit, write or run something, the
+usual approval box appears, labelled `muse wants to …`; grants are per agent.
+Prompts that arrive while you are typing wait until the input is empty and idle
+for half a second, so a typed letter can't answer them. **esc** cancels the
+sub-agents the model started.
+
+### Primary agents
+
+An agent with mode `primary` or `all` (and not `hidden`) joins the **tab**
+cycle after BUILD and PLAN, with its name in capitals in the mode pill. While it
+is selected, its model, prompt, tools and permissions apply to the main chat.
+Agents named `build` or `plan` are left out, since those are the built-in modes.
+Its `steps` and `temperature` are not applied yet.
+
+### Models on LM Studio
+
+If a sub-agent's model is on an LM Studio server and isn't loaded, springcode
+asks `load <model> on <provider>? y/n`. **y** loads it (next to what is
+already loaded) while the agent waits; **n** fails that sub-agent with
+`model not loaded`. springcode never unloads a model. Other providers are not
+checked. In `--print` mode nobody can answer, so the model stays unloaded.
+
+While sub-agents run, `/new` and opening another session are refused, so no
+report is lost. In `--print` mode springcode waits for the sub-agents and
+answers their reports before it exits.
+
+## Skills
+
+A skill is a set of instructions the model loads only when it needs them, so
+unused skills cost almost no context. It is a folder with a `SKILL.md`:
+
+`~/.config/springcode/skills/release-notes/SKILL.md`:
+
+```markdown
+---
+name: release-notes
+description: Write release notes from the git log in our house style
+---
+1. Run `git log --oneline <last-tag>..HEAD`.
+2. Group the changes under Added, Fixed and Changed.
+3. Follow the tone in `style.md` next to this file.
+```
+
+`name` and `description` are both required. Other files in the folder are
+resources; the model reads them with `read` when the skill points at them.
+
+| Folder | Read when |
+| --- | --- |
+| `~/.config/opencode/skills/` | `configSource` is `both` or `opencode` |
+| `~/.config/springcode/skills/` | `configSource` is `both` or `springcode` |
+| `~/.claude/skills/` | unless `skills.claude` is `false` |
+| `<project>/.opencode/skills/` | `configSource` is `both` or `opencode` |
+| `<project>/.claude/skills/` | unless `skills.claude` is `false` |
+| folders in `skills.paths` | always |
+
+Each folder holds one level of skill folders (`<folder>/<name>/SKILL.md`); deeper
+nesting is not searched. Later ones win by name.
+
+The model gets a `skill` tool whose description lists each skill as
+`- name: description`; calling it with a name returns the body and the list of
+the folder's other files. It only reads, so it never asks for approval, in PLAN
+too. Its cost shows as its own `skills` row under **tools** in the sidebar's
+context breakdown, next to `builtin` and any MCP servers.
+
+`/skills` lists the skills with their source and description. **space** turns
+the selected one off or on, saved at once as `skills.disabled`:
+
+```jsonc
+{
+  "skills": {
+    "paths": ["~/team-skills"],      // extra folders to read
+    "claude": true,                  // false: ignore the .claude folders
+    "disabled": ["release-notes"]    // skills to hide from the model
+  }
+}
+```
+
 ## Customising the sidebar
 
 Every sidebar section is one small Go file in `internal/ui/sections`. To add your
@@ -599,12 +754,11 @@ change every token springcode sends.
 
 ## What's next
 
-springcode is built in phases. Phase 1, the core you're reading about, is done.
+springcode is built in phases. Phase 1, the core, and agents and skills are done.
 Coming up:
 
-1. **Agents:** your opencode `agents/*.md` files, `@muse <task>` to hand a task
-   to another model while your main chat stays on qwen, sub-agents running in
-   the background, and build/plan modes.
+1. **Finishing agents:** apply `temperature` and `steps` to primary agents,
+   and let skills sit in nested folders.
 2. **The rest of opencode:** context compaction, undo, custom commands,
    `AGENTS.md`, webfetch, todo, themes and keybinds, LSP and Code Mode.
 3. **Benchmark:** springcode vs opencode on the same model and task (startup,

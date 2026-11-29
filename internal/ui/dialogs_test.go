@@ -317,3 +317,17 @@ func TestPermissionPreviewCapAt20Lines(t *testing.T) {
 		t.Errorf("cap wrong:\n%s", v)
 	}
 }
+
+// A stored sub-agent result is not shown as something the user typed.
+func TestResumedBackgroundResultRow(t *testing.T) {
+	items := itemsFromMessages([]provider.Message{
+		{Role: provider.User, Content: "fix it"},
+		{Role: provider.User, Content: `<background-result agent="muse" id="s1">done: renamed</background-result>`},
+	})
+	if len(items) != 2 || items[0].kind != itemUser {
+		t.Fatalf("items = %+v", items)
+	}
+	if it := items[1]; it.kind != itemNote || it.text != "◆ muse result" {
+		t.Errorf("result row = %+v", it)
+	}
+}

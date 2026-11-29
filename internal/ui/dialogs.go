@@ -5,6 +5,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
@@ -20,8 +21,77 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
 
-// permDialog is the open permission request.
-type permDialog struct{ ev agent.PermissionEvent }
+// permDialog is one permission request or load prompt. Requests from the
+// main agent, sub-agents and model loads share one queue and show one at a
+// time, oldest first.
+type permDialog struct {
+	ev         agent.PermissionEvent
+	sub, agent string   // sub-agent ID and name; "" for the main agent
+	load       *LoadAsk // set for a load prompt
+	// armed is false while the user is still typing: keys go to the input
+	// until it is empty and armDelay has passed since the last key.
+	armed bool
+}
+
+// armDelay is how long the input must rest before a prompt takes keys.
+const armDelay = 500 * time.Millisecond
+
+// armMsg re-checks whether the open prompt can be armed.
+type armMsg struct{ seq int }
+
+// typingIdle reports whether the user is not typing: the input is empty
+// and armDelay has passed since the last key.
+func (a *app) typingIdle() bool {
+	return a.input.Value() == "" && (a.lastKey.IsZero() || a.now().Sub(a.lastKey) >= armDelay)
+}
+
+// armTimer starts the arming check for an unarmed prompt, unless one is
+// pending.
+func (a *app) armTimer() tea.Cmd {
+	if a.perm == nil || a.perm.armed || a.armTicking {
+		return nil
+	}
+	a.armTicking = true
+	a.armSeq++
+	seq := a.armSeq
+	return tea.Tick(armDelay, func(time.Time) tea.Msg { return armMsg{seq: seq} })
+}
+
+// onArm arms the open prompt once the user has stopped typing; otherwise
+// Update schedules the next check.
+func (a *app) onArm(m armMsg) {
+	if m.seq != a.armSeq {
+		return
+	}
+	a.armTicking = false
+	if a.perm != nil && !a.perm.armed && a.typingIdle() {
+		a.perm.armed = true
+		a.layout()
+	}
+}
+
+// stale reports whether nobody waits for the answer any more: its
+// sub-agent stopped, or the load prompt's sub-agent ended.
+func (a *app) stale(p *permDialog) bool {
+	if p.load != nil {
+		return p.load.Ctx != nil && p.load.Ctx.Err() != nil
+	}
+	if p.sub == "" {
+		return false
+	}
+	it, ok := a.subs[p.sub]
+	return ok && it.sub.finished()
+}
+
+// deny answers p with no, unless it is the main agent's (its answer
+// resumes the event loop, see answerPermission).
+func (p *permDialog) deny() {
+	if p.load != nil {
+		p.load.Reply <- false
+	} else {
+		p.ev.Reply <- false
+	}
+}
 
 // dialogKind says which list a listDialog shows.
 type dialogKind int
@@ -122,6 +192,8 @@ func (a *app) dialogView() string {
 		box = a.mcpViewBox()
 	case a.cfgv != nil:
 		box = a.configViewBox()
+	case a.skv != nil:
+		box = a.skillsViewBox()
 	case a.menu != nil:
 		box = a.menuView()
 	default:
@@ -132,6 +204,8 @@ func (a *app) dialogView() string {
 
 const previewMaxLines = 20
 
+const unarmedLine = "(finish typing — answer when the input is empty)"
+
 // permView renders the permission request as a box that sits above the input,
 // so the conversation stays visible. It shows the action, the resource and,
 // when the tool supplied one, a preview of the change capped at 20 lines.
@@ -141,7 +215,18 @@ func (a *app) permView() string {
 	}
 	e := a.perm.ev
 	inner := max(a.chatWidth()-stylePermBox.GetHorizontalFrameSize(), 10)
-	rows := []string{truncate(fmt.Sprintf("Allow %s: %s?", e.Action, e.Resource), inner)}
+	if l := a.perm.load; l != nil {
+		rows := []string{truncate(fmt.Sprintf("load %s on %s? y/n", l.Model, l.Provider), inner), "", "[y] yes  [n] no"}
+		if !a.perm.armed {
+			rows = append(rows, styleDim.Render(unarmedLine))
+		}
+		return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
+	}
+	title := fmt.Sprintf("Allow %s: %s?", e.Action, e.Resource)
+	if a.perm.sub != "" {
+		title = fmt.Sprintf("%s wants to %s %s", a.perm.agent, e.Action, e.Resource)
+	}
+	rows := []string{truncate(title, inner)}
 	if e.Preview != "" {
 		lines := splitLines(strings.TrimRight(e.Preview, "\n"))
 		// At most 20 lines, fewer on a short terminal so the box fits and a
@@ -161,6 +246,9 @@ func (a *app) permView() string {
 		}
 	}
 	rows = append(rows, "", "[y] yes  [a] always this session  [n] no")
+	if !a.perm.armed {
+		rows = append(rows, styleDim.Render(unarmedLine))
+	}
 	return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
 }
 
@@ -172,25 +260,120 @@ var stylePermBox = lipgloss.NewStyle().
 	BorderForeground(colBorder).
 	Padding(0, 1)
 
-// openPermission shows the permission box for ev and makes room for it.
-func (a *app) openPermission(ev agent.PermissionEvent) {
-	// The agent is waiting: close anything else that would hide the box.
-	a.menu, a.mcpv, a.cfgv = nil, nil, nil
-	a.slashOff = a.input.Value()
+// openPermission queues the main agent's request.
+func (a *app) openPermission(ev agent.PermissionEvent) { a.queuePerm(&permDialog{ev: ev}) }
+
+// queuePerm shows p, or queues it behind the request that shows.
+func (a *app) queuePerm(p *permDialog) {
+	if a.perm != nil {
+		a.permQ = append(a.permQ, p)
+		return
+	}
+	a.showPerm(p)
+}
+
+// showPerm shows p and makes room for it.
+func (a *app) showPerm(p *permDialog) {
+	// Someone is waiting: close anything else that would hide the box.
+	a.menu, a.mcpv, a.cfgv, a.skv = nil, nil, nil, nil
+	a.slashOff, a.atOff = a.input.Value(), a.input.Value()
 	a.exitArmed = false
-	a.perm = &permDialog{ev: ev}
+	p.armed = a.typingIdle()
+	a.perm = p
 	a.layout()
 }
 
-// answerPermission replies to the open request and resumes the turn.
-func (a *app) answerPermission(allow, always bool) tea.Cmd {
-	e := a.perm.ev
+// nextPerm shows the oldest queued request that is not stale; stale ones
+// are answered no.
+func (a *app) nextPerm() {
 	a.perm = nil
-	if always && a.deps.Agent != nil {
-		a.deps.Agent.Rules.Allow(e.Action)
+	for len(a.permQ) > 0 {
+		p := a.permQ[0]
+		a.permQ = a.permQ[1:]
+		if a.stale(p) {
+			p.deny()
+			continue
+		}
+		a.showPerm(p)
+		return
 	}
-	e.Reply <- allow
 	a.layout()
+}
+
+// dropStale answers no to every request whose sub-agent stopped, the one
+// showing included.
+func (a *app) dropStale() {
+	kept := a.permQ[:0]
+	for _, p := range a.permQ {
+		if a.stale(p) {
+			p.deny()
+		} else {
+			kept = append(kept, p)
+		}
+	}
+	a.permQ = kept
+	if a.perm != nil && a.stale(a.perm) {
+		a.perm.deny()
+		a.nextPerm()
+	}
+}
+
+// parentPermPending reports whether a main-agent request shows or waits
+// in the queue.
+func (a *app) parentPermPending() bool {
+	isParent := func(p *permDialog) bool { return p != nil && p.sub == "" && p.load == nil }
+	if isParent(a.perm) {
+		return true
+	}
+	for _, p := range a.permQ {
+		if isParent(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropParentPerms answers no to main-agent requests left when its turn
+// ended; nobody waits for them.
+func (a *app) dropParentPerms() {
+	kept := a.permQ[:0]
+	for _, p := range a.permQ {
+		if p.sub == "" && p.load == nil {
+			p.deny()
+		} else {
+			kept = append(kept, p)
+		}
+	}
+	a.permQ = kept
+	if p := a.perm; p != nil && p.sub == "" && p.load == nil {
+		p.deny()
+		a.nextPerm()
+	}
+}
+
+// answerPermission replies to the open request and shows the next one. An
+// answer to the main agent resumes reading its events.
+func (a *app) answerPermission(allow, always bool) tea.Cmd {
+	p := a.perm
+	e := p.ev
+	switch {
+	case p.load != nil:
+		p.load.Reply <- allow
+	case p.sub != "":
+		if always && a.deps.Runner != nil {
+			a.deps.Runner.Allow(p.sub, e.Action)
+		}
+		e.Reply <- allow
+	default:
+		if always && a.deps.Agent != nil {
+			a.deps.Agent.Rules.Allow(e.Action)
+		}
+		e.Reply <- allow
+	}
+	a.nextPerm()
+	if p.sub != "" || p.load != nil {
+		return nil
+	}
 	return a.wait(a.events)
 }
 
@@ -199,13 +382,18 @@ func (a *app) onPermissionKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "y":
 		return a, a.answerPermission(true, false)
 	case "a":
+		if a.perm.load != nil {
+			return a, nil // a load prompt is y/n
+		}
 		return a, a.answerPermission(true, true)
 	case "n", "esc":
 		return a, a.answerPermission(false, false)
 	case "ctrl+c":
-		a.cancelled = true
-		if a.cancel != nil {
-			a.cancel()
+		if a.perm.sub == "" && a.perm.load == nil {
+			a.cancelled, a.stopped = true, true
+			if a.cancel != nil {
+				a.cancel()
+			}
 		}
 		return a, a.answerPermission(false, false)
 	}
@@ -252,7 +440,7 @@ func (a *app) openSessions() {
 		a.note("busy: wait for the turn to finish before resuming a session")
 		return
 	}
-	if a.deps.Agent == nil {
+	if a.deps.Agent == nil || a.subsBusy() {
 		return
 	}
 	metas, err := a.deps.Store.List(a.deps.Agent.Dir)
@@ -393,11 +581,15 @@ func windowCmd(ref string, m config.Model, p config.Provider) tea.Cmd {
 
 // resume loads a stored session into the agent and rebuilds the chat.
 func (a *app) resume(id string) {
+	if a.subsBusy() {
+		return
+	}
 	sess, err := a.deps.Store.Open(id)
 	if err != nil {
 		a.note("✗ " + err.Error())
 		return
 	}
+	a.leaveSession()
 	a.deps.Agent.Session = sess
 	a.showSession()
 	a.refresh()
@@ -447,6 +639,11 @@ func itemsFromMessages(msgs []provider.Message) []*item {
 	for _, m := range msgs {
 		switch m.Role {
 		case provider.User:
+			if name, ok := backgroundResult(m.Content); ok {
+				// A sub-agent's result handed to the model, not typed.
+				out = append(out, &item{kind: itemNote, text: "◆ " + name + " result"})
+				continue
+			}
 			out = append(out, &item{kind: itemUser, text: m.Content})
 		case provider.Assistant:
 			for _, c := range m.ToolCalls {
@@ -466,4 +663,15 @@ func itemsFromMessages(msgs []provider.Message) []*item {
 		}
 	}
 	return out
+}
+
+// backgroundResult reports whether a stored user message is a sub-agent's
+// <background-result>, and the agent's name.
+func backgroundResult(content string) (string, bool) {
+	const prefix = `<background-result agent="`
+	if !strings.HasPrefix(content, prefix) {
+		return "", false
+	}
+	name, _, ok := strings.Cut(content[len(prefix):], `"`)
+	return name, ok
 }

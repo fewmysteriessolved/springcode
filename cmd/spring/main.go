@@ -11,15 +11,19 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/lmstudio"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
+	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/internal/ui"
@@ -169,19 +173,55 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ag := &agent.Agent{
 		Provider: provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil),
 		Model:    model.ModelID,
-		Tools:    tool.NewRegistry(tool.Builtins()...),
 		Extra:    mgr.Tools,
 		Rules:    permission.NewRules(cfg.Permission),
 		Session:  sess,
 		Dir:      cwd,
 	}
 
+	// Agents and skills: a bad file is skipped with a note, never fatal.
+	var notes []string
+	defs, errs := agents.Load(agents.LoadOptions{
+		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
+		ProjectDir: cwd, Source: spring.ConfigSource, Blocks: cfg.AgentBlocks,
+	})
+	for _, e := range errs {
+		notes = append(notes, e.Error())
+	}
+	home, _ := os.UserHomeDir()
+	allSkills, errs := skills.Discover(skills.DiscoverOptions{
+		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
+		ProjectDir: cwd, Source: spring.ConfigSource, Home: home,
+		ExtraPaths: spring.SkillPaths, Claude: spring.SkillsClaude,
+	})
+	for _, e := range errs {
+		notes = append(notes, e.Error())
+	}
+
+	asks := make(chan ui.LoadAsk)
+	ask := ui.AskLoad(asks)
+	if printMode {
+		// No one can answer a load prompt: a model that is not loaded
+		// stays unloaded.
+		ask = func(context.Context, string, string) error { return ui.ErrNotLoaded }
+	}
+	runner := agent.NewRunner(agent.RunnerOptions{
+		Defs: defs, Parent: ag, Store: store, MaxParallel: spring.MaxParallel,
+		Resolve: resolver(cfg), Ensure: ensureModel(cfg, ask),
+	})
+	// Bounded like quitting from the UI: a tool that ignores its
+	// cancellation must not keep the process from exiting.
+	defer runner.CloseWithin(ui.QuitWait)
+	ag.Runner = runner
+	ag.Tools = tool.NewRegistry(parentTools(runner, enabledSkills(allSkills, spring.SkillsDisabled))...)
+
 	if printMode {
 		// Scripts must see the tools: wait for every server (each bounded
 		// by the connect timeout, all in parallel) before the request.
 		mgr.StartAll()
 		mgr.Wait()
-		return runPrint(ag, prompt, stdout, stderr)
+		go drainPrint(runner)
+		return runPrint(ag, runner, prompt, stdout, stderr)
 	}
 
 	// Snapshot and window lookup run inside the UI, after the first frame.
@@ -195,6 +235,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		StartTracker: func() (*snapshot.Tracker, error) { return snapshot.Start(cwd, data) },
 		Store:        store,
 		Window:       model.Context,
+		Runner:       runner,
+		Agents:       defs,
+		LoadAsks:     asks,
+		Skills:       allSkills,
+		Notes:        notes,
 	}
 	// Cell motion is enough: the chat viewport only needs wheel events.
 	if _, err := tea.NewProgram(ui.New(deps), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run(); err != nil {
@@ -204,9 +249,126 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+// parentTools are the main agent's tools: the builtins, the skill tool when
+// a skill is enabled, and the subagent tool when there is a sub-agent.
+func parentTools(r *agent.Runner, on []skills.Skill) []tool.Tool {
+	ts := tool.Builtins()
+	if len(on) > 0 {
+		ts = append(ts, skills.NewTool(on))
+	}
+	if len(r.SubDefs()) > 0 {
+		ts = append(ts, agent.NewSubagentTool(r))
+	}
+	return ts
+}
+
+// enabledSkills drops the skills named in skills.disabled.
+func enabledSkills(all []skills.Skill, disabled []string) []skills.Skill {
+	off := map[string]bool{}
+	for _, n := range disabled {
+		off[n] = true
+	}
+	var on []skills.Skill
+	for _, s := range all {
+		if !off[s.Name] {
+			on = append(on, s)
+		}
+	}
+	return on
+}
+
+// resolver turns a sub-agent's provider/model into a provider and model ID.
+func resolver(cfg *config.Config) func(string) (provider.Provider, string, error) {
+	return func(ref string) (provider.Provider, string, error) {
+		p, m, err := cfg.Resolve(ref)
+		if err != nil {
+			return nil, "", err
+		}
+		if !p.Supported {
+			return nil, "", fmt.Errorf("provider %q (%s) is not supported yet", p.ID, p.Package)
+		}
+		return provider.NewOpenAI(p.BaseURL, p.APIKey, nil), m.ModelID, nil
+	}
+}
+
+// ensureModel makes sure a sub-agent's model is loaded. Only LM Studio
+// providers are checked; a model that is not loaded is loaded after ask
+// says yes. A model is never unloaded. Checks of one model run one at a
+// time, so sub-agents starting together on it get one prompt and one
+// load: the others wait, then find it loaded (ruling A16).
+func ensureModel(cfg *config.Config, ask func(ctx context.Context, model, provider string) error) func(context.Context, string) error {
+	var mu sync.Mutex
+	locks := map[string]chan struct{}{} // per server and model; a token is the lock
+	return func(ctx context.Context, ref string) error {
+		p, m, err := cfg.Resolve(ref)
+		if err != nil {
+			return err
+		}
+		key := lmstudio.Root(p.BaseURL) + "\x00" + m.ModelID
+		mu.Lock()
+		lock, ok := locks[key]
+		if !ok {
+			lock = make(chan struct{}, 1)
+			locks[key] = lock
+		}
+		mu.Unlock()
+		select {
+		case lock <- struct{}{}:
+			defer func() { <-lock }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if !lmstudio.IsLMStudio(ctx, p.BaseURL, p.APIKey) {
+			return nil
+		}
+		loaded, err := lmstudio.Loaded(ctx, p.BaseURL, p.APIKey)
+		if err != nil {
+			return err
+		}
+		if loaded[m.ModelID] {
+			return nil
+		}
+		name := firstNonEmpty(p.Name, p.ID)
+		if err := ask(ctx, m.ModelID, name); err != nil {
+			return err
+		}
+		return lmstudio.Load(ctx, p.BaseURL, p.APIKey, m.ModelID)
+	}
+}
+
+// drainPrint reads the sub-agents' events in --print mode, where their
+// permission requests are denied like the main agent's.
+func drainPrint(r *agent.Runner) {
+	for e := range r.Events() {
+		if p, ok := e.Ev.(agent.PermissionEvent); ok {
+			p.Reply <- false
+		}
+	}
+}
+
 // runPrint runs one turn: answer text to stdout, one line per tool to
-// stderr, and every permission request denied.
-func runPrint(ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
+// stderr, and every permission request denied. When the turn started
+// sub-agents, it waits for them and answers their reports in further
+// turns, so the exit follows the last of them.
+func runPrint(ag *agent.Agent, r *agent.Runner, prompt string, stdout, stderr io.Writer) int {
+	for text := prompt; ; text = "" {
+		if code := printTurn(ag, text, stdout, stderr); code != exitOK {
+			return code
+		}
+		if r == nil {
+			return exitOK
+		}
+		if err := r.Wait(context.Background()); err != nil {
+			fmt.Fprintln(stderr, err)
+			return exitRuntime
+		}
+		if r.Pending() == 0 {
+			return exitOK
+		}
+	}
+}
+
+func printTurn(ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
 	out := make(chan agent.Event)
 	go ag.Run(context.Background(), prompt, out)
 	names := map[string]string{}

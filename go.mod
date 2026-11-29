@@ -12,6 +12,7 @@ require (
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/muesli/termenv v0.16.0
 	github.com/tailscale/hujson v0.0.0-20261128205455-cb690bbf4833
+	gopkg.in/yaml.v3 v3.0.1
 )
 
 require (

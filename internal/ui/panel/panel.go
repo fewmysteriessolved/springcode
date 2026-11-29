@@ -32,6 +32,14 @@ type MCPServer struct {
 	Tools  int
 }
 
+// SubAgent is one sub-agent of this session for the sidebar and status bar.
+type SubAgent struct {
+	Name   string
+	Model  string // provider/model it runs on
+	State  string // queued, waiting for model, running, done, failed: …, cancelled
+	Tokens int
+}
+
 // State is a snapshot of everything a section or status item may render.
 type State struct {
 	ProviderName, ModelName string
@@ -46,6 +54,7 @@ type State struct {
 	Dir                     string // working directory
 	Speed                   Speed
 	MCPs                    []MCPServer
+	Agents                  []SubAgent // in launch order
 }
 
 // Section is one block of the sidebar. View returns the body only; the

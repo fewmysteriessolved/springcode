@@ -98,3 +98,20 @@ func TestTornLastLine(t *testing.T) {
 		t.Fatalf("%+v %v", z, err)
 	}
 }
+
+func TestNewChildParentNotListed(t *testing.T) {
+	st := Store{Root: t.TempDir()}
+	p, _ := st.New("/a", "m")
+	c, err := st.NewChild("/a", "small", p.Meta.ID, "fix typo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, err := st.Open(c.Meta.ID)
+	if err != nil || y.Meta.Parent != p.Meta.ID || y.Meta.Title != "fix typo" || y.Meta.Model != "small" {
+		t.Fatalf("child meta = %+v, %v", y.Meta, err)
+	}
+	got, err := st.List("/a")
+	if err != nil || len(got) != 1 || got[0].ID != p.Meta.ID {
+		t.Fatalf("list = %+v, %v", got, err)
+	}
+}

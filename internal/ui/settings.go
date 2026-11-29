@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -14,7 +15,9 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/internal/ui/sections"
 )
 
@@ -60,7 +63,7 @@ type mcpView struct {
 const mcpEmpty = `no MCP servers configured — add them under "mcp" in springcode.jsonc`
 
 func (a *app) openMCP() {
-	a.cfgv, a.dlg, a.menu = nil, nil, nil
+	a.cfgv, a.dlg, a.menu, a.skv = nil, nil, nil, nil
 	a.mcpv = &mcpView{}
 }
 
@@ -353,13 +356,13 @@ type cfgRow struct {
 }
 
 func (a *app) openConfig() {
-	a.mcpv, a.dlg, a.menu = nil, nil, nil
+	a.mcpv, a.dlg, a.menu, a.skv = nil, nil, nil, nil
 	a.cfgv = &configView{}
 }
 
 var (
-	sectionToggles = []string{"session", "model", "context", "files", "mcp"}
-	sectionOrder   = []string{"logo", "session", "model", "context", "files", "mcp"}
+	sectionToggles = []string{"session", "model", "context", "files", "agents", "mcp"}
+	sectionOrder   = []string{"logo", "session", "model", "context", "files", "agents", "mcp"}
 	minWidths      = []int{80, 100, 120, 140}
 	sourceCycle    = []string{config.SourceBoth, config.SourceOpencode, config.SourceSpringcode}
 	ruleCycle      = []string{permission.Allow, permission.Ask, permission.Deny}
@@ -579,8 +582,8 @@ func (a *app) cycleRule(key string) tea.Cmd {
 			a.pendingRules = map[string]string{}
 		}
 		a.pendingRules[key] = next
-	} else if a.deps.Agent != nil {
-		a.deps.Agent.Rules.Set(key, next)
+	} else {
+		a.setRule(key, next)
 	}
 	if a.deps.Config != nil {
 		if a.deps.Config.Permission == nil {
@@ -611,10 +614,8 @@ func findWrite(v *hujson.Value) *hujson.Value { return config.FindPath(v, "permi
 
 // applyPendingRules hands rule changes made during a turn to the agent.
 func (a *app) applyPendingRules() {
-	if a.deps.Agent != nil {
-		for k, d := range a.pendingRules {
-			a.deps.Agent.Rules.Set(k, d)
-		}
+	for k, d := range a.pendingRules {
+		a.setRule(k, d)
 	}
 	a.pendingRules = nil
 }
@@ -651,4 +652,147 @@ func (a *app) configViewBox() string {
 	}
 	out = append(out, styleDim.Render("enter change · esc close"))
 	return styleDialog.Width(w + 6).Render(strings.Join(out, "\n"))
+}
+
+// ---- /skills ----
+
+// skillsView is the open /skills box.
+type skillsView struct {
+	sel int
+	msg string
+}
+
+const skillsEmpty = "no skills found — add a folder with a SKILL.md under .opencode/skills"
+
+func (a *app) openSkills() {
+	a.mcpv, a.cfgv, a.dlg, a.menu = nil, nil, nil, nil
+	a.skv = &skillsView{}
+}
+
+func (a *app) skillOff(name string) bool { return contains(a.deps.Spring.SkillsDisabled, name) }
+
+func (a *app) onSkillsKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	v := a.skv
+	n := len(a.deps.Skills)
+	switch m.String() {
+	case "esc", "q", "ctrl+c":
+		a.skv = nil
+	case "up":
+		if n > 0 {
+			v.sel = (v.sel + n - 1) % n
+		}
+	case "down":
+		if n > 0 {
+			v.sel = (v.sel + 1) % n
+		}
+	case " ", "enter":
+		if n > 0 {
+			a.toggleSkill(a.deps.Skills[max(min(v.sel, n-1), 0)].Name)
+		}
+	}
+	return a, nil
+}
+
+// toggleSkill turns a skill off or on and saves skills.disabled. The skill
+// tool changes from the next turn.
+func (a *app) toggleSkill(name string) {
+	var next []string
+	off := !a.skillOff(name)
+	for _, s := range a.deps.Spring.SkillsDisabled {
+		if s != name {
+			next = append(next, s)
+		}
+	}
+	if off {
+		next = append(next, name)
+	}
+	sort.Strings(next)
+	a.deps.Spring.SkillsDisabled = next
+	saved := append([]string{}, next...)
+	a.skv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, saved, "skills", "disabled") }))
+	if a.running {
+		a.skillsDirty = true
+		return
+	}
+	a.applySkills()
+}
+
+// applySkills rebuilds the skill tool from the enabled skills, between
+// turns. With none enabled the tool is left out.
+func (a *app) applySkills() {
+	a.skillsDirty = false
+	ag := a.deps.Agent
+	if ag == nil {
+		return
+	}
+	var on []skills.Skill
+	for _, s := range a.deps.Skills {
+		if !a.skillOff(s.Name) {
+			on = append(on, s)
+		}
+	}
+	replace := func(r *tool.Registry) *tool.Registry {
+		if r == nil {
+			return nil
+		}
+		var ts []tool.Tool
+		placed := false
+		for _, t := range r.List() {
+			if t.Name() != "skill" {
+				ts = append(ts, t)
+			} else if len(on) > 0 {
+				ts, placed = append(ts, skills.NewTool(on)), true
+			}
+		}
+		if !placed && len(on) > 0 {
+			ts = append(ts, skills.NewTool(on))
+		}
+		return tool.NewRegistry(ts...)
+	}
+	if d, ok := a.primary(a.applied); ok {
+		a.base.tools = replace(a.base.tools)
+		a.syncRunnerBase()
+		a.filterAgentTools(d)
+	} else {
+		ag.Tools = replace(ag.Tools)
+	}
+	a.usage = a.estimateUsage()
+}
+
+func (a *app) skillsViewBox() string {
+	v := a.skv
+	w, _ := a.dialogSize()
+	rows := []string{lipgloss.NewStyle().Foreground(colHighlight).Bold(true).Render("Skills"), ""}
+	list := a.deps.Skills
+	if len(list) == 0 {
+		rows = append(rows, styleDim.Render(skillsEmpty))
+	}
+	nameW := 4
+	for _, s := range list {
+		nameW = max(nameW, min(lipgloss.Width(s.Name), 20))
+	}
+	sel := max(min(v.sel, len(list)-1), 0)
+	for i, s := range list {
+		box := "[x]"
+		if a.skillOff(s.Name) {
+			box = "[ ]"
+		}
+		left := fmt.Sprintf("%s %-*s  %-14s  ", box, nameW, truncate(s.Name, nameW), truncate(s.Source, 14))
+		cursor := "  "
+		if i == sel {
+			cursor = lipgloss.NewStyle().Foreground(colAccent).Render("> ")
+			left = lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render(left)
+		}
+		descW := max(w-2-lipgloss.Width(left), 4)
+		rows = append(rows, cursor+left+styleDim.Render(truncate(oneLine(s.Description), descW)))
+	}
+	rows = append(rows, "")
+	if v.msg != "" {
+		rows = append(rows, truncate(v.msg, w))
+	}
+	if a.sessionOnly() {
+		rows = append(rows, styleDim.Render(sessionOnlyLine))
+	}
+	rows = append(rows, styleDim.Render("space on/off · esc close"))
+	return styleDialog.Width(w + 6).Render(strings.Join(rows, "\n"))
 }

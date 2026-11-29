@@ -13,9 +13,11 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/session"
+	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 )
@@ -39,6 +41,19 @@ type Deps struct {
 	Window int
 	// Run starts one turn. When nil, Agent.Run is used. Tests fake it.
 	Run func(ctx context.Context, text string, out chan<- agent.Event)
+	// Runner runs the main agent's sub-agents; nil means none. The UI reads
+	// its events for as long as it runs and closes it on quit.
+	Runner *agent.Runner
+	// Agents are the loaded agent definitions: primary ones join the Tab
+	// cycle.
+	Agents []agents.Def
+	// LoadAsks brings the load prompts of AskLoad; nil means none.
+	LoadAsks <-chan LoadAsk
+	// Skills are every discovered skill, disabled ones too; /skills turns
+	// them on and off.
+	Skills []skills.Skill
+	// Notes are shown in the chat at startup (skipped agent and skill files).
+	Notes []string
 }
 
 // agentMsg carries one agent event into the Bubble Tea loop.
@@ -59,7 +74,10 @@ type app struct {
 	cancel    context.CancelFunc
 	events    chan agent.Event
 
-	mode          string // modeBuild or modePlan
+	mode          string // modeBuild, modePlan or a primary agent's name
+	applied       string // the mode the agent was last set up for
+	base          baseAgent
+	agentRef      string // model ref a primary agent switched to; "" none
 	sidebarHidden bool   // /sidebar toggle, this run only
 	statusbarOff  bool   // /statusbar toggle, this run only
 	slashSel      int    // selected row of the slash list
@@ -68,9 +86,10 @@ type app struct {
 	exitArmed     bool // first idle ctrl+c pressed
 	exitSeq       int  // counts armings, so a stale timer is ignored
 
-	perm     *permDialog // open permission request
-	dlg      *listDialog // open model picker or session list
-	modelRef string      // human provider/model ref of the active model
+	perm     *permDialog   // open permission request or load prompt
+	permQ    []*permDialog // requests waiting behind it, oldest first
+	dlg      *listDialog   // open model picker or session list
+	modelRef string        // human provider/model ref of the active model
 
 	usage     tokens.Breakdown
 	speed     speed
@@ -92,6 +111,20 @@ type app struct {
 	cfgv         *configView       // open /config box
 	pickDefault  bool              // the model picker chooses the default model
 	pendingRules map[string]string // /config permission changes waiting for the turn to end
+	skv          *skillsView       // open /skills box
+	skillsDirty  bool              // a /skills change waits for the turn to end
+
+	subs        map[string]*item  // sub-agent rows by ID
+	subOrder    []*subAgent       // in launch order
+	subCalls    map[string]string // parent subagent tool call ID to its args
+	autoPending bool              // a model-launched result arrived while running
+	atOff       string            // input text for which esc closed the @ picker
+	atSel       int               // selected row of the @ picker
+	spinning    bool              // a spinner tick chain is running
+	stopped     bool              // the user stopped work: no auto-turn until the next message
+	lastKey     time.Time         // last key typed into the input; zero after a send
+	armTicking  bool              // an arming timer for an unarmed prompt is pending
+	armSeq      int               // counts arming timers, so a stale one is ignored
 
 	// sessionTitle is copied from the agent's session on the UI goroutine
 	// (on load and on each agent event), never read from the session while a
@@ -112,6 +145,7 @@ func New(d Deps) tea.Model {
 		trackerReady: d.StartTracker == nil,
 		deps:         d,
 		mode:         modeBuild,
+		applied:      modeBuild,
 		statusbarOff: d.Spring.StatusbarHidden,
 		view:         viewport.New(80, 20),
 		input:        newInput(),
@@ -126,6 +160,9 @@ func New(d Deps) tea.Model {
 		a.filesErr = errNoTracker
 	}
 	a.showSession() // -c / -s start with an existing session
+	for _, n := range d.Notes {
+		a.chat.items = append(a.chat.items, &item{kind: itemNote, text: n})
+	}
 	return a
 }
 
@@ -143,6 +180,7 @@ func (a *app) Init() tea.Cmd {
 		a.deps.MCP.StartAll()
 		cmds = append(cmds, a.waitMCP())
 	}
+	cmds = append(cmds, a.waitSub(), a.waitLoad())
 	if a.deps.Window == 0 && a.deps.Config != nil {
 		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
 			cmds = append(cmds, windowCmd(a.modelRef, m, p))
@@ -173,7 +211,7 @@ func (a *app) layout() {
 	inputH := inputHeight + styleInputBox.GetVerticalFrameSize()
 	a.view.Width = w
 	aboveH := 0
-	for _, p := range []string{a.permView(), a.slashView(), a.exitHint()} {
+	for _, p := range []string{a.permView(), a.slashView(), a.atView(), a.exitHint()} {
 		if p != "" {
 			aboveH += lipgloss.Height(p)
 		}
@@ -220,6 +258,9 @@ func (a *app) mainView() string {
 	if p := a.slashView(); p != "" {
 		parts = append(parts, p)
 	}
+	if p := a.atView(); p != "" {
+		parts = append(parts, p)
+	}
 	if p := a.exitHint(); p != "" {
 		parts = append(parts, p)
 	}
@@ -241,7 +282,18 @@ func (a *app) View() string {
 	return body
 }
 
+// Update handles one message. A prompt shown unarmed gets its arming timer
+// here, whichever message showed it.
 func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if m, ok := msg.(armMsg); ok {
+		a.onArm(m)
+		return a, a.armTimer()
+	}
+	_, cmd := a.update(msg)
+	return a, tea.Batch(cmd, a.armTimer())
+}
+
+func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
@@ -263,8 +315,15 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if a.queued {
 			a.queued = false
+			a.autoPending = false // the queued turn takes the results
 			_, c := a.submit()
 			cmds = append(cmds, c)
+		}
+		if a.autoPending && !a.running {
+			a.autoPending = false
+			if !a.stopped {
+				cmds = append(cmds, a.startTurn(""))
+			}
 		}
 		return a, tea.Batch(cmds...)
 	case filesMsg:
@@ -279,6 +338,11 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case agentMsg:
 		return a.onAgent(m.ev)
+	case subMsg:
+		return a.onSub(m.ev)
+	case loadMsg:
+		a.queuePerm(&permDialog{load: &m.ask})
+		return a, a.waitLoad()
 	case mcpMsg:
 		return a, a.onMCP(m)
 	case exitTimeoutMsg:
@@ -288,7 +352,8 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 	case spinner.TickMsg:
-		if !a.running {
+		if !a.running && !a.subsWorking() {
+			a.spinning = false
 			return a, nil
 		}
 		var cmd tea.Cmd
@@ -307,7 +372,7 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // the event itself; follow is dropped when it leaves the bottom so new output
 // does not yank the view back down, and restored once it reaches the bottom.
 func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.menu != nil {
+	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.menu != nil {
 		return a, nil // an open box owns the screen; the chat is not visible
 	}
 	var cmd tea.Cmd
@@ -337,7 +402,7 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		a.layout()
 	}
 	switch {
-	case a.perm != nil:
+	case a.perm != nil && a.perm.armed:
 		return a.onPermissionKey(m)
 	case a.dlg != nil:
 		return a.onListKey(m)
@@ -345,6 +410,8 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.onMCPViewKey(m)
 	case a.cfgv != nil:
 		return a.onConfigKey(m)
+	case a.skv != nil:
+		return a.onSkillsKey(m)
 	case a.menu != nil:
 		return a.onMenuKey(m)
 	}
@@ -353,10 +420,14 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, cmd
 		}
 	}
+	if defs, open := a.atMatches(); open && len(defs) > 0 {
+		if cmd, handled := a.onAtKey(m, defs); handled {
+			return a, cmd
+		}
+	}
 	switch key {
 	case "tab":
-		a.toggleMode()
-		return a, nil
+		return a, a.toggleMode()
 	case "ctrl+p":
 		a.menu = &cmdMenu{}
 		return a, nil
@@ -375,9 +446,7 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		// Esc interrupts the turn: thinking and tool processing stop at once.
 		if a.running && !a.cancelled {
-			a.cancelled = true
-			a.cancel()
-			return a, nil
+			return a, a.cancelTurn()
 		}
 		// When idle, esc first clears a selected chat row.
 		if a.chat.ClearCursor() {
@@ -389,6 +458,9 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.note("send cancelled")
 			return a, nil
 		}
+		if !a.running && a.cancelModelSubs() {
+			return a, nil
+		}
 	case "ctrl+c":
 		if a.queued {
 			a.queued = false
@@ -396,8 +468,9 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 		if a.running && !a.cancelled {
-			a.cancelled = true
-			a.cancel()
+			return a, a.cancelTurn()
+		}
+		if !a.running && !a.exitArmed && a.cancelModelSubs() {
 			return a, nil
 		}
 		if a.exitArmed {
@@ -423,11 +496,15 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.submit()
 	}
 	before := a.input.Value()
+	a.lastKey = a.now()
 	_, cmd := a.updateInput(m)
 	if v := a.input.Value(); v != before {
-		a.slashSel = 0
+		a.slashSel, a.atSel = 0, 0
 		if v != a.slashOff {
 			a.slashOff = ""
+		}
+		if v != a.atOff {
+			a.atOff = ""
 		}
 		a.layout()
 	}
@@ -454,7 +531,8 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 		a.layout()
 		return a, cmd
 	}
-	if a.running {
+	at := a.deps.Runner != nil && strings.HasPrefix(text, "@")
+	if a.running && !at {
 		return a, nil
 	}
 	if !a.trackerReady {
@@ -465,10 +543,26 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 	}
+	if at {
+		// The sub-agent's edits need the baseline too, so this waits above.
+		a.launchAt(text)
+		return a, a.startSpin()
+	}
 	a.input.Reset()
 	a.slashOff, a.slashSel = "", 0
-	a.applyMode()
-	a.chat.AddUser(text)
+	a.lastKey, a.stopped = time.Time{}, false // sent: typing is over, auto-turns may run again
+	return a, a.startTurn(text)
+}
+
+// startTurn runs one main-agent turn. An empty text adds no user message:
+// the turn answers the sub-agent results that are waiting (an auto-turn).
+func (a *app) startTurn(text string) tea.Cmd {
+	modeCmd := a.applyMode()
+	if text != "" {
+		a.chat.AddUser(text)
+	} else {
+		a.chat.startWaiting()
+	}
 	a.speed.begin(a.now())
 	a.follow = true
 	a.running, a.cancelled = true, false
@@ -483,7 +577,31 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 	out := a.events
 	go run(ctx, text, out)
 	a.layout()
-	return a, tea.Batch(a.wait(out), a.spin.Tick)
+	return tea.Batch(a.wait(out), a.startSpin(), modeCmd)
+}
+
+// startSpin starts the spinner's tick chain unless one runs; it ends by
+// itself once neither the turn nor a sub-agent is working.
+func (a *app) startSpin() tea.Cmd {
+	if a.spinning {
+		return nil
+	}
+	a.spinning = true
+	return a.spin.Tick
+}
+
+// cancelTurn stops the running main-agent turn. A main-agent prompt still
+// showing unarmed, or queued behind a sub-agent's, is answered no: its
+// answer is what resumes reading the turn's events, so without it the
+// turn's end would never be read. Sub-agent and load prompts stay.
+func (a *app) cancelTurn() tea.Cmd {
+	a.cancelled, a.stopped = true, true
+	a.cancel()
+	if !a.parentPermPending() {
+		return nil // a wait on the turn's events is pending
+	}
+	a.dropParentPerms()
+	return a.wait(a.events)
 }
 
 // wait reads one event from the turn's channel.
@@ -495,6 +613,12 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 	a.syncTitle()
 	switch e := ev.(type) {
 	case agent.PermissionEvent:
+		if a.cancelled {
+			// It raced the cancel: nobody will answer it, and a dialog
+			// would leave no wait for the turn's end.
+			e.Reply <- false // buffered
+			return a, a.wait(a.events)
+		}
 		// The agent is blocked until the dialog is answered, so no wait is
 		// pending; answerPermission resumes reading events.
 		a.openPermission(e)
@@ -502,15 +626,28 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 	case agent.TurnDoneEvent:
 		a.speed.active = false
 		a.chat.Apply(e)
+		auto := a.autoPending && !a.cancelled && !a.stopped && e.Err == nil
+		a.autoPending = false
+		a.subCalls = nil // a call cancelled before its end never gets a row
 		a.running, a.cancelled = false, false
 		if a.cancel != nil {
 			a.cancel()
 			a.cancel = nil
 		}
-		a.applyMode()
+		a.dropParentPerms()
+		modeCmd := a.applyMode()
 		a.applyPendingRules()
+		if a.skillsDirty {
+			a.applySkills()
+		}
 		a.refresh()
-		return a, a.refreshFiles()
+		cmds := []tea.Cmd{a.refreshFiles(), modeCmd}
+		if auto {
+			// A model-launched sub-agent finished during the turn after
+			// its last request: answer it now.
+			cmds = append(cmds, a.startTurn(""))
+		}
+		return a, tea.Batch(cmds...)
 	case agent.ReasoningEvent:
 		a.speed.delta(a.now(), len(e.Text), false)
 		a.chat.AddReasoning(e.Text)
@@ -525,6 +662,12 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 	case agent.ToolStartEvent:
 		a.speed.toolStart(a.now())
 		a.chat.Apply(ev)
+		if e.Name == "subagent" {
+			if a.subCalls == nil {
+				a.subCalls = map[string]string{}
+			}
+			a.subCalls[e.ID] = e.Args
+		}
 	case agent.UsageEvent:
 		a.usage = e.Breakdown
 		a.chat.Apply(ev)
@@ -533,6 +676,7 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		}
 	case agent.ToolEndEvent:
 		a.chat.Apply(ev)
+		a.mergeSubagentCall(e)
 		if !a.chat.toolRunning() {
 			a.speed.begin(a.now())
 		}

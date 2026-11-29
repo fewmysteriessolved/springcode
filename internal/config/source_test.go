@@ -175,3 +175,50 @@ func TestProjectSpringcodeWins(t *testing.T) {
 		t.Error("global providers lost in merge")
 	}
 }
+
+func TestAgentBlocksAndMaxParallel(t *testing.T) {
+	dir := t.TempDir()
+	proj := t.TempDir()
+	g := filepath.Join(dir, "opencode.jsonc")
+	sp := filepath.Join(dir, "springcode.jsonc")
+	writeFile(t, g, `{"agent": {"a": {"description": "old"}}}`)
+	writeFile(t, sp, `{"agents": {"b": {"description": "new"}}, "subagents": {"maxParallel": 5}}`)
+	cfg, spring, err := LoadAll(LoadOptions{OpencodeGlobal: g, SpringGlobal: sp, ProjectDir: proj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.AgentBlocks) != 2 || cfg.AgentBlocks[0]["a"] == nil || cfg.AgentBlocks[1]["b"] == nil {
+		t.Fatalf("blocks = %v", cfg.AgentBlocks)
+	}
+	if spring.MaxParallel != 5 {
+		t.Fatalf("maxParallel = %d", spring.MaxParallel)
+	}
+	_, def, err := LoadAll(LoadOptions{OpencodeGlobal: g, ProjectDir: proj, Source: "opencode"})
+	if err != nil || def.MaxParallel != 3 {
+		t.Fatalf("default maxParallel = %d, %v", def.MaxParallel, err)
+	}
+}
+
+func TestSkillsSettings(t *testing.T) {
+	dir := t.TempDir()
+	sp := filepath.Join(dir, "springcode.jsonc")
+	writeFile(t, sp, `{"skills": {"paths": ["/x"], "claude": false, "disabled": ["a"]}}`)
+	_, s, err := LoadAll(LoadOptions{SpringGlobal: sp, ProjectDir: t.TempDir()})
+	if err != nil || len(s.SkillPaths) != 1 || s.SkillsClaude || len(s.SkillsDisabled) != 1 {
+		t.Fatalf("%+v %v", s, err)
+	}
+	_, d, _ := LoadAll(LoadOptions{ProjectDir: t.TempDir()})
+	if !d.SkillsClaude {
+		t.Fatal("claude should default on")
+	}
+}
+
+func TestSkillPathsRelativeToConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	sp := filepath.Join(dir, "springcode.jsonc")
+	writeFile(t, sp, `{"skills": {"paths": ["my/skills", "/abs/s"]}}`)
+	_, s, err := LoadAll(LoadOptions{SpringGlobal: sp, ProjectDir: t.TempDir()})
+	if err != nil || len(s.SkillPaths) != 2 || s.SkillPaths[0] != filepath.Join(dir, "my/skills") || s.SkillPaths[1] != "/abs/s" {
+		t.Fatalf("%v %v", s.SkillPaths, err)
+	}
+}
