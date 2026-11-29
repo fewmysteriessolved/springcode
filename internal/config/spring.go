@@ -29,6 +29,7 @@ type Spring struct {
 	StatusbarHidden bool
 	StatusbarItems  []string // statusbar.items: which items show, left to right
 	ConfigSource    string
+	MaxParallel     int // subagents.maxParallel: sub-agents running at once
 }
 
 // DefaultSpringPath is $SPRINGCODE_CONFIG if set, else
@@ -51,6 +52,7 @@ func defaultSpring() Spring {
 		SidebarMinWidth: 100,
 		StatusbarItems:  []string{"mode", "model", "ctx", "speed", "files", "agents", "mcp"},
 		ConfigSource:    SourceBoth,
+		MaxParallel:     3,
 	}
 }
 
@@ -197,6 +199,9 @@ func springFromTree(tree map[string]any) (Spring, error) {
 			Hidden bool     `json:"hidden"`
 			Items  []string `json:"items"`
 		} `json:"statusbar"`
+		Subagents struct {
+			MaxParallel *int `json:"maxParallel"`
+		} `json:"subagents"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return s, fmt.Errorf("config: %s", strings.TrimPrefix(err.Error(), "json: "))
@@ -209,6 +214,9 @@ func springFromTree(tree map[string]any) (Spring, error) {
 	}
 	if raw.Sidebar.MinWidth != nil {
 		s.SidebarMinWidth = *raw.Sidebar.MinWidth
+	}
+	if p := raw.Subagents.MaxParallel; p != nil && *p > 0 {
+		s.MaxParallel = *p
 	}
 	s.StatusbarHidden = raw.Statusbar.Hidden
 	if raw.Statusbar.Items != nil {
