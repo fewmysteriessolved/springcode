@@ -1,0 +1,30 @@
+# springcode: where we are
+
+Read this first when resuming in a new session.
+
+- **Design (approved):** `docs/superpowers/specs/2026-11-29-springcode-design.md`
+- **Phase 1 plan:** `docs/superpowers/plans/2026-11-29-springcode-phase1-core.md`. Tasks are ticked `- [x]` as they finish.
+- **Execution method (chosen by the owner):** subagent-driven, using `superpowers:subagent-driven-development`. A fresh implementer works on each task, and a reviewer checks it before the next task starts.
+- **Reference:** read-only opencode clone at `~/Documents/visual_code/opencode-ref`.
+
+## How to resume
+
+1. Run `git log --oneline` to see which task commits exist.
+2. Open the plan. The first task without all its boxes ticked is the next one.
+3. Continue with `superpowers:subagent-driven-development` from that task.
+
+## Progress
+
+| Task | State |
+|---|---|
+| 1 Config | not started |
+| 2 Provider | not started |
+| 3 Tokens | not started |
+| 4 Tools + permissions | not started |
+| 5 Snapshot | not started |
+| 6 Sessions | not started |
+| 7 Agent loop | not started |
+| 8 UI shell | not started |
+| 9 Sidebar + status bar | not started |
+| 10 Dialogs | not started |
+| 11 Binary + E2E + README | not started |
