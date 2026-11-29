@@ -198,3 +198,17 @@ func TestAgentBlocksAndMaxParallel(t *testing.T) {
 		t.Fatalf("default maxParallel = %d, %v", def.MaxParallel, err)
 	}
 }
+
+func TestSkillsSettings(t *testing.T) {
+	dir := t.TempDir()
+	sp := filepath.Join(dir, "springcode.jsonc")
+	writeFile(t, sp, `{"skills": {"paths": ["/x"], "claude": false, "disabled": ["a"]}}`)
+	_, s, err := LoadAll(LoadOptions{SpringGlobal: sp, ProjectDir: t.TempDir()})
+	if err != nil || len(s.SkillPaths) != 1 || s.SkillsClaude || len(s.SkillsDisabled) != 1 {
+		t.Fatalf("%+v %v", s, err)
+	}
+	_, d, _ := LoadAll(LoadOptions{ProjectDir: t.TempDir()})
+	if !d.SkillsClaude {
+		t.Fatal("claude should default on")
+	}
+}

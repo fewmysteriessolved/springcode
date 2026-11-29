@@ -29,7 +29,10 @@ type Spring struct {
 	StatusbarHidden bool
 	StatusbarItems  []string // statusbar.items: which items show, left to right
 	ConfigSource    string
-	MaxParallel     int // subagents.maxParallel: sub-agents running at once
+	MaxParallel     int      // subagents.maxParallel: sub-agents running at once
+	SkillPaths      []string // skills.paths: extra skill folders
+	SkillsClaude    bool     // skills.claude: read the .claude/skills folders
+	SkillsDisabled  []string // skills.disabled: names of skills turned off
 }
 
 // DefaultSpringPath is $SPRINGCODE_CONFIG if set, else
@@ -53,6 +56,7 @@ func defaultSpring() Spring {
 		StatusbarItems:  []string{"mode", "model", "ctx", "speed", "files", "agents", "mcp"},
 		ConfigSource:    SourceBoth,
 		MaxParallel:     3,
+		SkillsClaude:    true,
 	}
 }
 
@@ -202,6 +206,11 @@ func springFromTree(tree map[string]any) (Spring, error) {
 		Subagents struct {
 			MaxParallel *int `json:"maxParallel"`
 		} `json:"subagents"`
+		Skills struct {
+			Paths    []string `json:"paths"`
+			Claude   *bool    `json:"claude"`
+			Disabled []string `json:"disabled"`
+		} `json:"skills"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return s, fmt.Errorf("config: %s", strings.TrimPrefix(err.Error(), "json: "))
@@ -218,6 +227,11 @@ func springFromTree(tree map[string]any) (Spring, error) {
 	if p := raw.Subagents.MaxParallel; p != nil && *p > 0 {
 		s.MaxParallel = *p
 	}
+	s.SkillPaths = raw.Skills.Paths
+	if raw.Skills.Claude != nil {
+		s.SkillsClaude = *raw.Skills.Claude
+	}
+	s.SkillsDisabled = raw.Skills.Disabled
 	s.StatusbarHidden = raw.Statusbar.Hidden
 	if raw.Statusbar.Items != nil {
 		s.StatusbarItems = raw.Statusbar.Items
