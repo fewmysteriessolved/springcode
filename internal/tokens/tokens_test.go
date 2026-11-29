@@ -1,0 +1,134 @@
+package tokens
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/provider"
+)
+
+func TestEstimate(t *testing.T) {
+	if got := Estimate("abcdefgh"); got != 2 {
+		t.Fatalf("got %d", got)
+	}
+	if got := Estimate("abcde"); got != 2 {
+		t.Fatalf("got %d", got)
+	}
+	if got := Estimate(""); got != 0 {
+		t.Fatalf("got %d", got)
+	}
+}
+
+func TestMeasureScales(t *testing.T) {
+	b := Breakdown{System: 100, Tools: 300, Chat: 600, ToolsBy: map[string]int{"builtin": 300}}
+	scale(&b, 2000)
+	if b.System != 200 || b.Tools != 600 || b.Chat != 1200 || b.Total != 2000 || b.ToolsBy["builtin"] != 600 {
+		t.Fatalf("%+v", b)
+	}
+	// Rounding error lands in Chat so the parts always sum to the server count.
+	r := Breakdown{System: 1, Tools: 1, Chat: 1}
+	scale(&r, 10)
+	if r.System+r.Tools+r.Chat != 10 || r.Total != 10 {
+		t.Fatalf("%+v", r)
+	}
+	// Through Measure.
+	m := Measure("abcdefgh", nil, nil, []provider.Message{{Content: "abcdefgh"}}, 100)
+	if m.Total != 100 || m.System+m.Tools+m.Chat != 100 {
+		t.Fatalf("%+v", m)
+	}
+}
+
+func TestMeasureNoServer(t *testing.T) {
+	b := Measure("abcd", nil, nil, []provider.Message{
+		{Role: provider.Assistant, Content: "abcdefgh", ToolCalls: []provider.ToolCall{{ID: "1", Name: "bash", Args: `{"c":1}`}}},
+	}, 0)
+	if b.Total != b.System+b.Tools+b.Chat || b.System != 1 || b.Chat < 2+2 {
+		t.Fatalf("%+v", b)
+	}
+}
+
+func TestMeasureToolsBy(t *testing.T) {
+	tools := []provider.ToolDef{
+		{Name: "read", Description: "r", Schema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "srv_x", Description: "x", Schema: json.RawMessage(`{"type":"object"}`)},
+	}
+	src := func(n string) string {
+		if n == "read" {
+			return "builtin"
+		}
+		return "srv"
+	}
+	b := Measure("", tools, src, nil, 0)
+	if b.ToolsBy["builtin"] == 0 || b.ToolsBy["srv"] == 0 || b.ToolsBy["builtin"]+b.ToolsBy["srv"] != b.Tools {
+		t.Fatalf("%+v", b)
+	}
+}
+
+type failRT struct{ t *testing.T }
+
+func (f failRT) RoundTrip(*http.Request) (*http.Response, error) {
+	f.t.Error("unexpected HTTP call")
+	return nil, io.EOF
+}
+
+func TestWindowConfig(t *testing.T) {
+	hc := &http.Client{Transport: failRT{t}}
+	if got := Window(config.Model{Context: 32768}, "http://x/v1", "", hc); got != 32768 {
+		t.Fatalf("got %d", got)
+	}
+}
+
+func TestWindowLMStudio(t *testing.T) {
+	loaded := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/models" || r.Header.Get("Authorization") != "Bearer k" {
+			http.Error(w, "bad", 400)
+			return
+		}
+		inst := `[{"id":"meta/muse-glimmer","config":{"context_length":16384}}]`
+		if !loaded {
+			inst = `[]`
+		}
+		io.WriteString(w, `{"models":[
+ {"key":"other","max_context_length":2048,"loaded_instances":[]},
+ {"key":"meta/muse-glimmer","type":"llm","max_context_length":131072,"loaded_instances":`+inst+`}]}`)
+	}))
+	defer srv.Close()
+	m := config.Model{ModelID: "meta/muse-glimmer"}
+	if got := Window(m, srv.URL+"/v1", "k", nil); got != 16384 {
+		t.Fatalf("loaded: %d", got)
+	}
+	loaded = false
+	if got := Window(m, srv.URL+"/v1/", "k", srv.Client()); got != 131072 {
+		t.Fatalf("unloaded: %d", got)
+	}
+	if got := Window(config.Model{ModelID: "nope"}, srv.URL+"/v1", "k", nil); got != 0 {
+		t.Fatalf("missing: %d", got)
+	}
+}
+
+func TestWindowUnknown(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	if got := Window(config.Model{ModelID: "m"}, srv.URL+"/v1", "", nil); got != 0 {
+		t.Fatalf("got %d", got)
+	}
+	if p, ok := Percent(18400, 0); p != 0 || ok {
+		t.Fatalf("%d %v", p, ok)
+	}
+	if p, ok := Percent(18400, 32768); p != 56 || !ok {
+		t.Fatalf("%d %v", p, ok)
+	}
+}
+
+func TestFmt(t *testing.T) {
+	for n, want := range map[int]string{950: "950", 1100: "1.1k", 18400: "18.4k", 32768: "32.8k", 0: "0"} {
+		if got := Fmt(n); got != want {
+			t.Errorf("Fmt(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
