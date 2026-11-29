@@ -89,6 +89,7 @@ func New(d Deps) tea.Model {
 	if d.StartTracker == nil {
 		a.filesErr = errNoTracker
 	}
+	a.showSession() // -c / -s start with an existing session
 	return a
 }
 

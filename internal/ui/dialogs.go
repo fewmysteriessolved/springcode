@@ -282,10 +282,35 @@ func (a *app) resume(id string) {
 		return
 	}
 	a.deps.Agent.Session = sess
-	a.chat = chat{items: itemsFromMessages(sess.Messages)}
-	a.usage = tokens.Breakdown{}
-	a.follow = true
+	a.showSession()
 	a.refresh()
+}
+
+// showSession rebuilds the chat from the agent's session and replaces the
+// context meter with a local estimate. It serves startup (-c, -s) and resume
+// alike; the server's usage replaces the estimate after the next request.
+func (a *app) showSession() {
+	ag := a.deps.Agent
+	if ag == nil || ag.Session == nil {
+		return
+	}
+	a.chat = chat{items: itemsFromMessages(ag.Session.Messages)}
+	a.usage = a.estimateUsage()
+	a.follow = true
+}
+
+// estimateUsage measures the system prompt, tool definitions and history
+// locally, so the meter shows the fixed cost before any request is made.
+func (a *app) estimateUsage() tokens.Breakdown {
+	ag := a.deps.Agent
+	if ag == nil || ag.Tools == nil {
+		return tokens.Breakdown{}
+	}
+	var msgs []provider.Message
+	if ag.Session != nil {
+		msgs = ag.Session.Messages
+	}
+	return tokens.Measure(agent.SystemPrompt(ag.Dir), ag.Tools.Defs(), ag.Tools.Source, msgs, 0)
 }
 
 // itemsFromMessages rebuilds transcript items. Tool results become collapsed
