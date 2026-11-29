@@ -1,0 +1,60 @@
+// Package provider defines the LLM provider abstraction and its
+// OpenAI-compatible implementation.
+package provider
+
+import (
+	"context"
+	"encoding/json"
+)
+
+type Role string
+
+const (
+	System    Role = "system"
+	User      Role = "user"
+	Assistant Role = "assistant"
+	ToolRole  Role = "tool"
+)
+
+type ToolCall struct {
+	ID, Name, Args string // Args is raw JSON
+}
+
+type Message struct {
+	Role       Role
+	Content    string
+	ToolCalls  []ToolCall
+	ToolCallID string
+}
+
+type ToolDef struct {
+	Name, Description string
+	Schema            json.RawMessage
+}
+
+type Request struct {
+	Model    string
+	Messages []Message
+	Tools    []ToolDef
+}
+
+type EventKind int
+
+const (
+	TextDelta EventKind = iota
+	ToolCallDone
+	Usage
+	Done
+)
+
+type Event struct {
+	Kind                           EventKind
+	Text                           string
+	Call                           ToolCall
+	PromptTokens, CompletionTokens int
+	Err                            error // set on Done when the stream failed
+}
+
+type Provider interface {
+	Stream(ctx context.Context, req Request) (<-chan Event, error)
+}
