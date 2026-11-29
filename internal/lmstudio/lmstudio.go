@@ -59,10 +59,19 @@ func do(ctx context.Context, timeout time.Duration, method, baseURL, path, apiKe
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, errors.New(provider.OneLine(resp.StatusCode, b))
+		return nil, &statusError{code: resp.StatusCode, msg: provider.OneLine(resp.StatusCode, b)}
 	}
 	return b, nil
 }
+
+type statusError struct {
+	code int
+	msg  string
+}
+
+func (e *statusError) Error() string { return e.msg }
+
+var errShape = errors.New("not an LM Studio models response")
 
 type modelList struct {
 	Models []struct {
@@ -78,7 +87,7 @@ func list(ctx context.Context, baseURL, apiKey string) (*modelList, error) {
 	}
 	var l modelList
 	if err := json.Unmarshal(b, &l); err != nil || l.Models == nil {
-		return nil, errors.New("not an LM Studio models response")
+		return nil, errShape
 	}
 	return &l, nil
 }
@@ -109,7 +118,10 @@ func Load(ctx context.Context, baseURL, apiKey, modelID string) error {
 }
 
 // IsLMStudio reports whether the server answers /api/v1/models in LM Studio's
-// shape. The answer is cached per base URL.
+// shape. Only definitive answers are cached per base URL: a matching 2xx
+// (true), a 2xx of another shape or a 404 (false). Network errors, timeouts
+// and other statuses (5xx such as a 530 tunnel error) return false uncached,
+// so the next call asks again.
 func IsLMStudio(ctx context.Context, baseURL, apiKey string) bool {
 	key := Root(baseURL)
 	cacheMu.Lock()
@@ -119,7 +131,15 @@ func IsLMStudio(ctx context.Context, baseURL, apiKey string) bool {
 		return v
 	}
 	_, err := list(ctx, baseURL, apiKey)
-	v = err == nil
+	var se *statusError
+	switch {
+	case err == nil:
+		v = true
+	case errors.Is(err, errShape), errors.As(err, &se) && se.code == http.StatusNotFound:
+		v = false
+	default:
+		return false
+	}
 	cacheMu.Lock()
 	cache[key] = v
 	cacheMu.Unlock()

@@ -110,3 +110,57 @@ func TestLoadNeverCallsUnload(t *testing.T) {
 	Load(ctx, srv.URL, "", "other/idle")
 	IsLMStudio(ctx, srv.URL, "")
 }
+
+func TestIsLMStudioRetriesAfter530(t *testing.T) {
+	var mu sync.Mutex
+	n, down := 0, true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		n++
+		d := down
+		mu.Unlock()
+		if d {
+			w.WriteHeader(530)
+			return
+		}
+		io.WriteString(w, modelsJSON)
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+	if IsLMStudio(ctx, srv.URL, "") || IsLMStudio(ctx, srv.URL, "") {
+		t.Fatal("down server must report false")
+	}
+	if n != 2 {
+		t.Fatalf("requests=%d, want 2 (530 not cached)", n)
+	}
+	mu.Lock()
+	down = false
+	mu.Unlock()
+	if !IsLMStudio(ctx, srv.URL, "") {
+		t.Fatal("want true once server is back")
+	}
+}
+
+func TestIsLMStudioCachesDefinitiveNo(t *testing.T) {
+	for name, h := range map[string]http.HandlerFunc{
+		"other shape": func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"data":[]}`) },
+		"404":         http.NotFound,
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n++
+				h(w, r)
+			}))
+			defer srv.Close()
+			for i := 0; i < 3; i++ {
+				if IsLMStudio(context.Background(), srv.URL, "") {
+					t.Fatal("want false")
+				}
+			}
+			if n != 1 {
+				t.Fatalf("requests=%d, want 1 (cached)", n)
+			}
+		})
+	}
+}
