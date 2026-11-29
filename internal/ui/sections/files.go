@@ -15,6 +15,9 @@ func (filesSection) ID() string    { return "files" }
 func (filesSection) Title() string { return "Modified files" }
 
 func (filesSection) View(s panel.State, width int) string {
+	if s.FilesPending {
+		return dim.Render("preparing snapshot…")
+	}
 	if s.FilesErr != nil {
 		return dim.Width(width).Render(s.FilesErr.Error())
 	}

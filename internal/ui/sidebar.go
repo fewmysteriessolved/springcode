@@ -2,6 +2,7 @@ package ui
 
 import (
 	"errors"
+	"os/exec"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -21,11 +22,25 @@ type filesMsg struct {
 	err   error
 }
 
+// trackerMsg carries the result of Deps.StartTracker.
+type trackerMsg struct {
+	tracker *snapshot.Tracker
+	err     error
+}
+
+// trackerReason is a short, one-line reason a tracker failed to start.
+func trackerReason(err error) string {
+	if errors.Is(err, exec.ErrNotFound) {
+		return "git not found"
+	}
+	return strings.Join(strings.Fields(err.Error()), " ")
+}
+
 var errNoTracker = errors.New("modified files unavailable")
 
 // refreshFiles runs Tracker.Stats (which shells out to git) in a command.
 func (a *app) refreshFiles() tea.Cmd {
-	t := a.deps.Tracker
+	t := a.tracker
 	return func() tea.Msg {
 		if t == nil {
 			return filesMsg{err: errNoTracker}
@@ -44,12 +59,13 @@ func (a *app) statusbarVisible() bool { return !a.deps.Spring.StatusbarHidden }
 // state builds the snapshot handed to sections and status items.
 func (a *app) state() panel.State {
 	s := panel.State{
-		Window:    a.deps.Window,
-		Breakdown: a.usage,
-		Files:     a.files,
-		FilesErr:  a.filesErr,
-		Mode:      "BUILD",
-		Busy:      a.running,
+		Window:       a.deps.Window,
+		Breakdown:    a.usage,
+		Files:        a.files,
+		FilesErr:     a.filesErr,
+		FilesPending: !a.trackerReady,
+		Mode:         "BUILD",
+		Busy:         a.running,
 	}
 	s.ProviderName, s.ModelName = a.modelNames()
 	return s

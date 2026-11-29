@@ -1,11 +1,19 @@
 package ui
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/ui/panel"
@@ -86,5 +94,109 @@ func TestStatusItems(t *testing.T) {
 	s.Breakdown.Total = 18400
 	if got := plain(renderStatusbar(s, 200)); !strings.Contains(got, "ctx 18.4k │") {
 		t.Errorf("unknown window: %q", got)
+	}
+}
+
+func TestTrackerErrorShown(t *testing.T) {
+	a := sized(t, Deps{Spring: spring(), StartTracker: func() (*snapshot.Tracker, error) {
+		return nil, fmt.Errorf("start: %w", exec.ErrNotFound)
+	}}, 140, 30)
+	cmd := a.Init()
+	var tm trackerMsg
+	var find func(tea.Cmd)
+	find = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		switch m := c().(type) {
+		case trackerMsg:
+			tm = m
+		case tea.BatchMsg:
+			for _, sub := range m {
+				find(sub)
+			}
+		}
+	}
+	find(cmd)
+	if tm.err == nil {
+		t.Fatal("Init did not start the tracker")
+	}
+	m, _ := a.Update(tm)
+	a = m.(*app)
+	const line = "modified files unavailable: git not found"
+	if a.filesErr == nil || a.filesErr.Error() != line {
+		t.Fatalf("filesErr = %v, want %q", a.filesErr, line)
+	}
+	// The sidebar is narrow and wraps the line, so compare with the wrap undone.
+	words := strings.Join(strings.Fields(plain(a.View())), " ")
+	if !strings.Contains(words, "modified files unavailable:") {
+		t.Errorf("error not shown:\n%s", words)
+	}
+	if !strings.Contains(words, "git not found") {
+		t.Errorf("reason not shown:\n%s", words)
+	}
+}
+
+func TestSubmitWaitsForTracker(t *testing.T) {
+	var calls atomic.Int32
+	run := func(ctx context.Context, text string, out chan<- agent.Event) {
+		calls.Add(1)
+		out <- agent.TurnDoneEvent{}
+	}
+	a := sized(t, Deps{Spring: spring(), Run: run, StartTracker: func() (*snapshot.Tracker, error) { return nil, nil }}, 140, 30)
+	a.input.SetValue("hi")
+	a.submit()
+	if calls.Load() != 0 || a.running {
+		t.Fatalf("ran before the tracker was ready: calls=%d", calls.Load())
+	}
+	if !strings.Contains(plain(a.View()), "preparing snapshot…") {
+		t.Error("no preparing indicator")
+	}
+	a.Update(trackerMsg{})
+	if !a.running {
+		t.Fatal("queued message was not sent after the tracker was ready")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && calls.Load() == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("Run called %d times, want 1", calls.Load())
+	}
+}
+
+func TestWindowLookupAsync(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Write([]byte(`{"models":[{"key":"id1","max_context_length":4096}]}`))
+	}))
+	defer srv.Close()
+	cfg := &config.Config{Model: "p/m", Providers: map[string]config.Provider{"p": {
+		ID: "p", Name: "P", BaseURL: srv.URL + "/v1", Supported: true,
+		Models: map[string]config.Model{"m": {Name: "M", ModelID: "id1"}}}}}
+	a := New(Deps{Config: cfg, Spring: spring()}).(*app)
+	cmd := a.Init()
+	if hits.Load() != 0 {
+		t.Fatal("HTTP happened before the command ran")
+	}
+	var got *windowMsg
+	var find func(tea.Cmd)
+	find = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		switch m := c().(type) {
+		case windowMsg:
+			got = &m
+		case tea.BatchMsg:
+			for _, sub := range m {
+				find(sub)
+			}
+		}
+	}
+	find(cmd)
+	if got == nil || got.n != 4096 || hits.Load() != 1 {
+		t.Fatalf("window msg = %+v, hits = %d", got, hits.Load())
 	}
 }

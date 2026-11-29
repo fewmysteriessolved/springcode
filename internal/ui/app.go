@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -19,12 +20,15 @@ import (
 
 // Deps is everything the UI needs from the rest of the program.
 type Deps struct {
-	Agent   *agent.Agent
-	Config  *config.Config
-	Spring  config.Spring
-	Tracker *snapshot.Tracker
-	Store   session.Store
-	Window  int
+	Agent  *agent.Agent
+	Config *config.Config
+	Spring config.Spring
+	// StartTracker takes the snapshot baseline. It runs off the UI loop; nil
+	// means no tracker. Messages wait until it has finished.
+	StartTracker func() (*snapshot.Tracker, error)
+	Store        session.Store
+	// Window is the configured context window; 0 means look it up async.
+	Window int
 	// Run starts one turn. When nil, Agent.Run is used. Tests fake it.
 	Run func(ctx context.Context, text string, out chan<- agent.Event)
 }
@@ -54,6 +58,10 @@ type app struct {
 	usage    tokens.Breakdown
 	files    []snapshot.FileStat
 	filesErr error
+
+	tracker      *snapshot.Tracker
+	trackerReady bool // StartTracker finished (or there is none)
+	queued       bool // a message is waiting for the tracker
 }
 
 // New returns the root model.
@@ -65,18 +73,36 @@ func New(d Deps) tea.Model {
 		ref = d.Config.Model
 	}
 	return &app{
-		modelRef: ref,
-		deps:     d,
-		view:     viewport.New(80, 20),
-		input:    newInput(),
-		spin:     sp,
-		follow:   true,
-		width:    80,
-		height:   24,
+		modelRef:     ref,
+		trackerReady: d.StartTracker == nil,
+		deps:         d,
+		view:         viewport.New(80, 20),
+		input:        newInput(),
+		spin:         sp,
+		follow:       true,
+		width:        80,
+		height:       24,
 	}
 }
 
-func (a *app) Init() tea.Cmd { return tea.Batch(textarea.Blink, a.refreshFiles()) }
+func (a *app) Init() tea.Cmd {
+	cmds := []tea.Cmd{textarea.Blink}
+	if a.deps.StartTracker != nil {
+		start := a.deps.StartTracker
+		cmds = append(cmds, func() tea.Msg {
+			t, err := start()
+			return trackerMsg{tracker: t, err: err}
+		})
+	} else {
+		cmds = append(cmds, a.refreshFiles())
+	}
+	if a.deps.Window == 0 && a.deps.Config != nil {
+		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
+			cmds = append(cmds, windowCmd(a.modelRef, m, p))
+		}
+	}
+	return tea.Batch(cmds...)
+}
 
 // chatWidth is the width available to the chat column.
 func (a *app) chatWidth() int {
@@ -142,6 +168,21 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			a.deps.Window = m.n
 		}
 		return a, nil
+	case trackerMsg:
+		a.tracker, a.trackerReady = m.tracker, true
+		if m.err != nil {
+			a.filesErr = fmt.Errorf("modified files unavailable: %s", trackerReason(m.err))
+		}
+		cmds := []tea.Cmd{a.refreshFiles()}
+		if m.err != nil {
+			cmds = nil
+		}
+		if a.queued {
+			a.queued = false
+			_, c := a.submit()
+			cmds = append(cmds, c)
+		}
+		return a, tea.Batch(cmds...)
 	case filesMsg:
 		a.files, a.filesErr = m.stats, m.err
 		return a, nil
@@ -210,6 +251,11 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 	if a.running {
+		return a, nil
+	}
+	if !a.trackerReady {
+		// The baseline must be taken before the agent can edit anything.
+		a.queued = true
 		return a, nil
 	}
 	a.input.Reset()

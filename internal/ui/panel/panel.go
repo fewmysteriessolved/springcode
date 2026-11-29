@@ -18,6 +18,7 @@ type State struct {
 	Breakdown               tokens.Breakdown
 	Files                   []snapshot.FileStat
 	FilesErr                error
+	FilesPending            bool // the snapshot baseline is still being taken
 	Mode                    string
 	Busy                    bool
 }

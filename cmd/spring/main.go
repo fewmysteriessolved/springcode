@@ -20,7 +20,6 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
-	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/internal/ui"
 )
@@ -163,16 +162,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runPrint(ag, prompt, stdout, stderr)
 	}
 
-	// A snapshot failure must not stop the app; a nil tracker makes the
-	// sidebar say the file list is unavailable.
-	tracker, _ := snapshot.Start(cwd, data)
+	// Snapshot and window lookup run inside the UI, after the first frame.
+	// A snapshot failure must not stop the app; the sidebar shows why.
 	deps := ui.Deps{
-		Agent:   ag,
-		Config:  cfg,
-		Spring:  spring,
-		Tracker: tracker,
-		Store:   store,
-		Window:  tokens.Window(model, prov.BaseURL, prov.APIKey, nil),
+		Agent:        ag,
+		Config:       cfg,
+		Spring:       spring,
+		StartTracker: func() (*snapshot.Tracker, error) { return snapshot.Start(cwd, data) },
+		Store:        store,
+		Window:       model.Context,
 	}
 	if _, err := tea.NewProgram(ui.New(deps), tea.WithAltScreen()).Run(); err != nil {
 		fmt.Fprintln(stderr, err)
