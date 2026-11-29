@@ -188,11 +188,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	for _, e := range errs {
 		notes = append(notes, e.Error())
 	}
-	home, _ := os.UserHomeDir()
 	allSkills, errs := skills.Discover(skills.DiscoverOptions{
 		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
-		ProjectDir: cwd, Source: spring.ConfigSource, Home: home,
-		ExtraPaths: spring.SkillPaths, Claude: spring.SkillsClaude,
+		ProjectDir: cwd, Source: spring.SkillsSource, ExtraPaths: spring.SkillPaths,
 	})
 	for _, e := range errs {
 		notes = append(notes, e.Error())

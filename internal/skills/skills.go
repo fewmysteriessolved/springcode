@@ -26,16 +26,19 @@ type Skill struct {
 // means both. Claude turns the .claude folders on. Home is where
 // ~/.claude/skills lives; empty skips it. Disabled lists skill names to drop.
 type DiscoverOptions struct {
-	OpencodeGlobal, SpringGlobal, ProjectDir, Source, Home string
-	ExtraPaths                                             []string
-	Claude                                                 bool
-	Disabled                                               []string
+	OpencodeGlobal, SpringGlobal, ProjectDir string
+	// Source is skills.source: "both" (or ""), "opencode" or "springcode".
+	Source     string
+	ExtraPaths []string
+	Disabled   []string
 }
 
 // Discover reads skills in precedence order, later winning by name:
-// opencode global, springcode global, ~/.claude, project .opencode, project
-// .claude, then the extra paths. The result is sorted by name. A bad skill
-// gives one error and never stops the rest.
+// opencode global, opencode project (.opencode/skills), springcode global,
+// springcode project (.springcode/skills), then the extra paths. Source
+// picks the opencode folders, the springcode folders or both; other tools'
+// folders (such as .claude) are never read. The result is sorted by name. A
+// bad skill gives one error and never stops the rest.
 func Discover(opts DiscoverOptions) ([]Skill, []error) {
 	type root struct{ dir, source string }
 	var roots []root
@@ -44,21 +47,22 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 			roots = append(roots, root{dir, source})
 		}
 	}
-	if opts.Source != "springcode" && opts.OpencodeGlobal != "" {
-		add(filepath.Join(configDir(opts.OpencodeGlobal), "skills"), "opencode")
-	}
-	if opts.Source != "opencode" && opts.SpringGlobal != "" {
-		add(filepath.Join(configDir(opts.SpringGlobal), "skills"), "springcode")
-	}
-	if opts.Claude && opts.Home != "" {
-		add(filepath.Join(opts.Home, ".claude", "skills"), "claude")
-	}
-	if opts.ProjectDir != "" {
-		if opts.Source != "springcode" {
-			add(filepath.Join(opts.ProjectDir, ".opencode", "skills"), "project")
+	useOpencode := opts.Source != "springcode"
+	useSpring := opts.Source != "opencode"
+	if useOpencode {
+		if opts.OpencodeGlobal != "" {
+			add(filepath.Join(configDir(opts.OpencodeGlobal), "skills"), "opencode")
 		}
-		if opts.Claude {
-			add(filepath.Join(opts.ProjectDir, ".claude", "skills"), "project-claude")
+		if opts.ProjectDir != "" {
+			add(filepath.Join(opts.ProjectDir, ".opencode", "skills"), "opencode-project")
+		}
+	}
+	if useSpring {
+		if opts.SpringGlobal != "" {
+			add(filepath.Join(configDir(opts.SpringGlobal), "skills"), "springcode")
+		}
+		if opts.ProjectDir != "" {
+			add(filepath.Join(opts.ProjectDir, ".springcode", "skills"), "springcode-project")
 		}
 	}
 	for _, p := range opts.ExtraPaths {
@@ -68,34 +72,32 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 	var errs []error
 	byName := map[string]Skill{}
 	for _, r := range roots {
-		entries, err := os.ReadDir(r.dir)
-		if err != nil {
+		if _, err := os.ReadDir(r.dir); err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				errs = append(errs, fmt.Errorf("skipped skills %s: %v", r.dir, err))
 			}
 			continue
 		}
-		for _, e := range entries {
-			dir := filepath.Join(r.dir, e.Name())
-			if st, err := os.Stat(dir); err != nil || !st.IsDir() {
-				continue
-			}
+		seen := map[string]bool{}
+		scan(r.dir, 1, seen, func(dir string) bool {
 			file := filepath.Join(dir, "SKILL.md")
 			b, err := readLimited(file)
 			if err != nil {
-				if !errors.Is(err, fs.ErrNotExist) {
-					errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
+				if errors.Is(err, fs.ErrNotExist) {
+					return false
 				}
-				continue
+				errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
+				return true // a broken skill folder is still a skill folder
 			}
 			s, _, err := parse(string(b))
 			if err != nil {
 				errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
-				continue
+				return true
 			}
 			s.Dir, s.Source = dir, r.source
 			byName[s.Name] = s
-		}
+			return true
+		})
 	}
 	for _, n := range opts.Disabled {
 		delete(byName, n)
@@ -106,6 +108,44 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	return list, errs
+}
+
+// maxScanDepth is how many folder levels below a skills root are searched
+// for SKILL.md. The Claude app syncs skills to
+// ~/.claude/skills/synced/<bucket>/<name>/, which is depth 3.
+const maxScanDepth = 4
+
+// scan visits the sub-folders of dir down to maxScanDepth, in name order.
+// visit reports whether a folder is a skill; a skill's own sub-folders are
+// its resources, so the scan doesn't descend into it. Hidden folders and
+// node_modules are skipped, and symlinked folders are followed once
+// (seen holds resolved paths, which also breaks symlink loops).
+func scan(dir string, depth int, seen map[string]bool, visit func(string) bool) {
+	if depth > maxScanDepth {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || name == "node_modules" {
+			continue
+		}
+		sub := filepath.Join(dir, name)
+		if st, err := os.Stat(sub); err != nil || !st.IsDir() {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(sub)
+		if err != nil || seen[real] {
+			continue
+		}
+		seen[real] = true
+		if !visit(sub) {
+			scan(sub, depth+1, seen, visit)
+		}
+	}
 }
 
 const maxSkillBytes = 256 * 1024

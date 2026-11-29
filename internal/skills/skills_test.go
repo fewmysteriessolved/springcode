@@ -41,53 +41,61 @@ func find(l []Skill, n string) (Skill, bool) {
 }
 
 func TestDiscoverOrderAndOverride(t *testing.T) {
-	oc, sp, proj, home, extra := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	oc, sp, proj, extra := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	mk(t, oc, "skills/a", sk("a", "from opencode"))
 	mk(t, oc, "skills/z", sk("z", "only opencode"))
+	mk(t, proj, ".opencode/skills/a", sk("a", "from opencode project"))
 	mk(t, sp, "skills/a", sk("a", "from springcode"))
-	mk(t, home, ".claude/skills/a", sk("a", "from home claude"))
-	mk(t, proj, ".opencode/skills/a", sk("a", "from project"))
-	mk(t, proj, ".claude/skills/b", sk("b", "project claude"))
+	mk(t, proj, ".springcode/skills/a", sk("a", "from springcode project"))
 	mk(t, extra, "x", sk("b", "from extra"))
 	list, errs := Discover(DiscoverOptions{OpencodeGlobal: oc, SpringGlobal: filepath.Join(sp, "springcode.jsonc"),
-		ProjectDir: proj, Home: home, ExtraPaths: []string{extra}, Claude: true})
+		ProjectDir: proj, ExtraPaths: []string{extra}})
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}
 	if len(list) != 3 || list[0].Name != "a" || list[1].Name != "b" || list[2].Name != "z" {
 		t.Fatalf("list = %+v", list)
 	}
-	if list[0].Description != "from project" || list[0].Source != "project" {
+	if list[0].Description != "from springcode project" || list[0].Source != "springcode-project" {
 		t.Errorf("a = %+v", list[0])
 	}
 	if list[1].Description != "from extra" || list[1].Source != "config" {
 		t.Errorf("b = %+v", list[1])
 	}
-	if list[0].Dir != filepath.Join(proj, ".opencode/skills/a") {
+	if list[0].Dir != filepath.Join(proj, ".springcode/skills/a") {
 		t.Errorf("dir = %s", list[0].Dir)
-	}
-	// config source filters
-	l2, _ := Discover(DiscoverOptions{OpencodeGlobal: oc, SpringGlobal: sp, Source: "springcode"})
-	if len(l2) != 1 || l2[0].Description != "from springcode" {
-		t.Errorf("springcode only = %+v", l2)
-	}
-	l3, _ := Discover(DiscoverOptions{OpencodeGlobal: oc, SpringGlobal: sp, Source: "opencode"})
-	if s, _ := find(l3, "a"); s.Description != "from opencode" {
-		t.Errorf("opencode only = %+v", l3)
 	}
 }
 
-func TestClaudeDirsToggle(t *testing.T) {
-	proj, home := t.TempDir(), t.TempDir()
-	mk(t, home, ".claude/skills/h", sk("h", "home"))
-	mk(t, proj, ".claude/skills/p", sk("p", "proj"))
-	on, _ := Discover(DiscoverOptions{ProjectDir: proj, Home: home, Claude: true})
-	if len(on) != 2 {
-		t.Fatalf("on = %+v", on)
+func TestSkillsSource(t *testing.T) {
+	oc, sp, proj := t.TempDir(), t.TempDir(), t.TempDir()
+	mk(t, oc, "skills/o", sk("o", "opencode global"))
+	mk(t, proj, ".opencode/skills/op", sk("op", "opencode project"))
+	mk(t, sp, "skills/s", sk("s", "springcode global"))
+	mk(t, proj, ".springcode/skills/sp", sk("sp", "springcode project"))
+	names := func(src string) string {
+		l, _ := Discover(DiscoverOptions{OpencodeGlobal: oc, SpringGlobal: sp, ProjectDir: proj, Source: src})
+		var n []string
+		for _, s := range l {
+			n = append(n, s.Name)
+		}
+		return strings.Join(n, ",")
 	}
-	off, _ := Discover(DiscoverOptions{ProjectDir: proj, Home: home})
-	if len(off) != 0 {
-		t.Fatalf("off = %+v", off)
+	for src, want := range map[string]string{"": "o,op,s,sp", "both": "o,op,s,sp", "opencode": "o,op", "springcode": "s,sp"} {
+		if got := names(src); got != want {
+			t.Errorf("source %q: got %s, want %s", src, got, want)
+		}
+	}
+}
+
+func TestClaudeFoldersNeverRead(t *testing.T) {
+	proj := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	mk(t, home, ".claude/skills/h", sk("h", "home claude"))
+	mk(t, proj, ".claude/skills/p", sk("p", "project claude"))
+	if l, _ := Discover(DiscoverOptions{ProjectDir: proj}); len(l) != 0 {
+		t.Fatalf("read .claude skills: %+v", l)
 	}
 }
 

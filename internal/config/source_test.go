@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -202,14 +203,24 @@ func TestAgentBlocksAndMaxParallel(t *testing.T) {
 func TestSkillsSettings(t *testing.T) {
 	dir := t.TempDir()
 	sp := filepath.Join(dir, "springcode.jsonc")
-	writeFile(t, sp, `{"skills": {"paths": ["/x"], "claude": false, "disabled": ["a"]}}`)
+	writeFile(t, sp, `{"skills": {"paths": ["/x"], "source": "opencode", "disabled": ["a"]}}`)
 	_, s, err := LoadAll(LoadOptions{SpringGlobal: sp, ProjectDir: t.TempDir()})
-	if err != nil || len(s.SkillPaths) != 1 || s.SkillsClaude || len(s.SkillsDisabled) != 1 {
+	if err != nil || len(s.SkillPaths) != 1 || s.SkillsSource != "opencode" || len(s.SkillsDisabled) != 1 {
 		t.Fatalf("%+v %v", s, err)
 	}
 	_, d, _ := LoadAll(LoadOptions{ProjectDir: t.TempDir()})
-	if !d.SkillsClaude {
-		t.Fatal("claude should default on")
+	if d.SkillsSource != "both" {
+		t.Fatalf("skills.source should default to both, got %q", d.SkillsSource)
+	}
+}
+
+func TestBadSkillsSource(t *testing.T) {
+	dir := t.TempDir()
+	sp := filepath.Join(dir, "springcode.jsonc")
+	writeFile(t, sp, `{"skills": {"source": "claude"}}`)
+	_, _, err := LoadAll(LoadOptions{SpringGlobal: sp, ProjectDir: t.TempDir()})
+	if err == nil || !strings.Contains(err.Error(), "skills.source must be both, opencode or springcode") {
+		t.Fatalf("want a skills.source error, got %v", err)
 	}
 }
 

@@ -96,7 +96,7 @@ it.
 ## Create a skill
 
 A skill is instructions the model loads only when it needs them. Add a folder
-with a `SKILL.md` to `~/.config/springcode/skills/` (or `.claude/skills/`):
+with a `SKILL.md` to `~/.config/springcode/skills/` (or `<project>/.springcode/skills/`):
 
 `~/.config/springcode/skills/release-notes/SKILL.md`:
 

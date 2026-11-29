@@ -346,6 +346,7 @@ func (a *app) mcpViewBox() string {
 type configView struct {
 	sel    int
 	source string // configSource saved this session, pending a restart
+	skills string // skills.source saved this session, pending a restart
 	msg    string
 }
 
@@ -390,6 +391,7 @@ func (a *app) configRows() []cfgRow {
 	rows := []cfgRow{
 		{"Default model", model, (*app).pickDefaultModel},
 		{"Config source", source, (*app).cycleSource},
+		{"Skills source", a.skillsSource(), (*app).cycleSkillsSource},
 		{"Show logo", onOff(a.deps.Spring.SidebarLogo), (*app).toggleLogo},
 	}
 	for _, id := range sectionToggles {
@@ -483,6 +485,33 @@ func (a *app) cycleSource() tea.Cmd {
 			return config.SetPath(v, next, "configSource")
 		}))
 	}
+	return nil
+}
+
+// skillsSource is skills.source as saved this session, else as loaded.
+func (a *app) skillsSource() string {
+	if a.cfgv != nil && a.cfgv.skills != "" {
+		return a.cfgv.skills
+	}
+	if a.deps.Spring.SkillsSource == "" {
+		return config.SourceBoth
+	}
+	return a.deps.Spring.SkillsSource
+}
+
+// cycleSkillsSource saves the next skills.source (both → opencode →
+// springcode). Skills are discovered at start, so it applies after a
+// restart.
+func (a *app) cycleSkillsSource() tea.Cmd {
+	cur := a.skillsSource()
+	next := sourceCycle[0]
+	for i, s := range sourceCycle {
+		if s == cur {
+			next = sourceCycle[(i+1)%len(sourceCycle)]
+		}
+	}
+	a.cfgv.skills = next
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, next, "skills", "source") }))
 	return nil
 }
 
@@ -638,7 +667,7 @@ func (a *app) configViewBox() string {
 			label = lipgloss.NewStyle().Foreground(colAccent).Bold(true).Render(label)
 		}
 		line := cursor + label + value
-		if r.label == "Config source" && a.cfgv.source != "" {
+		if (r.label == "Config source" && a.cfgv.source != "") || (r.label == "Skills source" && a.cfgv.skills != "") {
 			line += "  " + styleDim.Render("restart to apply")
 		}
 		out = append(out, truncate(line, w))
