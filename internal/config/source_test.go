@@ -212,3 +212,13 @@ func TestSkillsSettings(t *testing.T) {
 		t.Fatal("claude should default on")
 	}
 }
+
+func TestSkillPathsRelativeToConfigFile(t *testing.T) {
+	dir := t.TempDir()
+	sp := filepath.Join(dir, "springcode.jsonc")
+	writeFile(t, sp, `{"skills": {"paths": ["my/skills", "/abs/s"]}}`)
+	_, s, err := LoadAll(LoadOptions{SpringGlobal: sp, ProjectDir: t.TempDir()})
+	if err != nil || len(s.SkillPaths) != 2 || s.SkillPaths[0] != filepath.Join(dir, "my/skills") || s.SkillPaths[1] != "/abs/s" {
+		t.Fatalf("%v %v", s.SkillPaths, err)
+	}
+}

@@ -36,7 +36,7 @@ func (*skillTool) Source() string { return "skills" }
 func (t *skillTool) Def() provider.ToolDef {
 	desc := strings.TrimRight(prompts.Tool("skill"), "\n")
 	for _, s := range t.list {
-		desc += "\n- " + s.Name + ": " + s.Description
+		desc += "\n- " + s.Name + ": " + oneLine(s.Description)
 	}
 	return provider.ToolDef{Name: "skill", Description: desc, Schema: json.RawMessage(prompts.Schema("skill"))}
 }
@@ -60,7 +60,7 @@ func (t *skillTool) Run(_ tool.Context, args json.RawMessage) (tool.Result, erro
 		}
 		return tool.Result{}, fmt.Errorf("unknown skill %q; available: %s", a.Name, strings.Join(names, ", "))
 	}
-	b, err := os.ReadFile(filepath.Join(s.Dir, "SKILL.md"))
+	b, err := readLimited(filepath.Join(s.Dir, "SKILL.md"))
 	if err != nil {
 		return tool.Result{}, err
 	}
@@ -68,11 +68,29 @@ func (t *skillTool) Run(_ tool.Context, args json.RawMessage) (tool.Result, erro
 	if err != nil {
 		return tool.Result{}, err
 	}
-	out := body
+	out := tool.Cap(body)
 	if files := resourceFiles(s.Dir); len(files) > 0 {
+		if len(files) > maxListedFiles {
+			more := len(files) - maxListedFiles
+			files = append(files[:maxListedFiles], fmt.Sprintf("… %d more", more))
+		}
 		out += "\n\nfiles (relative to " + s.Dir + "):\n" + strings.Join(files, "\n")
 	}
-	return tool.Result{Output: tool.Cap(out), Title: "skill " + s.Name}, nil
+	return tool.Result{Output: out, Title: "skill " + s.Name}, nil
+}
+
+const (
+	maxListedFiles = 50
+	maxDescRunes   = 200
+)
+
+// oneLine folds s onto one line and caps it at maxDescRunes runes.
+func oneLine(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > maxDescRunes {
+		return string(r[:maxDescRunes-1]) + "…"
+	}
+	return s
 }
 
 // resourceFiles lists the files in dir other than SKILL.md, as sorted

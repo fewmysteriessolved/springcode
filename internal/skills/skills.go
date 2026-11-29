@@ -4,6 +4,7 @@ package skills
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -80,7 +81,7 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 				continue
 			}
 			file := filepath.Join(dir, "SKILL.md")
-			b, err := os.ReadFile(file)
+			b, err := readLimited(file)
 			if err != nil {
 				if !errors.Is(err, fs.ErrNotExist) {
 					errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
@@ -107,6 +108,27 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 	return list, errs
 }
 
+const maxSkillBytes = 256 * 1024
+
+var errTooLarge = errors.New("skill too large")
+
+// readLimited reads a SKILL.md of at most maxSkillBytes.
+func readLimited(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxSkillBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxSkillBytes {
+		return nil, errTooLarge
+	}
+	return b, nil
+}
+
 func configDir(p string) string {
 	if ext := filepath.Ext(p); ext == ".json" || ext == ".jsonc" {
 		return filepath.Dir(p)
@@ -131,7 +153,7 @@ func parse(text string) (Skill, string, error) {
 		return s, "", errors.New("missing name")
 	case s.Description == "":
 		return s, "", errors.New("missing description")
-	case strings.ContainsAny(s.Name, " \t\r\n/\\"):
+	case s.Name == "." || s.Name == ".." || strings.ContainsAny(s.Name, " \t\r\n/\\"):
 		return s, "", fmt.Errorf("invalid name %q", s.Name)
 	}
 	return s, strings.TrimSpace(body), nil

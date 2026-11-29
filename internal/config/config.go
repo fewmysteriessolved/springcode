@@ -160,6 +160,7 @@ func readTree(path string) (map[string]any, error) {
 	}
 	tree = expandEnv(tree).(map[string]any)
 	resolveMCPPaths(tree, filepath.Dir(path))
+	resolveSkillPaths(tree, filepath.Dir(path))
 	return tree, nil
 }
 
@@ -314,6 +315,22 @@ func resolveMCPPaths(tree map[string]any, dir string) {
 }
 
 // expandHome replaces a leading "~" or "~/" with the home directory.
+// resolveSkillPaths makes the skills.paths one file defines absolute: ~ is
+// the home directory and a relative path is resolved against dir.
+func resolveSkillPaths(tree map[string]any, dir string) {
+	sk, _ := tree["skills"].(map[string]any)
+	ps, _ := sk["paths"].([]any)
+	for i, v := range ps {
+		if p, ok := v.(string); ok && p != "" {
+			p = expandHome(p)
+			if !filepath.IsAbs(p) {
+				p = filepath.Join(dir, p)
+			}
+			ps[i] = p
+		}
+	}
+}
+
 func expandHome(p string) string {
 	if p != "~" && !strings.HasPrefix(p, "~/") {
 		return p

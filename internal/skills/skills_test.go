@@ -172,3 +172,58 @@ func TestSkillCountedUnderSkills(t *testing.T) {
 		t.Fatalf("ToolsBy = %v", b.ToolsBy)
 	}
 }
+
+func TestDescriptionOneLineCapped(t *testing.T) {
+	long := "line one\nline two  " + strings.Repeat("é", 300)
+	d := NewTool([]Skill{{Name: "a", Description: long}}).Def().Description
+	i := strings.Index(d, "\n- a: ")
+	line := d[i+len("\n- a: "):]
+	if strings.Contains(line, "\n") || !strings.HasPrefix(line, "line one line two ") {
+		t.Fatalf("line = %q", line)
+	}
+	if r := []rune(line); len(r) != 200 || r[199] != '…' {
+		t.Fatalf("len = %d", len(r))
+	}
+}
+
+func TestFilesListSurvivesLongBody(t *testing.T) {
+	oc := t.TempDir()
+	body := strings.Repeat("line\n", 3000)
+	mk(t, oc, "skills/a", "---\nname: a\ndescription: A\n---\n"+body, "ref.md")
+	for i := 0; i < 60; i++ {
+		os.WriteFile(filepath.Join(oc, "skills/a", "f"+string(rune('a'+i%26))+string(rune('a'+i/26))+".txt"), nil, 0o644)
+	}
+	list, _ := Discover(DiscoverOptions{OpencodeGlobal: oc})
+	res, err := NewTool(list).Run(tool.Context{}, json.RawMessage(`{"name":"a"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Output, "[output truncated") || !strings.Contains(res.Output, "\nfiles (relative to") {
+		t.Fatal("body not capped or files missing")
+	}
+	if !strings.Contains(res.Output, "… 11 more") || !strings.HasSuffix(res.Output, "… 11 more") {
+		t.Errorf("tail = %q", res.Output[len(res.Output)-60:])
+	}
+}
+
+func TestSkillTooLargeAndBadNames(t *testing.T) {
+	oc := t.TempDir()
+	mk(t, oc, "skills/big", "---\nname: big\ndescription: d\n---\n"+strings.Repeat("x", 300*1024))
+	mk(t, oc, "skills/dot", sk(".", "d"))
+	mk(t, oc, "skills/dotdot", sk("..", "d"))
+	mk(t, oc, "skills/slash", sk("a/b", "d"))
+	mk(t, oc, "skills/ok", sk("ok", "d"))
+	list, errs := Discover(DiscoverOptions{OpencodeGlobal: oc})
+	if len(list) != 1 || list[0].Name != "ok" || len(errs) != 4 {
+		t.Fatalf("list=%+v errs=%v", list, errs)
+	}
+	found := false
+	for _, e := range errs {
+		if strings.HasSuffix(e.Error(), "skill too large") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("errs = %v", errs)
+	}
+}
