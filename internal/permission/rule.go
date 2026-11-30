@@ -71,8 +71,8 @@ func matchRunes(s, p []rune) bool {
 	return j == len(p)
 }
 
-// universal reports whether pattern matches every text.
-func universal(pattern string) bool {
+// Universal reports whether pattern matches every text.
+func Universal(pattern string) bool {
 	p := strings.TrimSuffix(pattern, " *")
 	return p != "" && strings.Trim(p, "*") == ""
 }

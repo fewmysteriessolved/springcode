@@ -41,11 +41,11 @@ func loadRules(paths, oc, sp []string) (permission.Set, error) {
 		}
 		r := ruleReader{file: p, spring: slices.Contains(sp, p)}
 		global := p == oc[0] || len(sp) > 0 && p == sp[0]
-		if global && r.spring {
-			r.switches = set.Switches
-		}
 		if err := r.read(b); err != nil {
 			return set, err
+		}
+		if global && r.spring {
+			set.Locked = r.takeSwitches(set.Switches)
 		}
 		if global {
 			set.Global = append(set.Global, r.rules...)
@@ -59,11 +59,11 @@ func loadRules(paths, oc, sp []string) (permission.Set, error) {
 // ruleReader collects the rules of one JSON object.
 type ruleReader struct {
 	file     string
-	spring   bool                       // a springcode file
-	switches map[string]permission.Rule // the global springcode file's switches, else nil
+	spring   bool // a springcode file
 	src      []byte
 	home     string
 	rules    []permission.Rule
+	from, to int // the rules read under permission
 }
 
 func (r *ruleReader) read(obj []byte) error {
@@ -86,6 +86,9 @@ func (r *ruleReader) read(obj []byte) error {
 		key  string
 		read func(*hujson.Value) error
 	}{{"tools", r.tools}, {"permission", r.permission}, {"permissions", r.permissions}} {
+		if part.key == "permission" {
+			r.from = len(r.rules)
+		}
 		// A key given twice counts twice: no deny is dropped.
 		for i := range top.Members {
 			m := &top.Members[i]
@@ -94,6 +97,9 @@ func (r *ruleReader) read(obj []byte) error {
 					return err
 				}
 			}
+		}
+		if part.key == "permission" {
+			r.to = len(r.rules)
 		}
 	}
 	return nil
@@ -160,14 +166,14 @@ func (r *ruleReader) permission(v *hujson.Value) error {
 				if err != nil {
 					return err
 				}
-				r.addKey(action, nameOf(p), effect)
+				r.add(action, nameOf(p), effect)
 			}
 		default:
 			if _, ok := stringOf(&m.Value); !ok {
 				return r.err(&m.Value, key+"."+name, "must be a string or an object")
 			}
 			if effects[i] != "" {
-				r.addKey(action, "*", effects[i])
+				r.add(action, "*", effects[i])
 			}
 		}
 	}
@@ -239,16 +245,34 @@ func (r *ruleReader) permissions(v *hujson.Value) error {
 	return nil
 }
 
-// addKey adds a rule read under permission. In the global springcode file
-// one for a whole action is its switch; of two, the stricter applies.
-func (r *ruleReader) addKey(action, resource, effect string) {
-	if r.switches == nil || action == "*" || resource != "*" {
-		r.add(action, resource, effect)
-		return
+// takeSwitches moves the rules under permission for a whole action to
+// switches; of two for one action the stricter applies. Those the file's
+// permissions list has a rule for, as a whole, stay in file order, as a
+// switch would beat the list's rule. It returns these list rules.
+func (r *ruleReader) takeSwitches(switches map[string]permission.Rule) (locked []permission.Rule) {
+	for _, l := range r.rules[r.to:] {
+		if permission.Universal(l.Resource) {
+			locked = append(locked, l)
+		}
 	}
-	if old, ok := r.switches[action]; !ok || stricter(effect, old.Effect) {
-		r.switches[action] = permission.Rule{Action: action, Resource: "*", Effect: effect, Source: r.file}
+	var rest []permission.Rule
+	for i, rule := range r.rules {
+		if i < r.from || i >= r.to || rule.Action == "*" || rule.Resource != "*" ||
+			slices.ContainsFunc(locked, func(l permission.Rule) bool { return overlap(l.Action, rule.Action) }) {
+			rest = append(rest, rule)
+			continue
+		}
+		if old, ok := switches[rule.Action]; !ok || stricter(rule.Effect, old.Effect) {
+			switches[rule.Action] = rule
+		}
 	}
+	r.rules = rest
+	return locked
+}
+
+// overlap reports whether one of two action patterns covers the other.
+func overlap(a, b string) bool {
+	return permission.Match(a, b, false) || permission.Match(b, a, false)
 }
 
 func (r *ruleReader) add(action, resource, effect string) {

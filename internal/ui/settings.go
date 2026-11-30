@@ -580,7 +580,8 @@ func (a *app) toggleBar() tea.Cmd {
 }
 
 // rule is an action's effect: a change waiting for the turn to end, else the
-// agent's rules. file names the project file that decides it, if one does.
+// agent's rules. file names the config file that keeps its switch from
+// deciding it, if one does: a project file, or the list in the switches' own.
 func (a *app) rule(action string) (effect, file string) {
 	if d, ok := a.pendingRules[action]; ok {
 		return d, ""
@@ -590,11 +591,21 @@ func (a *app) rule(action string) (effect, file string) {
 		rules = a.deps.Agent.Rules
 	}
 	effect, source := rules.Switch(action)
-	if a.deps.Config != nil && source != "" {
-		for _, r := range a.deps.Config.Permissions.Project {
-			if r.Source == source {
-				return effect, filepath.Base(source)
+	if a.deps.Config == nil {
+		return effect, ""
+	}
+	set := a.deps.Config.Permissions
+	for _, r := range set.Project {
+		if source != "" && r.Source == source {
+			return effect, filepath.Base(source)
+		}
+	}
+	for _, r := range set.Locked {
+		if permission.Match(action, r.Action, false) {
+			if source == "" {
+				source = r.Source
 			}
+			return effect, filepath.Base(source)
 		}
 	}
 	return effect, ""
@@ -602,7 +613,7 @@ func (a *app) rule(action string) (effect, file string) {
 
 // cycleRule moves an action's switch to the next of allow, ask, deny. The
 // agent reads its rules while a turn runs, so then the change waits for the
-// turn to end. A project file's rule stays: the switch could not change it.
+// turn to end. A rule that the switch could not change stays.
 func (a *app) cycleRule(action string) tea.Cmd {
 	next := ruleCycle[0]
 	cur, file := a.rule(action)

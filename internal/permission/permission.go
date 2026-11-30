@@ -36,10 +36,13 @@ func (m *Mode) Manual() bool          { return m.manual.Load() }
 func (m *Mode) SetManual(manual bool) { m.manual.Store(manual) }
 
 // Set is the configured rules. Switches, keyed by action, are the rules for
-// an action as a whole that /config changes.
+// an action as a whole that /config changes. Locked are the rules, also in
+// Global, that come after the switches in the switches' own file: an action
+// they cover can have no switch.
 type Set struct {
 	Global, Project []Rule
 	Switches        map[string]Rule
+	Locked          []Rule
 }
 
 // Saver keeps "always" answers across sessions.
@@ -165,7 +168,7 @@ func (s *state) configured(action string) []Rule {
 	if sw, ok := s.switchFor(action); ok {
 		at := 0
 		for i, g := range s.global {
-			if sw.Effect == Deny || universal(g.Resource) && Match(sw.Action, g.Action, false) {
+			if sw.Effect == Deny || Universal(g.Resource) && Match(sw.Action, g.Action, false) {
 				at = i + 1
 			}
 		}
@@ -219,7 +222,7 @@ func (d decider) resource(q Request, resource string) Rule {
 	allow := Rule{Action: q.Action, Resource: "*", Effect: Allow}
 	if q.Inner {
 		by, ok := last(d.configured, q.Action, resource)
-		if !ok || universal(by.Resource) || q.DenyOnly && by.Effect != Deny {
+		if !ok || Universal(by.Resource) || q.DenyOnly && by.Effect != Deny {
 			return allow
 		}
 		return by
@@ -328,7 +331,7 @@ func (r Rules) Switch(action string) (effect, source string) {
 	d := r.decider(action)
 	for _, rules := range [][]Rule{d.configured, d.defaults} {
 		for i := len(rules) - 1; i >= 0; i-- {
-			if by := rules[i]; universal(by.Resource) && Match(action, by.Action, false) {
+			if by := rules[i]; Universal(by.Resource) && Match(action, by.Action, false) {
 				return by.Effect, by.Source
 			}
 		}

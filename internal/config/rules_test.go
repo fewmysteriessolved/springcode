@@ -252,6 +252,51 @@ func TestSpringGlobalSwitches(t *testing.T) {
 	wantLines(t, lines(set.Project), "shell | * | deny")
 }
 
+// The permissions list comes after permission in its file, so a rule there
+// for a whole action keeps what permission says of it from being a switch.
+func TestPermissionsListBeatsSwitch(t *testing.T) {
+	for _, action := range []string{"shell", "bash", "*", "sh*"} {
+		for _, resource := range []string{"*", "**"} {
+			o, _ := srcEnv(t, `{"permission": {"bash": "ask"}}`, `{
+				"permissions": [{"action": "`+action+`", "resource": "`+resource+`", "effect": "deny"}],
+				"permission": {"bash": "allow", "task": {"x": "ask", "*": "ask"}}}`)
+			set := loadSet(t, o)
+			wantEffect(t, set, "shell", "ls", permission.Deny)
+			if _, ok := set.Switches["shell"]; ok || len(set.Locked) != 1 || set.Locked[0].Source != o.SpringGlobal {
+				t.Errorf("%s %s: %+v", action, resource, set)
+			}
+			if _, ok := set.Switches["subagent"]; ok == (action == "*") {
+				t.Errorf("%s: switches %v", action, set.Switches)
+			}
+		}
+	}
+	// What is not a switch stays in file order.
+	o, _ := srcEnv(t, "", `{
+		"tools": {"bash": false},
+		"permission": {"bash": {"a": "ask", "*": "allow", "b": "deny"}},
+		"permissions": [{"action": "shell", "resource": "*", "effect": "ask"}]}`)
+	wantLines(t, lines(loadSet(t, o).Global),
+		"shell | * | deny", "shell | a | ask", "shell | * | allow", "shell | b | deny", "shell | * | ask")
+	// Nor does a list rule for one of the actions a pattern covers lose.
+	o, _ = srcEnv(t, "", `{"permission": {"gh_*": "deny"},
+		"permissions": [{"action": "gh_search", "resource": "*", "effect": "allow"}]}`)
+	set := loadSet(t, o)
+	wantEffect(t, set, "gh_search", "*", permission.Allow)
+	wantEffect(t, set, "gh_other", "*", permission.Deny)
+
+	// Patterned list rules, tools, and earlier files leave the switch.
+	o, _ = srcEnv(t, `{"permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}`, `{
+		"tools": {"bash": false},
+		"permission": {"bash": "allow"},
+		"permissions": [{"action": "shell", "resource": "rm *", "effect": "deny"}]}`)
+	set = loadSet(t, o)
+	wantEffect(t, set, "shell", "ls", permission.Allow)
+	wantEffect(t, set, "shell", "rm x", permission.Deny)
+	if set.Switches["shell"].Effect != permission.Allow || len(set.Locked) != 0 {
+		t.Errorf("%+v", set)
+	}
+}
+
 func TestFileOrder(t *testing.T) {
 	o, _ := srcEnv(t, `{"permission": {"bash": "deny"}}`, `{"permission": {"edit": {"a": "ask"}}}`)
 	oc := filepath.Join(o.ProjectDir, "opencode.json")

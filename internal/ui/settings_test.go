@@ -548,6 +548,49 @@ func TestConfigOpensMCP(t *testing.T) {
 	}
 }
 
+// The global springcode file's permissions list comes after its switches: a
+// row it decides is locked, whether or not the file has a switch for it.
+func TestConfigRowLockedByList(t *testing.T) {
+	for _, c := range []struct {
+		file   string
+		locked bool
+	}{
+		{`{"permission": {"bash": "allow"}, "permissions": [{"action": "shell", "resource": "*", "effect": "deny"}]}`, true},
+		{`{"permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}`, true},
+		{`{"permission": {"bash": "deny"}, "permissions": [{"action": "shell", "resource": "rm *", "effect": "deny"}]}`, false},
+	} {
+		path := springFile(t, c.file)
+		a, ag := configApp(t)
+		cfg, _, err := config.LoadAll(config.LoadOptions{SpringGlobal: path, ProjectDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.deps.Config.Permissions = cfg.Permissions
+		ag.Rules = permission.NewRules(nil, cfg.Permissions, nil)
+		a.openConfig()
+		if got := strings.Contains(plain(a.View()), "deny (set by springcode.jsonc)"); got != c.locked {
+			t.Errorf("%s: shown as locked: %v", c.file, got)
+		}
+		selectConfig(t, a, "Approve shell")
+		a.Update(kp("enter"))
+		b, _ := os.ReadFile(path)
+		if got := a.cfgv.msg == "set by springcode.jsonc; not changed"; got != c.locked {
+			t.Errorf("%s: msg %q", c.file, a.cfgv.msg)
+		}
+		if same := string(b) == c.file; same != c.locked {
+			t.Errorf("%s: file is now %s", c.file, b)
+		}
+		if e := decide(ag.Rules, "shell", "ls"); (e == permission.Deny) != c.locked {
+			t.Errorf("%s: shell = %s", c.file, e)
+		}
+		// Rules on top, as a primary agent's, do not unlock the row.
+		ag.Rules = ag.Rules.With([]permission.Rule{{Action: "shell", Resource: "*", Effect: permission.Ask}})
+		if _, file := a.rule("shell"); (file == "springcode.jsonc") != c.locked {
+			t.Errorf("%s: under an agent: %q", c.file, file)
+		}
+	}
+}
+
 // edit and write are one action: the row changes both, and a restart keeps
 // that.
 func TestConfigEditCoversWrite(t *testing.T) {

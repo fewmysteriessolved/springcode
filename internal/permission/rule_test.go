@@ -83,8 +83,8 @@ func TestUniversal(t *testing.T) {
 		"*": true, "**": true, "* *": true, "** *": true,
 		"": false, " *": false, "* ": false, "*.env": false, "?": false, "* * *": false, "rm *": false,
 	} {
-		if got := universal(p); got != want {
-			t.Errorf("universal(%q) = %v", p, got)
+		if got := Universal(p); got != want {
+			t.Errorf("Universal(%q) = %v", p, got)
 		}
 	}
 }
