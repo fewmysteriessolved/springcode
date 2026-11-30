@@ -19,6 +19,9 @@ The whole effort is seven projects. **This document covers 1–3. Work pauses af
 - `CLAUDE.md` is read where there is no `AGENTS.md`. (Skills still never come from `.claude` folders.)
 - **Auto mode** (default) does not ask; **manual mode** asks, like in Claude Code.
 - A **Usage statistics** entry in the ctrl+p menu: tokens used, per model.
+- One `/undo` goes back to the last message that started a turn (see Undo).
+- The same agent defined in several files is **merged**, as opencode does. This replaces "same name replaces" in the 2026-11-29 addendum.
+- `agents.build` and `agents.plan` settings apply to BUILD and PLAN.
 - The approaches below.
 
 ## Approaches
@@ -33,6 +36,23 @@ The whole effort is seven projects. **This document covers 1–3. Work pauses af
 
 **Goal:** an opencode config file means the same thing in springcode, and no rule is silently ignored.
 
+### Cases that failed on 2026-11-30 (goal 1)
+1. `permissions: [...]` ignored
+2. patterned `permission` maps (`bash: {"rm *": "deny"}`) ignored
+3. `permission: "deny"` left `read` allowed
+4. `skills: [...]` stopped startup
+5. `model: {providerID, model}` stopped startup
+6. `model: "a/b#high"` was an unknown model
+7. `{file:path}` was sent as literal text
+8. config in a parent folder was not found
+9. agent keys `permissions`, `system`, `disabled` ignored, and `temperature` never sent
+
+### What "the project" is
+- For permissions: the working directory and the git repository around it. Paths in either are inside; resources are written relative to the working directory.
+- For undo, snapshots and the project key of saved answers: the repository root. Modified files stay listed for the whole project.
+- Without git, the project is the working directory. A root too large to snapshot (home, `/`, or past the time limit) falls back to the working directory, then to no snapshots, with the existing note.
+- `AGENTS.md` search stops at the repository root. Config search continues to the filesystem root, as opencode.
+
 ### Rules
 - One ordered rule list, `{action, resource, effect}`, effect `allow`/`ask`/`deny`. The **last matching rule wins**. Nothing matching means `ask`.
 - Read from opencode's `permissions` list and from the older `permission` and `tools` forms (string, map, nested map). In one file the order is `tools`, `permission`, `permissions`; files add up from lowest to highest priority. Order inside a `permission` map matters, so it is kept (Go maps lose it).
@@ -40,7 +60,11 @@ The whole effort is seven projects. **This document covers 1–3. Work pauses af
 - Wildcards as `util/wildcard.ts`: `*`, `?`, and a trailing ` *` that also matches no arguments. File paths ignore case on macOS.
 - File resources are relative to the project inside it, absolute outside it. A path outside the project also needs `external_directory`.
 - Several resources in one call: deny beats ask beats allow.
-- Agent definitions accept opencode's current keys (`permissions`, `system`, `disabled`) beside the older ones. Their rules layer on top of the global ones.
+- `~` and `$HOME` are expanded in `read`, `edit` and `external_directory` rules, not in shell rules.
+- Agent definitions accept opencode's current keys (`permissions`, `system`, `disabled`) beside the older ones. Their rules layer on top of the global ones. Agent files are also found in nested folders and in the singular `agent/` folder.
+- Definitions of one agent merge field by field, later files winning; **their rules are appended**, so a later file can't drop an earlier `deny` without saying so. `disabled` removes the agent.
+- `agents.build` and `agents.plan` apply permissions, model, prompt and steps to BUILD and PLAN. PLAN's own limits (no edits, shell and MCP ask) stay on top: such a rule may tighten them, not loosen them. These two can't be disabled, hidden or made sub-agents.
+- **`/config` rows** set only an action's `*` rule, placed below every patterned rule for that action, so a switch never cancels a `deny` pattern. Existing patterns and comments in the file are kept. A row decided by a project file says so instead of appearing to change. When an existing springcode file has both `edit` and `write`, the stricter one applies.
 
 ### Shell commands
 - The command is parsed into its simple commands, including those inside chains, pipes, subshells, command substitutions and `sh -c` strings. Each is checked as a `shell` resource. Folders it changes into or names as arguments outside the project are checked as `external_directory`.
@@ -104,8 +128,10 @@ A second setting beside BUILD/PLAN. It only picks the **default** rules; the use
 - The chat shows `retrying in 4s (2/10): <reason>`; esc stops it. Partial text from a failed attempt is replaced. `--print` doesn't retry once text has been printed.
 
 ### Undo and redo
-- `/undo` takes back the last user message and everything after it, restores the files those turns changed, and puts the message back in the input. Repeating goes further back. `/redo` brings it all back. Sending a new message makes the undo final.
-- A snapshot of the project is taken before each turn and after each model step that ran tools, in the existing shadow git repo. Only files that changed in the undone turns are restored; others are untouched. The current state is saved first, so redo works.
+- **One undo step** starts at a typed message that started a turn. It includes steering messages, queued-up sub-agent reports and the automatic turns they start, up to the next step. A message sent after the turn ended starts its own step. An `@agent` launch is its own step.
+- `/undo` takes back the last step, restores the files it changed, and puts the starting message back in the input. Repeating goes further back. `/redo` brings it all back. Only a newly typed message makes the undo final.
+- A snapshot is taken before and after each model step that ran tools, **sub-agents included**, in the existing shadow git repo. A sub-agent's edits belong to the step that launched it, even when they land after that turn ended. Only files changed inside those intervals are restored, to their state before the step.
+- `!` commands and the user's own edits are not taken back, unless they touched a file the agent changed in the same step. The current state is saved first, so redo brings everything back.
 - `/undo` stops a running turn first. While sub-agents run it refuses, because their edits can't be told apart.
 - Not undone, and said so in the row: git-ignored files, anything outside the project, and turns without a snapshot (old sessions, huge folders). For those, only messages are taken back.
 - Snapshots are kept for 30 days.
@@ -127,6 +153,7 @@ A second setting beside BUILD/PLAN. It only picks the **default** rules; the use
   lmonster/muse-glimmer          203    160k       –     40k    200k
   ```
 - left/right changes the period: today, 7 days, 30 days, this year, all time. Models are sorted by total. `cached` is part of `input`; reasoning tokens are part of `output`, and each is counted once in `total`. A cost column appears when a listed model has `cost` in config, and is `–` for the others.
+- Title and summary requests never enter the current context, so the context section shows them as one separate line, `other requests 2.1k`, for the session.
 - **Every request the server was sent is recorded:** main chat, sub-agents, `--print`, compaction summaries, titles, retries and stopped turns. Undoing a turn or deleting a session doesn't remove its usage.
 - Stored in an append-only log in the data directory, safe with several springcode processes: time, provider/model, project, session, kind, token counts, and whether they were estimated. No prompt text. It doesn't live in the session files, so reading it is quick and deletion doesn't lose it.
 - Where the server reports no usage, the existing estimate is used and the number is marked `~`.
@@ -155,7 +182,7 @@ New line kinds for compaction, undo, redo and undo-made-final, next to the exist
 - **`/editor`** opens the text in `$VISUAL` or `$EDITOR`.
 
 ### Sessions
-- **Titles** are written by the model after the first turn (opencode's title prompt), using `agents.title.model` or `small_model`, else the current model. `"titles": false` keeps today's first-message titles.
+- **Titles** are written by the model after the first turn (opencode's title prompt), using `agents.title.model` or `small_model`, else the current model. A model that isn't loaded on LM Studio is never loaded for this, and nothing is asked: the current model is used. The same holds for a `compaction` agent's model. `"titles": false` keeps today's first-message titles.
 - `/rename`, `/fork` (from any of your messages), `/export` (Markdown or JSON, to a file or the clipboard), `/timeline` (jump to a message), `/find` (search the chat).
 - The session list gets a filter, and ctrl+d deletes a session and its sub-agent sessions after a confirmation.
 
@@ -169,6 +196,7 @@ New line kinds for compaction, undo, redo and undo-made-final, next to the exist
 
 ## Non-goals
 
+- `default_agent` (project 5). System-wide and MDM-managed config.
 - Anything from projects 4–7, including configurable keybinds and new CLI subcommands.
 - opencode's `/usage` (OpenCode Console limits and spend, tied to its hosted service), and the `stats` CLI subcommand (project 5).
 - Session tabs, stash, side questions (`/btw`), moving sessions, MCP prompts and resources.
@@ -198,6 +226,7 @@ New line kinds for compaction, undo, redo and undo-made-final, next to the exist
 - `/undo` refuses while sub-agents run.
 - Generated titles are on by default, at the cost of one small request per session.
 - Usage statistics is in project 2, and per-model rows and periods are added to opencode's screen.
+- `/config` switches sit below patterned rules; unloaded models are never loaded for titles or summaries; what "the project" means.
 - Keys: shift+tab for auto/manual, ctrl+q to queue.
 
 ## Left to the builder
