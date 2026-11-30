@@ -12,7 +12,7 @@ type Request struct {
 	Action    string
 	Resources []string
 	Save      []string // what "always" persists; nil: session only
-	Inner     bool     // only non-universal configured rules apply; no match means allow
+	Inner     bool     // only a non-universal configured rule counts, when it is the last match; else allow
 	DenyOnly  bool     // only a deny counts
 	NoAlways  bool     // "always" answers, given or saved, do not settle it
 }
@@ -215,14 +215,8 @@ func (d decider) rule(action, resource string) Rule {
 func (d decider) resource(q Request, resource string) Rule {
 	allow := Rule{Action: q.Action, Resource: "*", Effect: Allow}
 	if q.Inner {
-		var scoped []Rule
-		for _, c := range d.configured {
-			if !universal(c.Resource) {
-				scoped = append(scoped, c)
-			}
-		}
-		by, ok := last(scoped, q.Action, resource)
-		if !ok || q.DenyOnly && by.Effect != Deny {
+		by, ok := last(d.configured, q.Action, resource)
+		if !ok || universal(by.Resource) || q.DenyOnly && by.Effect != Deny {
 			return allow
 		}
 		return by
@@ -276,8 +270,8 @@ func (r Rules) Decide(reqs ...Request) Decision {
 }
 
 // Always records an "always" answer. What a request wants saved goes to the
-// Saver; the others, or all without a Saver, are granted for the session,
-// for every resource of the action. Nothing is granted when saving fails.
+// Saver, and without one is not remembered. The others are granted for the
+// session, for every resource of the action, unless saving fails.
 func (r *Rules) Always(asks []Request) error {
 	r.init()
 	var save []Rule
@@ -286,7 +280,7 @@ func (r *Rules) Always(asks []Request) error {
 		action := NormalizeAction(q.Action)
 		switch {
 		case q.NoAlways || q.Inner:
-		case q.Save != nil && r.saved != nil:
+		case q.Save != nil:
 			for _, p := range q.Save {
 				save = append(save, Rule{Action: action, Resource: p, Effect: Allow})
 			}
@@ -294,7 +288,7 @@ func (r *Rules) Always(asks []Request) error {
 			grant = append(grant, action)
 		}
 	}
-	if len(save) > 0 {
+	if len(save) > 0 && r.saved != nil {
 		if err := r.saved.Add(save); err != nil {
 			return err
 		}

@@ -221,6 +221,18 @@ func TestAlwaysSaveFails(t *testing.T) {
 	check(t, r, "external_directory", "/x/*", Ask)
 }
 
+// Without a Saver, an answer that should be saved is not remembered at all:
+// "git commit *" must not become every shell command.
+func TestAlwaysSaveWithoutSaver(t *testing.T) {
+	r := manual()
+	err := r.Always([]Request{req("external_directory", "/x/*"), {Action: "shell", Resources: []string{"ls"}, Save: []string{"ls *"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, r, "shell", "ls", Ask)
+	check(t, r, "external_directory", "/x/*", Allow)
+}
+
 func TestSwitchPlacement(t *testing.T) {
 	for _, global := range [][]Rule{
 		{rule("shell", "*", Ask), rule("shell", "rm *", Deny)},
@@ -322,6 +334,11 @@ func TestInner(t *testing.T) {
 		{manual(rule("*", "*", Deny)), Allow},
 		{manual(rule("shell", "rm *", Deny), rule("shell", "rm x", Allow)), Allow},
 		{manual().With([]Rule{rule("shell", "rm *", Deny)}), Deny},
+		// A later universal rule overrides a pattern, as for the plain command.
+		{manual(rule("shell", "rm *", Deny), rule("shell", "*", Allow)), Allow},
+		{manual(rule("shell", "*", Allow), rule("shell", "rm *", Deny)), Deny},
+		{manual(rule("shell", "rm *", Ask), rule("*", "* *", Deny)), Allow},
+		{manual(rule("shell", "rm *", Deny)).With([]Rule{rule("shell", "*", Ask)}), Allow},
 	} {
 		if got := c.r.Decide(inner).Effect; got != c.want {
 			t.Errorf("got %s want %s", got, c.want)
