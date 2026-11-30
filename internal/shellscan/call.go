@@ -15,20 +15,28 @@ var wrappers = map[string]int{
 	"genv": 0, "gnohup": 0, "gnice": 0, "gtime": 0, "gtimeout": 1, "gstdbuf": 0, "gxargs": 0,
 	"arch": 0, "busybox": 0, "caffeinate": 0, "chroot": 1, "flock": 1, "ionice": 0, "jobs": 0, "pkexec": 0,
 	"chrt": 1, "nsenter": 0, "systemd-run": 0, "taskset": 1, "unshare": 0,
-	"script": 1, "setsid": 0, "strace": 0, "toybox": 0, "zargs": 0,
+	"script": 1, "unbuffer": 0, "xvfb-run": 0, "setsid": 0, "strace": 0, "toybox": 0, "zargs": 0,
 	"-": 0, "noglob": 0, "nocorrect": 0, "repeat": 1, // zsh
 }
 
 var shells = []string{"sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "rbash", "fish", "csh", "tcsh"}
 
+// shell is the shell a name stands for, such as bash for bash-5.2, or "".
+func shell(b string) string {
+	if name := strings.TrimRight(b, "0123456789.-"); slices.Contains(shells, name) {
+		return name
+	}
+	return ""
+}
+
 // runsCommands reports whether a call can run a command its arguments give.
 func runsCommands(ws []word) bool {
 	b := base(ws[0].text)
-	if _, ok := wrappers[b]; ok || slices.Contains(shells, b) {
+	if _, ok := wrappers[b]; ok || shell(b) != "" {
 		return true
 	}
 	switch b {
-	case "su", "runuser", "find", "gfind", "fd", "fdfind":
+	case "su", "runuser", "sg", "newgrp", "find", "gfind", "fd", "fdfind":
 		return true
 	}
 	return false
@@ -119,12 +127,16 @@ func (c *call) part(p part) {
 		s.opaque("a command name that isn't literal")
 		return
 	}
+	if len(name.text) > 1 && name.text[0] == '-' {
+		s.opaque("a command name that is a flag") // bash passes `time -f` on
+		return
+	}
 	b := base(name.text)
 	if p.builtin {
 		c.builtin(b, args)
 	}
-	if slices.Contains(shells, b) {
-		c.shell(b, args, p.replaced)
+	if sh := shell(b); sh != "" {
+		c.shell(sh, args, p.replaced)
 		return
 	}
 	extra, wrapper := wrappers[b]
@@ -135,7 +147,11 @@ func (c *call) part(p part) {
 	case "parallel", "at", "batch":
 		s.opaque(b + " runs commands built at run time")
 		return
-	case "su", "runuser":
+	case "su", "runuser", "sg", "newgrp":
+		if b == "runuser" && givesUser(args) {
+			wrapper = true
+			break
+		}
 		if !c.commandFlag(args, p.replaced) {
 			s.opaque(b + " starts a shell that reads commands")
 		}
@@ -166,7 +182,7 @@ func (c *call) part(p part) {
 		if !s.spend(1) {
 			return
 		}
-		if !w.flag() && !w.assignment() {
+		if !w.flag() && !w.assignment(b) {
 			c.spelling(p.start+1+i, p.end)
 		}
 	}
@@ -191,22 +207,23 @@ func (c *call) candidates(b string, p part, extra int) bool {
 			afterFlag = b != "command" && b != "builtin" && w.text != "--"
 			continue
 		}
-		if w.assignment() {
+		if w.assignment(b) {
 			afterFlag = false
 			continue
 		}
+		unsureWord := afterFlag || w.maybeAssignment()
 		if sure+unsure >= extra {
 			next := p
 			next.start = i
 			c.queue(next)
 			if b == "watch" {
-				c.joined(next, afterFlag)
+				c.joined(next, unsureWord)
 			}
-			if !afterFlag && sure >= extra {
+			if !unsureWord && sure >= extra {
 				return true
 			}
 		}
-		if afterFlag {
+		if unsureWord {
 			unsure++
 		} else {
 			sure++
@@ -217,10 +234,10 @@ func (c *call) candidates(b string, p part, extra int) bool {
 }
 
 // options is how many of a wrapper's arguments may belong to itself.
-func options(args []word) int {
+func options(b string, args []word) int {
 	afterFlag := false
 	for i, w := range args {
-		if !w.flag() && !w.assignment() && !afterFlag {
+		if !w.flag() && !w.assignment(b) && !w.maybeAssignment() && !afterFlag {
 			return i
 		}
 		afterFlag = w.flag()
@@ -231,7 +248,7 @@ func options(args []word) int {
 // startsShell reports whether a wrapper without a command runs a shell.
 func startsShell(b string, args []word) bool {
 	switch b {
-	case "script", "chroot":
+	case "script", "chroot", "pkexec", "unshare", "nsenter", "runuser":
 		return true
 	case "sudo", "doas":
 		return slices.ContainsFunc(args, func(w word) bool {
@@ -244,10 +261,17 @@ func startsShell(b string, args []word) bool {
 	return false
 }
 
+// givesUser reports whether runuser has -u, and so a program to run.
+func givesUser(args []word) bool {
+	return slices.ContainsFunc(args[:options("runuser", args)], func(w word) bool {
+		return strings.HasPrefix(w.text, "-u") || w.text == "--user" || strings.HasPrefix(w.text, "--user=")
+	})
+}
+
 // replaceStrings are the texts an xargs replaces in its command.
 func replaceStrings(args []word) []string {
 	var out []string
-	for i, w := range args[:options(args)] {
+	for i, w := range args[:options("xargs", args)] {
 		var rest string
 		if long, ok := strings.CutPrefix(w.text, "--replace"); ok {
 			rest = strings.TrimPrefix(long, "=")
@@ -449,38 +473,42 @@ func fromInput(w word) bool {
 	return p == "/dev/stdin" || p == "/dev/tty" || strings.HasPrefix(p, "/dev/fd/") || strings.HasPrefix(p, "/proc/")
 }
 
-// commandFlag scans the text of a -c flag and reports whether there is one.
+// commandFlag scans the texts of -c flags and reports whether there are any.
 func (c *call) commandFlag(args []word, replaced []string) bool {
+	found := false
 	for i, w := range args {
 		if !w.flag() {
 			continue
 		}
-		value, found := w, false
-		for _, long := range []string{"--command=", "--session-command=", "-c"} {
-			if rest, ok := strings.CutPrefix(w.text, long); ok && rest != "" {
-				value.text, found = rest, true
-				break
+		flag, rest, attached := strings.Cut(w.text, "=")
+		if strings.HasPrefix(flag, "--") {
+			// long flags can be shortened
+			if len(flag) < len("--c") || !strings.HasPrefix("--command", flag) && !strings.HasPrefix("--session-command", flag) {
+				continue
 			}
-		}
-		switch {
-		case found:
-		case w.text == "--command" || w.text == "--session-command" || !strings.HasPrefix(w.text, "--") && strings.HasSuffix(w.text, "c"):
-			if i+1 >= len(args) {
-				return false
-			}
-			value = args[i+1]
-		default:
+		} else if at := strings.IndexByte(w.text, 'c'); at > 0 {
+			rest = w.text[at+1:]
+			attached = rest != ""
+		} else {
 			continue
 		}
+		value := w
+		value.text = rest
+		if !attached {
+			if i+1 >= len(args) {
+				continue
+			}
+			value = args[i+1]
+		}
 		c.run(value, replaced)
-		return true
+		found = true
 	}
-	return false
+	return found
 }
 
 // splitString scans the text of env's -S flag, which holds further arguments.
 func (c *call) splitString(args []word, replaced []string) {
-	for i, w := range args[:options(args)] {
+	for i, w := range args[:options("env", args)] {
 		if !w.flag() {
 			continue
 		}

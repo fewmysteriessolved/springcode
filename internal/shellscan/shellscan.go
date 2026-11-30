@@ -200,7 +200,10 @@ func save(ws []word) string {
 		raw[i] = ws[i].src
 	}
 	raw = prefix(raw)
-	for _, w := range ws[:len(raw)] {
+	for i, w := range ws[:len(raw)] {
+		if i > 0 && strings.HasPrefix(w.text, "-") {
+			return "" // a flag doesn't name a command
+		}
 		// Rules read * and ? as wildcards and \ as /.
 		if !w.literal || w.text == "" || strings.ContainsAny(w.text+w.src, `*?[\`) || strings.ContainsFunc(w.text, unicode.IsSpace) {
 			return ""
@@ -270,7 +273,7 @@ func (s *scanner) evaluation(n syntax.Node) {
 	case *syntax.ExtGlob:
 		// Its pattern is not parsed, and zsh can run code from it.
 		s.opaque("an extended glob")
-	case *syntax.ArithmExp, *syntax.ArithmCmd, *syntax.LetClause:
+	case *syntax.ArithmExp, *syntax.ArithmCmd, *syntax.LetClause, *syntax.CStyleLoop:
 		s.evaluates = true
 	case *syntax.ParamExp:
 		if n.Exp != nil && n.Exp.Op == syntax.OtherParamOps && n.Exp.Word != nil && n.Exp.Word.Lit() == "P" {

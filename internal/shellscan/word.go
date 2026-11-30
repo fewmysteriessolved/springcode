@@ -18,10 +18,26 @@ type word struct {
 	known   bool   // path is the whole word
 }
 
+// assignment matches what zsh reads as an assignment.
 var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
 
-func (w word) flag() bool       { return strings.HasPrefix(w.prefix, "-") }
-func (w word) assignment() bool { return assignment.MatchString(w.src) }
+func (w word) flag() bool { return strings.HasPrefix(w.prefix, "-") }
+
+// assignment reports whether a wrapper surely takes the word as a variable.
+// env and sudo take any text with a =, quoted too, but sudo none from a path.
+func (w word) assignment(wrapper string) bool {
+	switch wrapper {
+	case "env", "genv", "sudo", "doas":
+		name, _, ok := strings.Cut(w.prefix, "=")
+		return ok && name != "" && !strings.Contains(name, "/")
+	}
+	return false
+}
+
+// maybeAssignment reports whether a wrapper may take the word as a variable.
+func (w word) maybeAssignment() bool {
+	return assignment.MatchString(w.src) || strings.Contains(w.prefix, "/") && strings.Contains(w.prefix, "=")
+}
 
 // contains reports whether the word has one of subs in it.
 func (w word) contains(subs []string) bool {

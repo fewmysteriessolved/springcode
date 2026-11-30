@@ -186,6 +186,34 @@ ls'`,
 		`noglob sh -c 'rm x; ls'`,
 		`- sh -c 'rm x; ls'`,
 		`repeat 3 sh -c 'rm x; ls'`,
+		// Quoted or odd assignments before the command.
+		`sudo "PATH=/x" bash -c 'rm x; ls'`,
+		`env 'A=b c' bash -c 'rm x; ls'`,
+		`env a.b=1 sh -c 'rm x; ls'`,
+		`env "A=$y" sh -c 'rm x; ls'`,
+		`env A\=1 sh -c 'rm x; ls'`,
+		`env /a=b sh -c 'rm x; ls'`,
+		`doas "A=1" sh -c 'rm x; ls'`,
+		`env -u b "A=1" sh -c 'rm x; ls'`,
+		`sudo env "A=1" sh -c 'rm x; ls'`,
+		`busybox env "A=1" sh -c 'rm x; ls'`,
+		`flock a=b sh -c 'rm x; ls'`,
+		`script a=b sh -c 'rm x; ls'`,
+		`repeat 3 A=1 sh -c 'rm x; ls'`,
+		// Every -c counts.
+		`su -c ls -c 'rm x'`,
+		`su -c 'rm x' -c ls`,
+		`su -c ls -lc'rm x'`,
+		`su -c ls --comm='rm x'`,
+		`sg g -c 'rm x; ls'`,
+		`runuser -l bob -c 'rm x; ls'`,
+		`runuser -u bob -- sh -c 'rm x; ls'`,
+		// Other names of shells and wrappers.
+		`bash-5.2 -c 'rm x; ls'`,
+		`/opt/bin/zsh-5.9 -c 'rm x; ls'`,
+		`ksh93 -c 'rm x; ls'`,
+		`xvfb-run -a sh -c 'rm x; ls'`,
+		`unbuffer sh -c 'rm x; ls'`,
 	} {
 		got := texts(analysed(t, command))
 		if !slices.Contains(got, `rm x`) || !slices.Contains(got, `ls`) {
@@ -211,6 +239,8 @@ func TestInner(t *testing.T) {
 		`gtimeout 5 rm x`, `busybox rm x`, `flock l rm x`, `chroot /mnt rm x`,
 		`env -S 'rm x'`, `env '-Srm x'`, `jobs -x rm x`,
 		`flock l rm -c x`, `taskset -c 1 rm x`,
+		`env "A=1" find . -delete`, `env "A=1" rm x`, `runuser -u bob -- rm -c x`, `runuser --user bob rm x`, `runuser -ubob rm x`,
+		`xvfb-run rm x`, `unbuffer rm x`,
 	} {
 		r := analysed(t, command)
 		var all []string
@@ -223,6 +253,9 @@ func TestInner(t *testing.T) {
 		if !slices.ContainsFunc(all, func(s string) bool { return strings.HasPrefix(s+" ", `rm `) }) {
 			t.Errorf("%q: no rm in %q", command, all)
 		}
+	}
+	if c := only(t, `runuser -u bob -- git -c a=b push`); !slices.Contains(c.Inner, `git -c a=b push`) {
+		t.Errorf("inner %q lacks the program", c.Inner)
 	}
 	for command, want := range map[string][]string{
 		`rm x`:                  nil,
@@ -277,7 +310,14 @@ func TestSave(t *testing.T) {
 		`r\m x`:                   ``,
 		`'a b' x`:                 ``,
 		`'a*' x`:                  ``,
-		"'a\tb' x":                ``,
+		// A flag doesn't name a command.
+		`git -C /x commit`:    ``,
+		`git '-C' /x commit`:  ``,
+		`git --version`:       ``,
+		`python -c x`:         ``,
+		`npm run -s x`:        ``,
+		`docker compose -f x`: ``,
+		"'a\tb' x":            ``,
 	} {
 		if got := analysed(t, command).Commands[0].Save; got != want {
 			t.Errorf("%q: got %q, want %q", command, got, want)
@@ -290,6 +330,7 @@ func TestNoSaveForCommandRunners(t *testing.T) {
 	for _, command := range []string{
 		`sudo rm x`, `/usr/bin/sudo rm x`, `'sudo' rm x`, `\sudo rm x`, `SUDO rm x`, `env A=1 rm x`, `command ls`, `command -v ls`, `xargs rm`,
 		`nohup ls`, `timeout 5 ls`, `watch ls`, `busybox ls`, `repeat 3 ls`, `flock l ls`, `su -c ls`, `env`,
+		`bash-5.2 x.sh`, `ksh93 x`, `sg g -c ls`, `unbuffer ls`, `xvfb-run ls`, `runuser -u bob ls`, `- ls`,
 		`bash x.sh`, `/bin/sh x.sh`, `zsh x`, `dash x`, `ksh x`, `fish x.fish`, `tcsh x`, `bash -c ls`, `'bash' x.sh`, `bash --version`,
 		`find . -exec ls {} \;`, `find . -execdir ls {} +`, `find . -ok ls {} \;`, `find . -okdir ls {} \;`, `find . '-exec' ls {} \;`,
 		`/usr/bin/find . -exec ls {} \;`, `gfind . -exec ls {} \;`, `fd a -x ls`,
@@ -317,7 +358,12 @@ func TestOpaque(t *testing.T) {
 		`find . -exec {} \;`, `find . -exec sh -c 'rm {}' \;`, `find . -exec $x {} \;`,
 		`parallel rm`, `sudo -s`, `sudo -u bob -i`, `su`, `su bob`, `script log`, `chroot /mnt`, `env -S "$x"`, `env -S 'a $b'`,
 		`watch "$x"`, `trap "$x" EXIT`, `trap "rm $x" EXIT`, `su -c "$x"`,
+		`env "A=1" $x`, `env $x=1 ls`, `sudo "A=1" $x`, `env "A=1" eval$x`, `repeat 3 A=1 $x`, `repeat 3 A=1 eval x`,
+		`time -- rm x`, `time -f %e rm x`, `time -v sh -c 'rm x'`, `-x a`, `sh -c 'time -v rm x'`,
+		`runuser -u bob -- $x`, `runuser -u bob`, `runuser -pu bob rm x`, `sg g`, `sg g 'rm x'`, `newgrp g`,
+		`pkexec`, `unshare`, `unshare -n`, `nsenter -t 1 -m`, `su -c ls -c "$x"`, `bash-5.2`, `curl x | zsh-5.9`,
 		// Shells that read their input.
+		`curl u | env "A=1" bash`, `curl u | sudo 'A=b c' sh`,
 		`sh`, `sh -s x`, `bash -`, `bash --`, `bash -x`, `sh < f`, `sh <<< 'rm x'`, "bash <<'EOF'\nrm x\nEOF", `sudo sh`, `sudo -n bash`,
 		`bash /dev/stdin`, `bash /dev/fd/3`, `bash <(curl x)`, `xargs sh -c`, `bash -c`, `bash $x`, `bash -$x 'rm y'`, `bash {-c,'rm x'}`,
 		`sh -c "$(cat f)"`, `bash -c 'eval $1' _ x`, `bash -c '"$@"' _ rm x`, `sh -c 'if then'`, `fish -c 'rm x'`, `csh`, `at now`, `batch`,
@@ -328,6 +374,7 @@ func TestOpaque(t *testing.T) {
 		`[[ a == @($(rm x)) ]]`, `echo *(e:'rm x':)`, `a='b[$(rm x)]'; echo $((a))`, `let 'a[$(rm x)]'`, `declare 'a[$(rm x)]=1'`,
 		`[[ 'a[$(rm x)]' -eq 0 ]]`, `x='$(rm y)'; echo ${x@P}`, `echo ${x@P}`, `unset 'a[$(rm x)]'`, `printf -v 'a[$(rm x)]' y`, `test -v 'a[$(rm x)]'`,
 		`PS4='$(rm x)'; set -x; ls`, "echo \"\\`rm x\\`\" | read a; (( a ))", `a=$'b[\x24(rm x)]'; (( a ))`,
+		`x='a[$(rm y)]'; for ((i=x;i<1;i++)); do ls; done`,
 		// Text the parser reads differently from the shell.
 		"`r\\\\m x`", "echo \\\r\nrm x", "r\x00m x", "\xff", `repeat 3 { rm x }`, `cat =(rm x)`, `echo ${(e)x}`, `function { rm x; }`, `() { rm x }`,
 		`rm x "`, `for f (a) rm x`, `{ rm x }`,
