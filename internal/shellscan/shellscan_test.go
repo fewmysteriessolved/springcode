@@ -293,14 +293,10 @@ func TestNoSaveForCommandRunners(t *testing.T) {
 		`bash x.sh`, `/bin/sh x.sh`, `zsh x`, `dash x`, `ksh x`, `fish x.fish`, `tcsh x`, `bash -c ls`, `'bash' x.sh`, `bash --version`,
 		`find . -exec ls {} \;`, `find . -execdir ls {} +`, `find . -ok ls {} \;`, `find . -okdir ls {} \;`, `find . '-exec' ls {} \;`,
 		`/usr/bin/find . -exec ls {} \;`, `gfind . -exec ls {} \;`, `fd a -x ls`,
+		`find . -name x`, `find . -delete`, `find`, `'find' .`, `/usr/bin/find .`, `gfind .`, `fd a`, `fdfind a`,
 	} {
 		if got := analysed(t, command).Commands[0].Save; got != "" {
 			t.Errorf("%q: got %q, want none", command, got)
-		}
-	}
-	for command, want := range map[string]string{`find . -name x`: `find *`, `find . -delete`: `find *`, `fd a`: `fd *`} {
-		if got := only(t, command).Save; got != want {
-			t.Errorf("%q: got %q, want %q", command, got, want)
 		}
 	}
 	r := analysed(t, `sudo bash -c 'git commit -m x; ls'`)
