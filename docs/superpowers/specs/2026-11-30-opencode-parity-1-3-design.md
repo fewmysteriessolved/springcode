@@ -18,6 +18,7 @@ The whole effort is seven projects. **This document covers 1–3. Work pauses af
 - Edits and shell commands are **allowed by default**.
 - `CLAUDE.md` is read where there is no `AGENTS.md`. (Skills still never come from `.claude` folders.)
 - **Auto mode** (default) does not ask; **manual mode** asks, like in Claude Code.
+- A **Usage statistics** entry in the ctrl+p menu: tokens used, per model.
 - The approaches below.
 
 ## Approaches
@@ -109,6 +110,29 @@ A second setting beside BUILD/PLAN. It only picks the **default** rules; the use
 - Not undone, and said so in the row: git-ignored files, anything outside the project, and turns without a snapshot (old sessions, huge folders). For those, only messages are taken back.
 - Snapshots are kept for 30 days.
 
+### Usage statistics
+**Why (owner):** see how many tokens were used with which model.
+
+- **Usage statistics** in the ctrl+p menu, and `/stats`. Full screen; esc goes back.
+- opencode's screen shows the year's total, an activity calendar, best streak, active days and sessions, but **no models** (those are only in its `opencode stats --models` command). springcode shows both on one screen:
+  ```
+  springcode / stats                          ‹ this year ›
+                     4.8M  TOKENS
+  M  · ■ ■ · ■ …   activity calendar
+  12 days best streak · 41 active days · 96 sessions
+
+  model                     requests   input  cached  output   total
+  lmonster/qwen3.8-27b ████      812    3.1M       –    410k    3.5M
+  openrouter/qwen3-coder ██      140    980k    610k    120k    1.1M
+  lmonster/muse-glimmer          203    160k       –     40k    200k
+  ```
+- left/right changes the period: today, 7 days, 30 days, this year, all time. Models are sorted by total. `cached` is part of `input`; reasoning tokens are part of `output`, and each is counted once in `total`. A cost column appears when a listed model has `cost` in config, and is `–` for the others.
+- **Every request the server was sent is recorded:** main chat, sub-agents, `--print`, compaction summaries, titles, retries and stopped turns. Undoing a turn or deleting a session doesn't remove its usage.
+- Stored in an append-only log in the data directory, safe with several springcode processes: time, provider/model, project, session, kind, token counts, and whether they were estimated. No prompt text. It doesn't live in the session files, so reading it is quick and deletion doesn't lose it.
+- Where the server reports no usage, the existing estimate is used and the number is marked `~`.
+- Cached and reasoning counts are read from the response's usage details when the server sends them.
+- springcode records no usage today, so **counting starts with this version**; older sessions can't be filled in. It is therefore built first in project 2.
+
 ### Session file
 New line kinds for compaction, undo, redo and undo-made-final, next to the existing meta and message lines. Loading replays them. Existing sessions open unchanged.
 
@@ -146,6 +170,7 @@ New line kinds for compaction, undo, redo and undo-made-final, next to the exist
 ## Non-goals
 
 - Anything from projects 4–7, including configurable keybinds and new CLI subcommands.
+- opencode's `/usage` (OpenCode Console limits and spend, tied to its hosted service), and the `stats` CLI subcommand (project 5).
 - Session tabs, stash, side questions (`/btw`), moving sessions, MCP prompts and resources.
 - Sandboxing. PowerShell and Windows.
 
@@ -172,6 +197,7 @@ New line kinds for compaction, undo, redo and undo-made-final, next to the exist
 - No background compaction, and the 40% buffer limit.
 - `/undo` refuses while sub-agents run.
 - Generated titles are on by default, at the cost of one small request per session.
+- Usage statistics is in project 2, and per-model rows and periods are added to opencode's screen.
 - Keys: shift+tab for auto/manual, ctrl+q to queue.
 
 ## Left to the builder
