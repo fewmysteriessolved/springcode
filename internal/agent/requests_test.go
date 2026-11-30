@@ -164,6 +164,11 @@ func TestPlanShellStillAsks(t *testing.T) {
 	if len(asked) != 1 || len(asked[0].Asks) != 2 || asked[0].Action != "shell" || !asked[0].Asks[1].NoAlways {
 		t.Errorf("folder: %+v", asked)
 	}
+	// Only another spelling asks by the rules: the command itself still shows.
+	asked, _ = callTool(t, rules(false, [3]string{"shell", "ls *", "ask"}), true, "shell", shellArgs("sudo ls x"), false)
+	if len(asked) != 1 || len(asked[0].Asks) != 2 || asked[0].Resource != "sudo ls x" {
+		t.Errorf("other spelling: %+v", asked)
+	}
 	asked, _ = callTool(t, rules(false), true, "srv_do", map[string]string{}, false)
 	if want := []permission.Request{{Action: "srv_do", Resources: []string{"*"}, NoAlways: true}}; len(asked) != 1 || !reflect.DeepEqual(asked[0].Asks, want) {
 		t.Errorf("MCP: %+v", asked)
