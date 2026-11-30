@@ -1,0 +1,430 @@
+package shellscan
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func texts(r Result) []string {
+	var out []string
+	for _, c := range r.Commands {
+		out = append(out, c.Text)
+	}
+	return out
+}
+
+// analysed scans a command that must not be opaque.
+func analysed(t *testing.T, command string) Result {
+	t.Helper()
+	r := Scan(command)
+	if r.Opaque != "" {
+		t.Fatalf("%q is opaque: %s", command, r.Opaque)
+	}
+	return r
+}
+
+// only scans a command that must give one Command.
+func only(t *testing.T, command string) Command {
+	t.Helper()
+	r := analysed(t, command)
+	if len(r.Commands) != 1 {
+		t.Fatalf("%q: commands %q, want one", command, texts(r))
+	}
+	return r.Commands[0]
+}
+
+func TestScanCommands(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    []string
+	}{
+		{``, nil},
+		{`# rm x`, nil},
+		{`cd /tmp && rm -rf b`, []string{`cd /tmp`, `rm -rf b`}},
+		{`a | b; c &`, []string{`a`, `b`, `c`}},
+		{`a || b |& c`, []string{`a`, `b`, `c`}},
+		{`echo $(rm x)`, []string{`echo $(rm x)`, `rm x`}},
+		{"echo \"`rm x`\"", []string{"echo \"`rm x`\"", `rm x`}},
+		{`echo "${a:-$(rm x)}"`, []string{`echo "${a:-$(rm x)}"`, `rm x`}},
+		{`for f in *; do rm $f; done`, []string{`rm $f`}},
+		{`for f in $(ls); do rm $f; done`, []string{`ls`, `rm $f`}},
+		{`while a; do b; done`, []string{`a`, `b`}},
+		{`if a; then b; elif c; then d; else e; fi`, []string{`a`, `b`, `c`, `d`, `e`}},
+		{`case $x in a) rm y ;; esac`, []string{`rm y`}},
+		{`(rm x)`, []string{`rm x`}},
+		{`{ rm x; }`, []string{`rm x`}},
+		{`! rm x`, []string{`rm x`}},
+		{`time rm x`, []string{`rm x`}},
+		{`coproc rm x`, []string{`rm x`}},
+		{`f() { rm x; }; f`, []string{`rm x`, `f`}},
+		{`diff <(rm x) >(rm y)`, []string{`diff <(rm x) >(rm y)`, `rm x`, `rm y`}},
+		{`[[ $(rm x) ]]`, []string{`rm x`}},
+		{`[[ a =~ (b|$(rm x)) ]]`, []string{`rm x`}},
+		{`echo $(( $(rm x) + 1 ))`, []string{`echo $(( $(rm x) + 1 ))`, `rm x`}},
+		{`(( $(rm x) ))`, []string{`rm x`}},
+		{`echo ${a[$(rm x)]}`, []string{`echo ${a[$(rm x)]}`, `rm x`}},
+		{`a[$(rm x)]=1`, []string{`rm x`}},
+		{`a=($(rm x))`, []string{`rm x`}},
+		{`A=$(rm x)`, []string{`rm x`}},
+		{`export A=$(rm x)`, []string{`rm x`}},
+		{`A=1`, nil},
+		{`export A=1`, nil},
+		{`FOO=1 rm x`, []string{`rm x`}},
+		{"ls\nrm x", []string{`ls`, `rm x`}},
+		{"rm \\\n  x", []string{"rm \\\n  x"}},
+		{"cat <<EOF\nrm x\nEOF", []string{`cat`}},
+		{"cat <<'EOF'\n$(rm x)\nEOF", []string{`cat`}},
+		{"cat <<EOF\n$(rm x)\nEOF", []string{`cat`, `rm x`}},
+		{"cat <<EOF | sort; rm y\nrm x\nEOF", []string{`cat`, `sort`, `rm y`}},
+		{`cat <<< "$(rm x)"`, []string{`cat`, `rm x`}},
+		{`ls > $(rm x)`, []string{`ls`, `rm x`}},
+		{`exec > f`, []string{`exec`}},
+	} {
+		if got := texts(analysed(t, tc.command)); !slices.Equal(got, tc.want) {
+			t.Errorf("%q: got %q, want %q", tc.command, got, tc.want)
+		}
+	}
+}
+
+func TestRedirectsInText(t *testing.T) {
+	for command, want := range map[string]string{
+		`rm x > /tmp/o`:        `rm x`,
+		`> /tmp/o rm x`:        `rm x`,
+		`rm > /tmp/o x`:        `rm > /tmp/o x`,
+		`rm x 2>&1 </dev/null`: `rm x`,
+	} {
+		if got := only(t, command).Text; got != want {
+			t.Errorf("%q: got %q, want %q", command, got, want)
+		}
+	}
+	if c := only(t, `rm > /tmp/o x`); !slices.Contains(c.Inner, `rm x`) {
+		t.Errorf("inner %q lacks the words without the redirect", c.Inner)
+	}
+}
+
+func TestRedirectWithoutCall(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    Command
+		paths   []string
+	}{
+		{`> main.go`, Command{Text: `> main.go`}, []string{`main.go`}},
+		{`>> log`, Command{Text: `>> log`}, []string{`log`}},
+		{`< in`, Command{Text: `< in`}, []string{`in`}},
+		{`> /etc/x;`, Command{Text: `> /etc/x`}, []string{`/etc/x`}},
+		{`>/dev/null`, Command{Text: `>/dev/null`}, nil},
+		{`> a 2> b`, Command{Text: `> a 2> b`}, []string{`a`, `b`}},
+		{`A=1 > f`, Command{Text: `A=1 > f`}, []string{`f`}},
+		{`export A=1 > f`, Command{Text: `export A=1 > f`}, []string{`f`}},
+		{`[[ a ]] > f`, Command{Text: `[[ a ]] > f`}, []string{`f`}},
+		{"<<EOF\nx\nEOF", Command{Text: `<<EOF`}, nil},
+	} {
+		c := only(t, tc.command)
+		if c.Text != tc.want.Text || c.Save != "" || c.Inner != nil {
+			t.Errorf("%q: got %+v, want %+v", tc.command, c, tc.want)
+		}
+		if got := Scan(tc.command).Paths; !slices.Equal(got, tc.paths) {
+			t.Errorf("%q: paths %q, want %q", tc.command, got, tc.paths)
+		}
+	}
+	if got := texts(analysed(t, `> a; rm x`)); !slices.Equal(got, []string{`> a`, `rm x`}) {
+		t.Errorf("got %q", got)
+	}
+	if got := texts(analysed(t, `> $(rm x)`)); !slices.Equal(got, []string{`> $(rm x)`, `rm x`}) {
+		t.Errorf("got %q", got)
+	}
+}
+
+// Commands given as text to something that runs it.
+func TestNestedCommands(t *testing.T) {
+	for _, command := range []string{
+		`sh -c 'rm x; ls'`,
+		`bash -c "rm x; ls"`,
+		`/bin/zsh -c 'rm x; ls'`,
+		`SH -c 'rm x; ls'`,
+		`dash -c 'rm x
+ls'`,
+		`bash -lc 'rm x; ls'`,
+		`bash -euo pipefail -c 'rm x; ls' name arg`,
+		`bash -o pipefail -c 'rm x; ls'`,
+		`bash +x -c 'rm x; ls'`,
+		`bash --norc --rcfile f -c 'rm x; ls'`,
+		`bash -c -- 'rm x; ls'`,
+		`bash -c -x 'rm x; ls'`,
+		`bash -c 'sh -c "rm x; ls"'`,
+		`sudo sh -c 'rm x; ls'`,
+		`sudo -u bob -- sh -c 'rm x; ls'`,
+		`env A=1 B=$b sh -c 'rm x; ls'`,
+		`timeout -s KILL 5 sh -c 'rm x; ls'`,
+		`timeout $t sh -c 'rm x; ls'`,
+		`timeout -v 5 sh -c 'rm x; ls'`,
+		`timeout --foreground 5 sh -c 'rm x; ls'`,
+		`nohup nice -n 5 sh -c 'rm x; ls' &`,
+		`find . -name y | xargs -0 -n1 sh -c 'rm x; ls'`,
+		`find . -exec sh -c 'rm x; ls' _ {} \;`,
+		`find . -exec sudo sh -c 'rm x; ls' _ {} +`,
+		`busybox sh -c 'rm x; ls'`,
+		`command sh -c 'rm x; ls'`,
+		`exec -a name sh -c 'rm x; ls'`,
+		`echo $(sh -c 'rm x; ls')`,
+		`trap 'rm x; ls' EXIT`,
+		`builtin trap -- 'rm x; ls' INT TERM`,
+		`watch 'rm x; ls'`,
+		`watch -n 2 'rm x; ls'`,
+		`env -S 'sh -c "rm x; ls"'`,
+		`env -iS 'sh -c "rm x; ls"'`,
+		`env --split-string='sh -c "rm x; ls"'`,
+		`su -c 'rm x; ls' bob`,
+		`su - bob --command='rm x; ls'`,
+		`sudo su bob -c 'rm x; ls'`,
+		`flock /tmp/l -c 'rm x; ls'`,
+		`flock /tmp/l sh -c 'rm x; ls'`,
+		`script -q /dev/null sh -c 'rm x; ls'`,
+		`setsid sh -c 'rm x; ls'`,
+		`noglob sh -c 'rm x; ls'`,
+		`- sh -c 'rm x; ls'`,
+		`repeat 3 sh -c 'rm x; ls'`,
+	} {
+		got := texts(analysed(t, command))
+		if !slices.Contains(got, `rm x`) || !slices.Contains(got, `ls`) {
+			t.Errorf("%q: commands %q lack rm x or ls", command, got)
+		}
+	}
+	r := analysed(t, `sh -c 'cat /etc/a > /etc/b'`)
+	if !slices.Equal(r.Paths, []string{`/etc/a`, `/etc/b`}) {
+		t.Errorf("paths %q", r.Paths)
+	}
+}
+
+func TestInner(t *testing.T) {
+	for _, command := range []string{
+		`'rm' x`, `r\m x`, `"r"m x`, `/bin/rm x`, `\rm x`, `rm  x`, "r\\\nm x", `RM x`, `/bin/RM x`,
+		`sudo -u bob rm x`, `sudo /bin/rm x`, `sudo 'rm' x`, `doas rm x`, `env A=1 rm x`, `command rm x`,
+		`builtin rm x`, `exec rm x`, `nohup rm x`, `nice -n 5 rm x`, `\time -p rm x`, `timeout 5 rm x`,
+		`stdbuf -oL rm x`, `xargs rm`, `watch rm x`, `/usr/bin/sudo rm x`, `sudo env A=1 timeout 5 rm $x`,
+		`find . -exec rm {} ;`, `find . -exec rm {} \;`, `find . -execdir rm {} +`, `find . -ok rm {} \;`,
+		`find . -okdir rm {} \;`, `find . -exec ls {} \; -exec /bin/rm {} \;`, `find . -exec sudo rm {} \;`,
+		`sudo find . -exec rm {} \;`, `find a b -delete`, `fd x -x rm`, `fd x --exec-batch rm {}`,
+		`setsid rm x`, `caffeinate -i rm x`, `noglob rm x`, `nocorrect rm x`, `- rm x`, `repeat 3 rm x`,
+		`gtimeout 5 rm x`, `busybox rm x`, `flock l rm x`, `chroot /mnt rm x`,
+		`env -S 'rm x'`, `env '-Srm x'`, `jobs -x rm x`,
+		`flock l rm -c x`, `taskset -c 1 rm x`,
+	} {
+		r := analysed(t, command)
+		var all []string
+		for _, c := range r.Commands {
+			if c.Text == `rm x` {
+				all = append(all, c.Text)
+			}
+			all = append(all, c.Inner...)
+		}
+		if !slices.ContainsFunc(all, func(s string) bool { return strings.HasPrefix(s+" ", `rm `) }) {
+			t.Errorf("%q: no rm in %q", command, all)
+		}
+	}
+	for command, want := range map[string][]string{
+		`rm x`:                  nil,
+		`rm "$x"`:               nil,
+		`echo 'a'`:              {`echo a`},
+		`'rm' $x`:               {`rm $x`},
+		`/bin/rm x`:             {`rm x`},
+		`sudo -u bob rm x`:      {`bob rm x`, `rm x`, `x`},
+		`find . -exec rm {} \;`: {`find . -exec rm {} ;`, `rm {}`},
+		`find a b -delete`:      {`rm a b`},
+		`command -v rm`:         nil,
+	} {
+		if got := only(t, command).Inner; !slices.Equal(got, want) {
+			t.Errorf("%q: inner %q, want %q", command, got, want)
+		}
+	}
+}
+
+// What follows a flag may be its value, so watch's command is uncertain here.
+func TestUncertainCommandIsInner(t *testing.T) {
+	c := only(t, `watch -d '/bin/rm x; ls'`)
+	for _, want := range []string{`/bin/rm x`, `rm x`, `ls`} {
+		if !slices.Contains(c.Inner, want) {
+			t.Errorf("inner %q lacks %q", c.Inner, want)
+		}
+	}
+}
+
+func TestSave(t *testing.T) {
+	for command, want := range map[string]string{
+		`git commit -m x`:         `git commit *`,
+		`npm run test`:            `npm run test *`,
+		`rm -rf x`:                `rm *`,
+		`docker compose up -d`:    `docker compose up *`,
+		`docker ps`:               `docker ps *`,
+		`git remote add origin u`: `git remote add *`,
+		`unknown a b`:             `unknown *`,
+		`git`:                     `git *`,
+		`ls`:                      `ls *`,
+		`FOO=1 git push`:          `git push *`,
+		`'rm' x`:                  `'rm' *`,
+		`rm > /tmp/o x`:           `rm *`,
+		`rm *.go`:                 `rm *`,
+		`git $x`:                  ``,
+		`git "$(ls)"`:             ``,
+		`git com*`:                ``,
+		`git 'com*'`:              ``,
+		`git c?`:                  ``,
+		`git {a,b}`:               ``,
+		`git 'a b'`:               ``,
+		`git a\ b`:                ``,
+		`r\m x`:                   ``,
+		`'a b' x`:                 ``,
+		`'a*' x`:                  ``,
+		"'a\tb' x":                ``,
+	} {
+		if got := analysed(t, command).Commands[0].Save; got != want {
+			t.Errorf("%q: got %q, want %q", command, got, want)
+		}
+	}
+}
+
+func TestOpaque(t *testing.T) {
+	for _, command := range []string{
+		`eval "$x"`, `$cmd x`, `bash -c "$x"`, `curl x | sh`, `alias a=rm`, `. ./f`, `if then`,
+		// Command names that are not literal.
+		`eval ls`, `source f`, `"$cmd" x`, `$(echo rm) x`, `r$x y`, `/bin/r? x`, `[r]m x`, `{rm,x}`, `$'\x72m' x`, `=rm x`,
+		`builtin eval x`, `command . f`, `noglob eval x`, `exec eval x`, `f() { "$@"; }; f rm x`,
+		// Wrappers whose command is not known.
+		`sudo $x`, `sudo $flags rm x`, `xargs "$@"`, `env $x`, `sudo r? x`, `timeout -v 5 $x`, `timeout -s KILL 5 $x`, `find . -exec bash {} \;`, `sudo =rm x`,
+		`xargs sudo`, `xargs env`, `xargs -I{} {} x`, `xargs -I % % x`, `xargs -0I% sh -c '%'`, `xargs --replace sh -c 'a {}'`,
+		`find . -exec {} \;`, `find . -exec sh -c 'rm {}' \;`, `find . -exec $x {} \;`,
+		`parallel rm`, `sudo -s`, `sudo -u bob -i`, `su`, `su bob`, `script log`, `chroot /mnt`, `env -S "$x"`, `env -S 'a $b'`,
+		`watch "$x"`, `trap "$x" EXIT`, `trap "rm $x" EXIT`, `su -c "$x"`,
+		// Shells that read their input.
+		`sh`, `sh -s x`, `bash -`, `bash --`, `bash -x`, `sh < f`, `sh <<< 'rm x'`, "bash <<'EOF'\nrm x\nEOF", `sudo sh`, `sudo -n bash`,
+		`bash /dev/stdin`, `bash /dev/fd/3`, `bash <(curl x)`, `xargs sh -c`, `bash -c`, `bash $x`, `bash -$x 'rm y'`, `bash {-c,'rm x'}`,
+		`sh -c "$(cat f)"`, `bash -c 'eval $1' _ x`, `bash -c '"$@"' _ rm x`, `sh -c 'if then'`, `fish -c 'rm x'`, `csh`, `at now`, `batch`,
+		// Other ways to run text.
+		`trap 'eval $x' EXIT`, `compgen -C 'rm x'`, `mapfile -C 'rm x' -c 1 a`, `enable -f ./x.so y`, `hash -p /bin/rm ls`, `hash ls=/bin/rm`,
+		`fc -s`, `emulate sh -c 'rm x'`, `sched +1 'rm x'`, `zpty a 'rm x'`, `functions[f]='rm x'`, `NULLCMD=rm; > x`,
+		// Text that becomes code when evaluated.
+		`[[ a == @($(rm x)) ]]`, `echo *(e:'rm x':)`, `a='b[$(rm x)]'; echo $((a))`, `let 'a[$(rm x)]'`, `declare 'a[$(rm x)]=1'`,
+		`[[ 'a[$(rm x)]' -eq 0 ]]`, `x='$(rm y)'; echo ${x@P}`, `echo ${x@P}`, `unset 'a[$(rm x)]'`, `printf -v 'a[$(rm x)]' y`, `test -v 'a[$(rm x)]'`,
+		`PS4='$(rm x)'; set -x; ls`, "echo \"\\`rm x\\`\" | read a; (( a ))", `a=$'b[\x24(rm x)]'; (( a ))`,
+		// Text the parser reads differently from the shell.
+		"`r\\\\m x`", "echo \\\r\nrm x", "r\x00m x", "\xff", `repeat 3 { rm x }`, `cat =(rm x)`, `echo ${(e)x}`, `function { rm x; }`, `() { rm x }`,
+		`rm x "`, `for f (a) rm x`, `{ rm x }`,
+	} {
+		r := Scan(command)
+		if r.Opaque == "" {
+			t.Errorf("%q is not opaque: %+v", command, r)
+		}
+		if r.Commands != nil || r.Paths != nil {
+			t.Errorf("%q: an opaque result has commands or paths: %+v", command, r)
+		}
+	}
+	for _, command := range []string{
+		`bash script.sh`, `bash -x script.sh a`, `sh ./$x.sh`, `bash --version`, `sudo bash script.sh`, `fish script.fish`,
+		`command -v bash`, `command -V eval`, `xargs grep bash`, `xargs ls -il`, `xargs sed -i s/a/b/`, `env cc -S 'a$b'`, `script -c ls log`, `xargs -0 grep -r .`, `env -i find .`, `sudo -u bob find . -name x`,
+		`[ -f x ] && ls`, `[[ -f x ]] && ls`, `grep '$(x)' f`, "git commit -m 'use `x`'", `trap - EXIT`, `trap '' INT`, `trap INT`, `trap -p`,
+		`hash -r`, `echo $((i + 1))`, `printf '%s\n' x`, `python -c 'import os'`, `awk '{print $1}' f`, `env`, `sudo -n true`,
+		`mkdir -p a/{b,c}`, `exec 3>&1`, `set -euo pipefail`, `timeout "$t" make`, `sudo -u bob ls`,
+	} {
+		analysed(t, command)
+	}
+}
+
+func TestPaths(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    []string
+	}{
+		{`cat /etc/hosts ~/x ../y z > /tmp/o 2>/dev/null`, []string{`/etc/hosts`, `~/x`, `../y`, `/tmp/o`}},
+		{`cat a/../../b a..b ..c`, []string{`a/../../b`}},
+		{`cat '/etc/a b' "/x" \/y`, []string{`/etc/a b`, `/x`, `/y`}},
+		{`rm /etc/*`, []string{`/etc/*`}},
+		{`rm /etc/$x/y /v/{a,b} $x/y`, []string{`/etc/`, `/v/`}},
+		{`/bin/ls x`, nil},
+		{`sudo /bin/ls`, []string{`/bin/ls`}},
+		{`cd sub`, []string{`sub`}},
+		{`pushd sub && cd -- other`, []string{`sub`, `other`}},
+		{`command cd sub`, []string{`sub`}},
+		{`cd`, []string{`~`}},
+		{`cd -`, nil},
+		{`cd "$x"`, nil},
+		{`ls a >out 2>&1 >&2 <in >>log &>all >|f <>g 3>&-`, []string{`out`, `in`, `log`, `all`, `f`, `g`}},
+		{`ls > /dev/stdout < /dev/tty 2> /dev/stderr; cat /dev/stdin /dev/null`, nil},
+		{"cat <<EOF <<< /x\n/y\nEOF", nil},
+		{`{ ls; } > /tmp/o`, []string{`/tmp/o`}},
+		{`for f in /etc/*; do rm $f; done`, []string{`/etc/*`}},
+		{`cat /a /a`, []string{`/a`}},
+		{`ls $(cat /etc/x)`, []string{`/etc/x`}},
+		{`find /etc -exec cat {} \;`, []string{`/etc`}},
+	} {
+		if got := analysed(t, tc.command).Paths; !slices.Equal(got, tc.want) {
+			t.Errorf("%q: got %q, want %q", tc.command, got, tc.want)
+		}
+	}
+}
+
+// nested quotes command in levels of sh -c.
+func nested(command string, levels int) string {
+	for range levels {
+		command = `sh -c '` + strings.ReplaceAll(command, `'`, `'\''`) + `'`
+	}
+	return command
+}
+
+func TestLimits(t *testing.T) {
+	if got := texts(analysed(t, nested(`rm x`, 8))); !slices.Contains(got, `rm x`) {
+		t.Errorf("8 levels: %q lacks rm x", got)
+	}
+	if got := Scan(nested(`rm x`, 9)).Opaque; got != "too deeply nested" {
+		t.Errorf("9 levels: opaque %q", got)
+	}
+	const max = 64 << 10
+	if got := Scan("ls " + strings.Repeat("a", max-3)).Opaque; got != "" {
+		t.Errorf("64 KB: opaque %q", got)
+	}
+	if got := Scan("ls " + strings.Repeat("a", max-2)).Opaque; got != "command too long" {
+		t.Errorf("over 64 KB: opaque %q", got)
+	}
+	analysed(t, "sudo apt install"+strings.Repeat(" package-name", 300))
+}
+
+// Scan's work and stack stay bounded on inputs built to nest or repeat.
+func TestHostileInputs(t *testing.T) {
+	const max = 64 << 10
+	for _, unit := range []string{
+		"(", "$(", "`", "{ ", "if ", "((", "$((", "${x:-", "\"$(", "time ", "! ", "f() ", "case x in x) ", "$[", "a[", "$[a[", "$[']'", "<(", "((~", "((-", "~", "-",
+		"sudo ", "sudo -a ", "xargs -I a ", "find -exec ", "env -S ", "watch -a ", "a ", "a;", "\\\n", "'", "\"", "<<E\n", "a | ", "a && ", "{a,", "(')'",
+	} {
+		for _, prefix := range []string{"", "((", "echo $((", "sudo ", "[[ "} {
+			start := time.Now()
+			Scan(prefix + strings.Repeat(unit, (max-len(prefix))/len(unit)))
+			if d := time.Since(start); d > 5*time.Second {
+				t.Errorf("%q after %q took %s", unit, prefix, d)
+			}
+		}
+	}
+}
+
+func FuzzScan(f *testing.F) {
+	for _, s := range []string{
+		``, `cd /tmp && rm -rf b`, `echo $(rm x) <(a) >(b)`, `sh -c 'rm x; ls'`, "cat <<EOF\n$(rm x)\nEOF", "`rm \\`x\\``",
+		`sudo -u bob env -S 'A=1 rm x'`, `find . -exec sh -c 'rm "$1"' _ {} \; -delete`, `xargs -0I% sh -c '%'`, `watch -n 2 'rm x'`,
+		`trap 'rm x' EXIT`, `[[ a =~ (b|$(rm)) ]]`, `a[$(rm x)]=1 > f`, `> main.go`, `case x in a) b ;; esac`, `${x:-$(rm)}`,
+		`su -c`, `bash -euo pipefail -c x`, `flock -c`, `{fd}>&- ''`, `"" x`, `$'\x41' $"a"`, `'' > /dev/null`, "a\\", `declare -a 'x[1]=2'`,
+		`time`, `coproc a { b; }`, `for ((;;)); do :; done`, `select x in /a; do b; done`, `let a=1`, `xargs -I`, `env -S`, `cd -- -`,
+	} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		r := Scan(s)
+		if r.Opaque != "" && (r.Commands != nil || r.Paths != nil) {
+			t.Errorf("opaque with commands: %+v", r)
+		}
+		for _, c := range r.Commands {
+			if c.Text == "" {
+				t.Errorf("%q: an empty Text", s)
+			}
+		}
+	})
+}

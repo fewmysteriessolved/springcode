@@ -1,0 +1,545 @@
+package shellscan
+
+import (
+	"path"
+	"slices"
+	"strings"
+)
+
+// wrappers run the command given as their arguments. The value is how many
+// other words come before it.
+var wrappers = map[string]int{
+	"sudo": 0, "doas": 0, "env": 0, "command": 0, "builtin": 0, "exec": 0, "nohup": 0, "nice": 0, "time": 0,
+	"timeout": 1, "stdbuf": 0, "xargs": 0, "watch": 0,
+	// not among the plan's, but hiding a command the same way
+	"genv": 0, "gnohup": 0, "gnice": 0, "gtime": 0, "gtimeout": 1, "gstdbuf": 0, "gxargs": 0,
+	"arch": 0, "busybox": 0, "caffeinate": 0, "chroot": 1, "flock": 1, "ionice": 0, "jobs": 0, "pkexec": 0,
+	"chrt": 1, "nsenter": 0, "systemd-run": 0, "taskset": 1, "unshare": 0,
+	"script": 1, "setsid": 0, "strace": 0, "toybox": 0, "zargs": 0,
+	"-": 0, "noglob": 0, "nocorrect": 0, "repeat": 1, // zsh
+}
+
+// precommands are the wrappers that can run a builtin.
+var precommands = []string{"command", "builtin", "exec", "-", "noglob", "nocorrect", "repeat"}
+
+// call is the analysis of one simple command.
+type call struct {
+	s     *scanner
+	text  string
+	words []word
+	inner []string
+	todo  []part
+	seen  map[partKey]bool // parts done or to do
+	spelt map[[2]int]bool
+	added map[string]bool // what is in inner
+}
+
+// part is words[start:end], which may be run as a command.
+type part struct {
+	start, end int
+	builtin    bool     // builtins are possible
+	appends    bool     // arguments are added to it
+	replaced   []string // texts in it that are replaced
+}
+
+type partKey struct {
+	start, end       int
+	builtin, appends bool
+	replaced         string
+}
+
+// spelling adds words[start:end] as another spelling of the call.
+func (c *call) spelling(start, end int) {
+	if c.spelt[[2]int{start, end}] {
+		return
+	}
+	c.spelt[[2]int{start, end}] = true
+	var rest strings.Builder
+	for _, w := range c.words[start+1 : end] {
+		rest.WriteString(" " + w.text)
+	}
+	if !c.s.spend(rest.Len()) {
+		return
+	}
+	name := c.words[start]
+	c.add(name.text + rest.String())
+	if name.literal && name.text != "" {
+		c.add(path.Base(name.text) + rest.String())
+		c.add(base(name.text) + rest.String())
+	}
+}
+
+func (c *call) add(spelling string) {
+	if spelling == "" || spelling == c.text || c.added[spelling] || !c.s.spend(len(spelling)) {
+		return
+	}
+	c.added[spelling] = true
+	c.inner = append(c.inner, spelling)
+}
+
+func (c *call) queue(p part) {
+	key := partKey{p.start, p.end, p.builtin, p.appends, strings.Join(p.replaced, "\x00")}
+	if c.s.spend(1+len(key.replaced)) && !c.seen[key] {
+		c.seen[key] = true
+		c.todo = append(c.todo, p)
+	}
+}
+
+// analyse fills inner, and adds what the call runs to the scan's result.
+func (c *call) analyse() {
+	c.seen, c.spelt, c.added = map[partKey]bool{}, map[[2]int]bool{}, map[string]bool{}
+	c.spelling(0, len(c.words))
+	c.queue(part{end: len(c.words), builtin: true})
+	for len(c.todo) > 0 && c.s.reason == "" {
+		p := c.todo[0]
+		c.todo = c.todo[1:]
+		c.part(p)
+	}
+}
+
+func (c *call) part(p part) {
+	s, ws := c.s, c.words[p.start:p.end]
+	name, args := ws[0], ws[1:]
+	if !name.literal || strings.HasPrefix(name.text, "=") || name.contains(p.replaced) {
+		s.opaque("a command name that isn't literal")
+		return
+	}
+	b := base(name.text)
+	if p.builtin {
+		c.builtin(b, args)
+	}
+	extra, wrapper := wrappers[b]
+	switch b {
+	case "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "rbash", "fish", "csh", "tcsh":
+		c.shell(b, args, p.replaced)
+		return
+	case "{", "}", "do", "then":
+		s.opaque("zsh syntax") // reached as `repeat 3 {`
+		return
+	case "parallel", "at", "batch":
+		s.opaque(b + " runs commands built at run time")
+		return
+	case "su", "runuser":
+		if !c.commandFlag(args, p.replaced) {
+			s.opaque(b + " starts a shell that reads commands")
+		}
+		return
+	case "find", "gfind", "fd", "fdfind":
+		c.find(b, p)
+		return
+	}
+	if !wrapper {
+		return
+	}
+	text := false // the command is given as text
+	switch b {
+	case "command":
+		if len(args) > 0 && strings.HasPrefix(args[0].text, "-") && strings.ContainsAny(args[0].text, "vV") {
+			return // a lookup
+		}
+	case "env", "genv":
+		c.splitString(args, p.replaced)
+	case "xargs", "gxargs":
+		p.appends = true
+		p.replaced = append(slices.Clip(p.replaced), replaceStrings(args)...)
+	case "script", "flock":
+		text = c.commandFlag(args, p.replaced)
+	}
+	p.builtin = p.builtin && slices.Contains(precommands, b)
+	for i, w := range args {
+		if !s.spend(1) {
+			return
+		}
+		if !w.flag() && !w.assignment() {
+			c.spelling(p.start+1+i, p.end)
+		}
+	}
+	if !c.candidates(b, p, extra) && !text && (p.appends && b != "xargs" && b != "gxargs" || startsShell(b, args)) {
+		s.opaque(b + " runs commands it reads")
+	}
+}
+
+// candidates queues the words after a wrapper that may start its command. A
+// word after a flag may be the flag's value, so the search goes on past it. It
+// reports whether one surely starts the command.
+func (c *call) candidates(b string, p part, extra int) bool {
+	afterFlag := false
+	sure, unsure := 0, 0 // words so far that are, or may be, before the command
+	for i := p.start + 1; i < p.end; i++ {
+		w := c.words[i]
+		if !c.s.spend(1) {
+			return false
+		}
+		if w.flag() {
+			// command and builtin have no flags with a value, nor has --.
+			afterFlag = b != "command" && b != "builtin" && w.text != "--"
+			continue
+		}
+		if w.assignment() {
+			afterFlag = false
+			continue
+		}
+		if sure+unsure >= extra {
+			next := p
+			next.start = i
+			c.queue(next)
+			if b == "watch" {
+				c.joined(next, afterFlag)
+			}
+			if !afterFlag && sure >= extra {
+				return true
+			}
+		}
+		if afterFlag {
+			unsure++
+		} else {
+			sure++
+		}
+		afterFlag = false
+	}
+	return false
+}
+
+// options is how many of a wrapper's arguments may belong to itself.
+func options(args []word) int {
+	afterFlag := false
+	for i, w := range args {
+		if !w.flag() && !w.assignment() && !afterFlag {
+			return i
+		}
+		afterFlag = w.flag()
+	}
+	return len(args)
+}
+
+// startsShell reports whether a wrapper without a command runs a shell.
+func startsShell(b string, args []word) bool {
+	switch b {
+	case "script", "chroot":
+		return true
+	case "sudo", "doas":
+		return slices.ContainsFunc(args, func(w word) bool {
+			if strings.HasPrefix(w.text, "--") {
+				return w.text == "--shell" || w.text == "--login"
+			}
+			return w.flag() && strings.ContainsAny(w.text, "si")
+		})
+	}
+	return false
+}
+
+// replaceStrings are the texts an xargs replaces in its command.
+func replaceStrings(args []word) []string {
+	var out []string
+	for i, w := range args[:options(args)] {
+		var rest string
+		if long, ok := strings.CutPrefix(w.text, "--replace"); ok {
+			rest = strings.TrimPrefix(long, "=")
+		} else if at := strings.IndexAny(w.text, "IiJ"); w.flag() && !strings.HasPrefix(w.text, "--") && at > 0 {
+			rest = w.text[at+1:]
+			if rest == "" && w.text[at] != 'i' && i+1 < len(args) {
+				rest = args[i+1].text
+			}
+		} else {
+			continue
+		}
+		if rest == "" {
+			rest = "{}"
+		}
+		out = append(out, rest)
+	}
+	return out
+}
+
+// joined scans the words of a watch command, which it hands to sh -c. What
+// may only be a flag's value counts as a spelling.
+func (c *call) joined(p part, unsure bool) {
+	ws := c.words[p.start:p.end]
+	if unsure && strings.Trim(ws[0].text, "0123456789.") == "" {
+		return
+	}
+	texts := make([]string, len(ws))
+	for i, w := range ws {
+		if !w.plain || w.contains(p.replaced) {
+			c.s.opaque("a command text that isn't literal")
+			return
+		}
+		texts[i] = w.text
+	}
+	if !c.s.spend(len(ws)) {
+		return
+	}
+	at := len(c.s.result.Commands)
+	c.s.script(strings.Join(texts, " "))
+	if unsure {
+		for _, found := range c.s.result.Commands[at:] {
+			c.add(found.Text)
+			for _, spelling := range found.Inner {
+				c.add(spelling)
+			}
+		}
+		c.s.result.Commands = c.s.result.Commands[:at]
+	}
+}
+
+// run scans a word that is handed to a shell.
+func (c *call) run(w word, replaced []string) {
+	if !w.literal || w.contains(replaced) {
+		c.s.opaque("a command text that isn't literal")
+		return
+	}
+	c.s.script(w.text)
+}
+
+// builtin handles what only the shell itself runs.
+func (c *call) builtin(b string, args []word) {
+	s := c.s
+	hasFlag := func(letters string) bool {
+		return slices.ContainsFunc(args, func(w word) bool { return w.flag() && strings.ContainsAny(w.text, letters) })
+	}
+	hasArg := func(sub string) bool {
+		return slices.ContainsFunc(args, func(w word) bool { return strings.Contains(w.text, sub) })
+	}
+	switch b {
+	case "eval", "source", ".", "alias", "compgen", "emulate", "fc", "sched", "zpty":
+		s.opaque(b + " runs commands that aren't visible")
+	case "enable":
+		if hasFlag("f") {
+			s.opaque("enable loads a builtin")
+		}
+	case "hash":
+		if hasFlag("p") || hasArg("=") {
+			s.opaque("hash gives a command another meaning")
+		}
+	case "mapfile", "readarray":
+		s.evaluates = true
+		if hasFlag("C") {
+			s.opaque(b + " runs a callback")
+		}
+	case "trap":
+		c.trap(args)
+	case "cd", "chdir", "pushd":
+		c.cd(b, args)
+	case "let", "read", "unset", "getopts", "wait", "integer", "float", "declare", "typeset", "local", "export", "readonly":
+		s.evaluates = true
+	case "printf", "print":
+		s.evaluates = s.evaluates || hasFlag("v")
+	case "test", "[":
+		for _, w := range args {
+			switch w.text {
+			case "-v", "-t", "-eq", "-ne", "-lt", "-le", "-gt", "-ge":
+				s.evaluates = true
+			}
+		}
+	}
+}
+
+func (c *call) trap(args []word) {
+	if len(args) > 0 && args[0].text == "--" {
+		args = args[1:]
+	}
+	if len(args) == 0 || args[0].flag() && args[0].literal {
+		return
+	}
+	if !args[0].literal {
+		c.s.opaque("a command text that isn't literal")
+		return
+	}
+	// A first word that is a signal number, or alone, resets a trap.
+	if len(args) > 1 && strings.Trim(args[0].text, "0123456789") != "" {
+		c.s.script(args[0].text)
+	}
+}
+
+func (c *call) cd(b string, args []word) {
+	options := true
+	for _, w := range args {
+		switch {
+		case options && w.text == "--":
+			options = false
+		case w.text == "-":
+			return
+		case options && w.flag():
+		default:
+			if b != "pushd" || !strings.HasPrefix(w.text, "+") {
+				c.s.target(w)
+			}
+			return
+		}
+	}
+	if b != "pushd" {
+		c.s.addPath("~")
+	}
+}
+
+// shell handles a call of a shell: the text of -c is scanned, a script's file
+// is not read, and commands from elsewhere are opaque.
+func (c *call) shell(b string, args []word, replaced []string) {
+	s := c.s
+	foreign := b == "fish" || b == "csh" || b == "tcsh"
+	text, input := false, false
+	i := 0
+options:
+	for ; i < len(args); i++ {
+		w := args[i]
+		switch {
+		case !w.literal && !text && w.prefix != "" && w.prefix[0] != '-' && w.prefix[0] != '+':
+			break options // a script
+		case !w.literal:
+			s.opaque("arguments of " + b + " that aren't literal")
+			return
+		case w.contains(replaced):
+			s.opaque("arguments of " + b + " that aren't literal")
+			return
+		case w.text == "--version" || w.text == "--help":
+			return
+		case w.text == "--" || w.text == "-":
+			i++
+			break options
+		case w.text == "--rcfile" || w.text == "--init-file" || w.text == "--emulate":
+			i++
+		case w.text == "--command" || strings.HasPrefix(w.text, "--command="):
+			text = true
+		case strings.HasPrefix(w.text, "--"):
+		case w.flag() || strings.HasPrefix(w.text, "+"):
+			letters := w.text[1:]
+			if at := strings.IndexAny(letters, "oO"); at >= 0 {
+				// bash takes the next word, zsh the rest of this one
+				if at < len(letters)-1 {
+					s.opaque("options of " + b + " that can't be read")
+					return
+				}
+				i++
+			}
+			text = text || w.flag() && strings.Contains(letters, "c")
+			input = input || w.flag() && strings.Contains(letters, "s")
+		default:
+			break options
+		}
+	}
+	switch {
+	case text && foreign:
+		s.opaque("the syntax of " + b)
+	case text && i < len(args):
+		c.run(args[i], replaced)
+	case input || i >= len(args) || fromInput(args[i]):
+		s.opaque("a shell that reads commands from its input")
+	}
+}
+
+// fromInput reports whether a script is really an open file.
+func fromInput(w word) bool {
+	p := path.Clean("/" + w.text)
+	return p == "/dev/stdin" || p == "/dev/tty" || strings.HasPrefix(p, "/dev/fd/") || strings.HasPrefix(p, "/proc/")
+}
+
+// commandFlag scans the text of a -c flag and reports whether there is one.
+func (c *call) commandFlag(args []word, replaced []string) bool {
+	for i, w := range args {
+		if !w.flag() {
+			continue
+		}
+		value, found := w, false
+		for _, long := range []string{"--command=", "--session-command=", "-c"} {
+			if rest, ok := strings.CutPrefix(w.text, long); ok && rest != "" {
+				value.text, found = rest, true
+				break
+			}
+		}
+		switch {
+		case found:
+		case w.text == "--command" || w.text == "--session-command" || !strings.HasPrefix(w.text, "--") && strings.HasSuffix(w.text, "c"):
+			if i+1 >= len(args) {
+				return false
+			}
+			value = args[i+1]
+		default:
+			continue
+		}
+		c.run(value, replaced)
+		return true
+	}
+	return false
+}
+
+// splitString scans the text of env's -S flag, which holds further arguments.
+func (c *call) splitString(args []word, replaced []string) {
+	for i, w := range args[:options(args)] {
+		if !w.flag() {
+			continue
+		}
+		rest, ok := strings.CutPrefix(w.text, "--split-string")
+		if ok {
+			rest = strings.TrimPrefix(rest, "=")
+		} else if at := strings.IndexByte(w.text, 'S'); at > 0 && strings.Trim(w.text[1:at], "0iv") == "" {
+			rest, ok = w.text[at+1:], true
+		}
+		if !ok {
+			continue
+		}
+		following := args[i+1:]
+		value := w
+		value.text = rest
+		if rest == "" {
+			if len(following) == 0 {
+				return
+			}
+			value, following = following[0], following[1:]
+		}
+		// env expands ${NAME} and has escapes of its own.
+		if !value.literal || strings.ContainsAny(value.text, `$\`) {
+			c.s.opaque("a command text that isn't literal")
+			return
+		}
+		text := "env " + value.text
+		for _, f := range following {
+			text += " " + f.src
+			if !c.s.spend(len(text) / 16) {
+				return
+			}
+		}
+		value.text = text
+		c.run(value, replaced)
+		return
+	}
+}
+
+// find handles the commands find and fd run on what they find.
+func (c *call) find(b string, p part) {
+	flags := []string{"-exec", "-execdir", "-ok", "-okdir"}
+	if strings.HasPrefix(b, "fd") {
+		flags = []string{"-x", "-X", "--exec", "--exec-batch"}
+	}
+	for i := p.start + 1; i < p.end; i++ {
+		if !c.s.spend(1) {
+			return
+		}
+		switch w := c.words[i]; {
+		case slices.Contains(flags, w.text) && i+1 < p.end:
+			end := i + 1
+			for end < p.end && c.words[end].text != ";" && (c.words[end].text != "+" || c.words[end-1].text != "{}") {
+				end++
+			}
+			if end == i+1 {
+				continue
+			}
+			c.spelling(i+1, end)
+			next := part{start: i + 1, end: end, appends: p.appends, replaced: append(slices.Clip(p.replaced), "{}")}
+			c.queue(next)
+		case w.text == "-delete" && !strings.HasPrefix(b, "fd"):
+			c.add(c.deletes(p))
+		}
+	}
+}
+
+// deletes is what find -delete does, as rm.
+func (c *call) deletes(p part) string {
+	text := "rm"
+	for _, w := range c.words[p.start+1 : p.end] {
+		if w.flag() || w.text == "!" || w.text == "(" || !c.s.spend(len(w.text)) {
+			break
+		}
+		text += " " + w.text
+	}
+	return text
+}
