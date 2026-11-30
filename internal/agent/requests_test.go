@@ -99,6 +99,20 @@ func TestOpaqueAllowedWithoutDeny(t *testing.T) {
 	}
 }
 
+// A deny on the workdir counts without any shell deny.
+func TestOpaqueOutsideWorkdir(t *testing.T) {
+	out := t.TempDir()
+	args := map[string]string{"command": `eval "echo hi"`, "workdir": out}
+	asked, got := callTool(t, rules(false, [3]string{"external_directory", out + "/*", "deny"}), false, "shell", args, true)
+	if len(asked) > 0 || got != "denied by config" {
+		t.Errorf("deny: %d prompts, result %q", len(asked), got)
+	}
+	asked, got = callTool(t, rules(false), false, "shell", args, false)
+	if len(asked) > 0 || got != "hi\n" {
+		t.Errorf("no rule: %d prompts, result %q", len(asked), got)
+	}
+}
+
 // In manual mode it asks each time, whatever was granted.
 func TestOpaqueAsksDespiteGrant(t *testing.T) {
 	r := rules(true)

@@ -102,20 +102,22 @@ func pathRequests(c Context, p, action string, readDeny bool) []permission.Reque
 // shellRequests asks for the folders outside the project a command names, for
 // its commands, and for their other spellings.
 func shellRequests(c Context, command, workdir string) ([]permission.Request, error) {
+	dir := resolve(c, workdir)
+	at := workdir // ~name
+	if _, ok := expandHome(workdir); ok {
+		at = outsideDir(c, dir, dir)
+	}
 	scan := shellscan.Scan(command)
 	if scan.Opaque != "" {
-		return nil, &OpaqueError{Reason: scan.Opaque, Requests: []permission.Request{
-			{Action: "external_directory", Resources: []string{"*"}, NoAlways: true},
-			{Action: "shell", Resources: []string{command}, NoAlways: true},
-		}}
+		reqs := []permission.Request{{Action: "external_directory", Resources: []string{"*"}, NoAlways: true}}
+		if at != "" {
+			// "*" doesn't meet a deny on this folder.
+			reqs = append(reqs, permission.Request{Action: "external_directory", Resources: []string{at}, NoAlways: true})
+		}
+		reqs = append(reqs, permission.Request{Action: "shell", Resources: []string{command}, NoAlways: true})
+		return nil, &OpaqueError{Reason: scan.Opaque, Requests: reqs}
 	}
-	dir := resolve(c, workdir)
-	var folders []string
-	if _, ok := expandHome(workdir); ok {
-		folders = append(folders, outsideDir(c, dir, dir))
-	} else {
-		folders = append(folders, workdir)
-	}
+	folders := []string{at}
 	for _, p := range scan.Paths {
 		folders = append(folders, outside(c, dir, p))
 	}

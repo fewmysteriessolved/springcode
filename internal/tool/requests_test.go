@@ -175,6 +175,19 @@ func TestShellOpaque(t *testing.T) {
 	same(t, "opaque", opaque.Requests,
 		permission.Request{Action: "external_directory", Resources: []string{"*"}, NoAlways: true},
 		permission.Request{Action: "shell", Resources: []string{`eval "$x"`}, NoAlways: true})
+	for workdir, folder := range map[string]string{"..": filepath.Dir(c.Dir) + "/*", "~bob": "~bob", "s": ""} {
+		_, err := requestsErr(c, "shell", m{"command": `eval "$x"`, "workdir": workdir})
+		var o *OpaqueError
+		if !errors.As(err, &o) {
+			t.Fatal(err)
+		}
+		want := []permission.Request{{Action: "external_directory", Resources: []string{"*"}, NoAlways: true}}
+		if folder != "" {
+			want = append(want, permission.Request{Action: "external_directory", Resources: []string{folder}, NoAlways: true})
+		}
+		want = append(want, permission.Request{Action: "shell", Resources: []string{`eval "$x"`}, NoAlways: true})
+		same(t, "workdir "+workdir, o.Requests, want...)
+	}
 	want := "This command can't be checked against your shell deny rules (" + opaque.Reason + "). Rewrite it without eval or other dynamic execution."
 	if err.Error() != want {
 		t.Errorf("error %q", err)
