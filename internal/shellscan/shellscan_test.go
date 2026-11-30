@@ -285,6 +285,30 @@ func TestSave(t *testing.T) {
 	}
 }
 
+// A saved prefix of these would allow nearly any command.
+func TestNoSaveForCommandRunners(t *testing.T) {
+	for _, command := range []string{
+		`sudo rm x`, `/usr/bin/sudo rm x`, `'sudo' rm x`, `\sudo rm x`, `SUDO rm x`, `env A=1 rm x`, `command ls`, `command -v ls`, `xargs rm`,
+		`nohup ls`, `timeout 5 ls`, `watch ls`, `busybox ls`, `repeat 3 ls`, `flock l ls`, `su -c ls`, `env`,
+		`bash x.sh`, `/bin/sh x.sh`, `zsh x`, `dash x`, `ksh x`, `fish x.fish`, `tcsh x`, `bash -c ls`, `'bash' x.sh`, `bash --version`,
+		`find . -exec ls {} \;`, `find . -execdir ls {} +`, `find . -ok ls {} \;`, `find . -okdir ls {} \;`, `find . '-exec' ls {} \;`,
+		`/usr/bin/find . -exec ls {} \;`, `gfind . -exec ls {} \;`, `fd a -x ls`,
+	} {
+		if got := analysed(t, command).Commands[0].Save; got != "" {
+			t.Errorf("%q: got %q, want none", command, got)
+		}
+	}
+	for command, want := range map[string]string{`find . -name x`: `find *`, `find . -delete`: `find *`, `fd a`: `fd *`} {
+		if got := only(t, command).Save; got != want {
+			t.Errorf("%q: got %q, want %q", command, got, want)
+		}
+	}
+	r := analysed(t, `sudo bash -c 'git commit -m x; ls'`)
+	if len(r.Commands) != 3 || r.Commands[0].Save != "" || r.Commands[1].Save != `git commit *` || r.Commands[2].Save != `ls *` {
+		t.Errorf("got %+v", r.Commands)
+	}
+}
+
 func TestOpaque(t *testing.T) {
 	for _, command := range []string{
 		`eval "$x"`, `$cmd x`, `bash -c "$x"`, `curl x | sh`, `alias a=rm`, `. ./f`, `if then`,
@@ -357,6 +381,20 @@ func TestPaths(t *testing.T) {
 		{`cat /a /a`, []string{`/a`}},
 		{`ls $(cat /etc/x)`, []string{`/etc/x`}},
 		{`find /etc -exec cat {} \;`, []string{`/etc`}},
+		// The home folder by its variable.
+		{`cat $HOME/a ${HOME}/b "$HOME/c d" "${HOME}"/e`, []string{`~/a`, `~/b`, `~/c d`, `~/e`}},
+		{`ls $HOME`, []string{`~`}},
+		{`ls "$HOME"`, []string{`~`}},
+		{`cd $HOME/x > "$HOME/o"`, []string{`~/x`, `~/o`}},
+		{`for f in $HOME/*; do ls; done`, []string{`~/*`}},
+		{`cat $HOME/a/$x $HOME/{b,c}`, []string{`~/a/`, `~/`}},
+		{`ls $HOME$x`, []string{`~`}},
+		{`cat '$HOME/a' \$HOME/b a$HOME/c $HOMEX/d ${HOME:-x}/e ${#HOME}/f "x$HOME/g"`, nil},
+		// The value of a flag.
+		{`a --out=/b -f=/c --x=~/d --y=../e --z=f/../g`, []string{`/b`, `/c`, `~/d`, `../e`, `f/../g`}},
+		{`a --x=$HOME/a --y="$HOME/b" "--z=${HOME}/c" '--w=/d'`, []string{`~/a`, `~/b`, `~/c`, `/d`}},
+		{`a --out=/b/$x --out=$HOME/c/$x --out=/d/*`, []string{`/b/`, `~/c/`, `/d/*`}},
+		{`a --out=b --x=$x --y==/c --z=a..b -- --q of=/d '--s=$HOME/x'`, nil},
 	} {
 		if got := analysed(t, tc.command).Paths; !slices.Equal(got, tc.want) {
 			t.Errorf("%q: got %q, want %q", tc.command, got, tc.want)
@@ -413,11 +451,19 @@ func FuzzScan(f *testing.F) {
 		`trap 'rm x' EXIT`, `[[ a =~ (b|$(rm)) ]]`, `a[$(rm x)]=1 > f`, `> main.go`, `case x in a) b ;; esac`, `${x:-$(rm)}`,
 		`su -c`, `bash -euo pipefail -c x`, `flock -c`, `{fd}>&- ''`, `"" x`, `$'\x41' $"a"`, `'' > /dev/null`, "a\\", `declare -a 'x[1]=2'`,
 		`time`, `coproc a { b; }`, `for ((;;)); do :; done`, `select x in /a; do b; done`, `let a=1`, `xargs -I`, `env -S`, `cd -- -`,
+		`cat $HOME/a --out="${HOME}/b" -f=../c`,
 	} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
-		r := Scan(s)
+		done := make(chan Result, 1)
+		go func() { done <- Scan(s) }()
+		var r Result
+		select {
+		case r = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%q took longer than 2s", s)
+		}
 		if r.Opaque != "" && (r.Commands != nil || r.Paths != nil) {
 			t.Errorf("opaque with commands: %+v", r)
 		}

@@ -19,6 +19,33 @@ var wrappers = map[string]int{
 	"-": 0, "noglob": 0, "nocorrect": 0, "repeat": 1, // zsh
 }
 
+var shells = []string{"sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "rbash", "fish", "csh", "tcsh"}
+
+// The flags of find and fd that run a command.
+var (
+	findFlags = []string{"-exec", "-execdir", "-ok", "-okdir"}
+	fdFlags   = []string{"-x", "-X", "--exec", "--exec-batch"}
+)
+
+// runsCommands reports whether a call runs the command its arguments give.
+func runsCommands(ws []word) bool {
+	b := base(ws[0].text)
+	if _, ok := wrappers[b]; ok || slices.Contains(shells, b) {
+		return true
+	}
+	flags := findFlags
+	switch b {
+	case "su", "runuser":
+		return true
+	case "fd", "fdfind":
+		flags = fdFlags
+	case "find", "gfind":
+	default:
+		return false
+	}
+	return slices.ContainsFunc(ws, func(w word) bool { return slices.Contains(flags, w.text) })
+}
+
 // precommands are the wrappers that can run a builtin.
 var precommands = []string{"command", "builtin", "exec", "-", "noglob", "nocorrect", "repeat"}
 
@@ -108,11 +135,12 @@ func (c *call) part(p part) {
 	if p.builtin {
 		c.builtin(b, args)
 	}
-	extra, wrapper := wrappers[b]
-	switch b {
-	case "sh", "bash", "zsh", "dash", "ash", "ksh", "mksh", "rbash", "fish", "csh", "tcsh":
+	if slices.Contains(shells, b) {
 		c.shell(b, args, p.replaced)
 		return
+	}
+	extra, wrapper := wrappers[b]
+	switch b {
 	case "{", "}", "do", "then":
 		s.opaque("zsh syntax") // reached as `repeat 3 {`
 		return
@@ -506,9 +534,9 @@ func (c *call) splitString(args []word, replaced []string) {
 
 // find handles the commands find and fd run on what they find.
 func (c *call) find(b string, p part) {
-	flags := []string{"-exec", "-execdir", "-ok", "-okdir"}
+	flags := findFlags
 	if strings.HasPrefix(b, "fd") {
-		flags = []string{"-x", "-X", "--exec", "--exec-batch"}
+		flags = fdFlags
 	}
 	for i := p.start + 1; i < p.end; i++ {
 		if !c.s.spend(1) {

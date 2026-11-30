@@ -14,6 +14,8 @@ type word struct {
 	plain   bool   // text is known: nothing expands but perhaps a glob
 	literal bool   // plain, and no glob either
 	prefix  string // the known text before the first expansion
+	path    string // prefix, with ~ for a leading $HOME
+	known   bool   // path is the whole word
 }
 
 var assignment = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
@@ -32,9 +34,12 @@ func (w word) contains(subs []string) bool {
 }
 
 func newWord(w *syntax.Word, src string) word {
-	u := unquoter{braces: strings.Contains(src, ",") || strings.Contains(src, "..")}
+	braces := strings.Contains(src, ",") || strings.Contains(src, "..")
+	u := unquoter{braces: braces}
 	u.parts(w.Parts, false)
-	out := word{src: src, text: src, prefix: u.prefix.String(), plain: !u.expands}
+	p := unquoter{braces: braces, home: true}
+	p.parts(w.Parts, false)
+	out := word{src: src, text: src, prefix: u.prefix.String(), plain: !u.expands, path: p.prefix.String(), known: !p.expands}
 	if out.plain {
 		out.text = out.prefix
 		out.literal = !u.glob || src == "["
@@ -46,6 +51,7 @@ func newWord(w *syntax.Word, src string) word {
 type unquoter struct {
 	prefix  strings.Builder
 	braces  bool // an unquoted { may start a brace expansion
+	home    bool // a leading $HOME is ~
 	expands bool
 	glob    bool
 }
@@ -71,10 +77,36 @@ func (u *unquoter) parts(parts []syntax.WordPart, quoted bool) {
 				return
 			}
 			u.parts(p.Parts, true)
+		case *syntax.ParamExp:
+			if u.home && isHome(p) && u.leading() {
+				u.prefix.WriteByte('~')
+			} else {
+				u.expands = true
+			}
 		default:
 			u.expands = true
 		}
 	}
+}
+
+// leading reports whether a word, or a flag's value, starts here.
+func (u *unquoter) leading() bool {
+	_, value := cutFlag(u.prefix.String())
+	return value == ""
+}
+
+// cutFlag splits the text --flag=value. Another text is all value.
+func cutFlag(text string) (flag, value string) {
+	if flag, value, ok := strings.Cut(text, "="); ok && strings.HasPrefix(flag, "-") {
+		return flag, value
+	}
+	return "", text
+}
+
+// isHome reports whether p is $HOME or ${HOME}.
+func isHome(p *syntax.ParamExp) bool {
+	return p.Param != nil && p.Param.Value == "HOME" && !p.Excl && !p.Length && !p.Width && !p.IsSet &&
+		p.Index == nil && p.Slice == nil && p.Repl == nil && p.Exp == nil && p.Names == 0
 }
 
 func (u *unquoter) lit(s string, quoted bool) {

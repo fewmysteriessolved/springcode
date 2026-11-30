@@ -192,6 +192,9 @@ func (s *scanner) call(text string, ws []word) {
 
 // save is the pattern that covers a call and others starting like it.
 func save(ws []word) string {
+	if runsCommands(ws) {
+		return ""
+	}
 	raw := make([]string, min(len(ws), maxArity))
 	for i := range raw {
 		raw[i] = ws[i].src
@@ -222,19 +225,19 @@ func (s *scanner) redirect(src string, r *syntax.Redirect) {
 
 // target adds a word that is always a path.
 func (s *scanner) target(w word) {
-	if w.plain && w.text != "" {
-		s.addPath(w.text)
+	if w.known && w.path != "" {
+		s.addPath(w.path)
 		return
 	}
 	s.path(w)
 }
 
-// path adds a word when it reads as a path that may leave the folder. Of a
-// word with expansions, that is the folder before the first.
+// path adds a word, or a flag's value, when it reads as a path that may leave
+// the folder. Of one with expansions, that is the folder before the first.
 func (s *scanner) path(w word) {
-	p := w.prefix
-	if !w.plain {
-		p = p[:strings.LastIndexByte(p, '/')+1]
+	_, p := cutFlag(w.path)
+	if slash := strings.LastIndexByte(p, '/'); !w.known && (slash >= 0 || !strings.HasPrefix(p, "~")) {
+		p = p[:slash+1]
 	}
 	if strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~") || slices.Contains(strings.Split(p, "/"), "..") {
 		s.addPath(p)
