@@ -1,6 +1,7 @@
 package skills
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -8,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/prompts"
@@ -41,10 +43,12 @@ func (t *skillTool) Def() provider.ToolDef {
 	return provider.ToolDef{Name: "skill", Description: desc, Schema: json.RawMessage(prompts.Schema("skill"))}
 }
 
-func (*skillTool) Permission(args json.RawMessage) (string, string) {
+func (*skillTool) Requests(_ tool.Context, args json.RawMessage) ([]permission.Request, error) {
 	var a struct{ Name string }
-	_ = json.Unmarshal(args, &a)
-	return "skill", a.Name
+	if err := json.Unmarshal(args, &a); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	return []permission.Request{{Action: "skill", Resources: []string{cmp.Or(a.Name, "*")}}}, nil
 }
 
 func (t *skillTool) Run(_ tool.Context, args json.RawMessage) (tool.Result, error) {

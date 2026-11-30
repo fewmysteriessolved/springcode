@@ -21,6 +21,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/lmstudio"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/skills"
@@ -177,6 +178,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Rules:    permission.NewRules(new(permission.Mode), cfg.Permissions, nil),
 		Session:  sess,
 		Dir:      cwd,
+		Project:  project.Find(cwd),
 	}
 
 	// Agents and skills: a bad file is skipped with a note, never fatal.

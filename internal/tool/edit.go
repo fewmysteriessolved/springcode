@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 )
 
@@ -14,8 +15,12 @@ type editTool struct{}
 
 func (editTool) Name() string          { return "edit" }
 func (editTool) Def() provider.ToolDef { return def("edit") }
-func (editTool) Permission(args json.RawMessage) (string, string) {
-	return "edit", pathOf(args)
+func (editTool) Requests(c Context, args json.RawMessage) ([]permission.Request, error) {
+	var a editArgs
+	if err := parse(args, &a); err != nil {
+		return nil, err
+	}
+	return pathRequests(c, a.Path, "edit", true), nil
 }
 
 type editArgs struct {

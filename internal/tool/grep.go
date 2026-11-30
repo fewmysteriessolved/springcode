@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 )
 
@@ -16,28 +17,35 @@ type grepTool struct{}
 
 func (grepTool) Name() string          { return "grep" }
 func (grepTool) Def() provider.ToolDef { return def("grep") }
-func (grepTool) Permission(args json.RawMessage) (string, string) {
-	p := pathOf(args)
-	if p == "" {
-		p = "."
+
+type grepArgs struct {
+	Pattern, Path, Include string
+	Literal                bool
+	CaseSensitive          *bool
+	Limit                  int
+}
+
+func parseGrep(args json.RawMessage) (a grepArgs, err error) {
+	if err = parse(args, &a); err == nil && a.Pattern == "" {
+		err = fmt.Errorf("pattern must not be empty")
 	}
-	return "grep", p
+	return a, err
+}
+
+func (grepTool) Requests(c Context, args json.RawMessage) ([]permission.Request, error) {
+	a, err := parseGrep(args)
+	if err != nil {
+		return nil, err
+	}
+	return external([]string{outside(c, c.Dir, a.Path)}, permission.Request{Action: "grep", Resources: []string{a.Pattern}}), nil
 }
 
 const maxMatchLine = 500
 
 func (grepTool) Run(c Context, args json.RawMessage) (Result, error) {
-	var a struct {
-		Pattern, Path, Include string
-		Literal                bool
-		CaseSensitive          *bool
-		Limit                  int
-	}
-	if err := parse(args, &a); err != nil {
+	a, err := parseGrep(args)
+	if err != nil {
 		return Result{}, err
-	}
-	if a.Pattern == "" {
-		return Result{}, fmt.Errorf("pattern must not be empty")
 	}
 	if a.Limit <= 0 {
 		a.Limit = defaultSearchLimit

@@ -4,11 +4,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
@@ -32,9 +35,27 @@ type ToolEndEvent struct {
 // PermissionEvent asks the consumer to approve a tool call. Reply is
 // buffered, so answering never blocks.
 type PermissionEvent struct {
-	ID, Action, Resource string
-	Preview              string // unified diff of the pending change, when the tool can show one
-	Reply                chan<- bool
+	ID string
+	// Action and Resource are what the call is about: the last of Asks that
+	// isn't another spelling of a command, its resources joined.
+	Action, Resource string
+	Asks             []permission.Request // what came out ask
+	Preview          string               // unified diff of the pending change, when the tool can show one
+	Reply            chan<- bool
+}
+
+// Others is Asks without the one Action and Resource show.
+func (e PermissionEvent) Others() []permission.Request {
+	if len(e.Asks) == 0 {
+		return nil
+	}
+	i := mainAsk(e.Asks)
+	return slices.Delete(slices.Clone(e.Asks), i, i+1)
+}
+
+// NoAlways reports whether the event must not be answered with "always".
+func (e PermissionEvent) NoAlways() bool {
+	return slices.ContainsFunc(e.Asks, func(q permission.Request) bool { return q.NoAlways })
 }
 
 // ReasoningEvent is streamed thinking. It is only for display timing: it is
@@ -66,6 +87,7 @@ type Agent struct {
 	Rules    permission.Rules
 	Session  *session.Session
 	Dir      string
+	Project  project.Project
 	// Plan is plan mode: edit and write are not sent, shell and every
 	// non-builtin tool always ask and the plan line is appended to the system
 	// prompt. Set between turns.
@@ -394,29 +416,43 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 	if strings.TrimSpace(c.Args) == "" {
 		args = json.RawMessage("{}")
 	}
-	action, resource := t.Permission(args)
-	decision := a.Rules.Decide(permission.Request{Action: action, Resources: []string{resource}}).Effect
-	// In plan mode shell and MCP tools always ask, whatever the rules or an
-	// earlier "always" say: either can change files or outside state.
-	// MCP tools; checked by type, not by the source string. The skill tool
-	// has a source too but only reads instructions.
-	_, sourced := t.(tool.Sourcer)
-	_, readOnly := t.(tool.ReadOnly)
-	external := sourced && !readOnly
-	if a.Plan && decision == permission.Allow && (action == "shell" || external) {
-		decision = permission.Ask
+	tc := tool.Context{Dir: a.Dir, Project: a.Project, Ctx: ctx}
+	reqs, err := t.Requests(tc, args)
+	var opaque *tool.OpaqueError
+	switch {
+	case errors.As(err, &opaque):
+		if a.Rules.HasDeny("shell") {
+			msg := opaque.Error()
+			return finish(tool.Result{Output: msg}, nil, msg)
+		}
+		reqs = opaque.Requests
+	case err != nil:
+		return finish(tool.Result{}, err, tool.Cap("error: "+err.Error()))
 	}
-	switch decision {
+	decision := a.Rules.Decide(reqs...)
+	if a.Plan && decision.Effect != permission.Deny {
+		// MCP tools; checked by type, not by the source string. The skill tool
+		// has a source too but only reads instructions.
+		_, sourced := t.(tool.Sourcer)
+		_, readOnly := t.(tool.ReadOnly)
+		decision.Asks = planAsks(decision.Asks, reqs, sourced && !readOnly)
+		if len(decision.Asks) > 0 {
+			decision.Effect = permission.Ask
+		}
+	}
+	switch decision.Effect {
 	case permission.Deny:
 		msg := "denied by config"
 		return finish(tool.Result{Output: msg}, nil, msg)
 	case permission.Ask:
 		reply := make(chan bool, 1)
-		preview := ""
+		ev := PermissionEvent{ID: c.ID, Asks: decision.Asks, Reply: reply}
+		main := decision.Asks[mainAsk(decision.Asks)]
+		ev.Action, ev.Resource = main.Action, strings.Join(main.Resources, "; ")
 		if p, ok := t.(tool.Previewer); ok {
-			preview = p.Preview(tool.Context{Dir: a.Dir, Ctx: ctx}, args)
+			ev.Preview = p.Preview(tc, args)
 		}
-		if !a.emit(ctx, out, PermissionEvent{ID: c.ID, Action: action, Resource: resource, Preview: preview, Reply: reply}) {
+		if !a.emit(ctx, out, ev) {
 			return "", false
 		}
 		select {
@@ -429,10 +465,44 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 			return "", false
 		}
 	}
-	res, err := t.Run(tool.Context{Dir: a.Dir, Ctx: ctx}, args)
+	res, err := t.Run(tc, args)
 	content := tool.Cap(res.Output)
 	if err != nil {
 		content = tool.Cap("error: " + err.Error())
 	}
 	return finish(res, err, content)
+}
+
+// planAsks is what a call asks in plan mode, where shell and MCP tools always
+// ask, whatever the rules or an earlier "always" say: either can change files
+// or outside state. An answer to such an ask is for this call alone.
+func planAsks(asks, reqs []permission.Request, mcp bool) []permission.Request {
+	always := func(q permission.Request) bool { return mcp || q.Action == "shell" }
+	var out []permission.Request
+	for _, q := range asks {
+		if always(q) && !q.Inner {
+			return asks // it asks anyway
+		}
+		if !always(q) {
+			out = append(out, q)
+		}
+	}
+	for _, q := range reqs {
+		if always(q) {
+			q.NoAlways = true
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// mainAsk is the index of the ask a prompt is about: the last that isn't
+// Inner, or the last when all are.
+func mainAsk(asks []permission.Request) int {
+	for i := len(asks) - 1; i >= 0; i-- {
+		if !asks[i].Inner {
+			return i
+		}
+	}
+	return len(asks) - 1
 }

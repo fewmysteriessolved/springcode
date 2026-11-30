@@ -1,11 +1,13 @@
 package agent
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/prompts"
@@ -35,10 +37,15 @@ type subagentArgs struct {
 	SessionID   string `json:"sessionID"`
 }
 
-func (subagentTool) Permission(args json.RawMessage) (string, string) {
+// Requests names the agent that gets the prompt: a follow-up's own, whatever
+// the call says.
+func (t subagentTool) Requests(_ tool.Context, args json.RawMessage) ([]permission.Request, error) {
 	var a subagentArgs
-	_ = json.Unmarshal(args, &a)
-	return "subagent", a.Agent
+	if err := json.Unmarshal(args, &a); err != nil {
+		return nil, fmt.Errorf("invalid arguments: %w", err)
+	}
+	name := cmp.Or(t.r.agentOf(a.SessionID), a.Agent, "*")
+	return []permission.Request{{Action: "subagent", Resources: []string{name}}}, nil
 }
 
 func (t subagentTool) Run(c tool.Context, args json.RawMessage) (tool.Result, error) {

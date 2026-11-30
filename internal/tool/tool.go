@@ -5,17 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/prompts"
 )
 
-// Context carries the working directory and cancellation for one call.
+// Context carries the working directory, the project around it and
+// cancellation for one call.
 type Context struct {
-	Dir string
-	Ctx context.Context
+	Dir     string
+	Project project.Project
+	Ctx     context.Context
 }
 
 // Result is a tool's outcome. Title is a one-line summary for the chat;
@@ -29,8 +32,10 @@ type Result struct {
 type Tool interface {
 	Name() string
 	Def() provider.ToolDef
-	// Permission returns the action (the tool name) and the resource it touches.
-	Permission(args json.RawMessage) (action, resource string)
+	// Requests is what the call needs permission for, each request with at
+	// least one resource. A shell command that can't be analysed gives an
+	// OpaqueError; any other error means bad arguments.
+	Requests(c Context, args json.RawMessage) ([]permission.Request, error)
 	Run(c Context, args json.RawMessage) (Result, error)
 }
 
@@ -165,27 +170,9 @@ func def(name string) provider.ToolDef {
 	return provider.ToolDef{Name: name, Description: prompts.Tool(name), Schema: json.RawMessage(prompts.Schema(name))}
 }
 
-// resolve makes p absolute against the working directory ("" means the directory itself).
-func resolve(c Context, p string) string {
-	if p == "" {
-		return c.Dir
-	}
-	if filepath.IsAbs(p) {
-		return filepath.Clean(p)
-	}
-	return filepath.Join(c.Dir, p)
-}
-
 func parse(args json.RawMessage, v any) error {
 	if err := json.Unmarshal(args, v); err != nil {
 		return fmt.Errorf("invalid arguments: %w", err)
 	}
 	return nil
-}
-
-// pathOf extracts the "path" argument for Permission, ignoring errors.
-func pathOf(args json.RawMessage) string {
-	var a struct{ Path string }
-	_ = json.Unmarshal(args, &a)
-	return a.Path
 }

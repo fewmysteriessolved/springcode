@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
 
@@ -449,8 +451,12 @@ func TestMCPToolRun(t *testing.T) {
 	if def.Name != "srv_do_thing" || def.Description != "D" || string(def.Schema) != `{"type":"object"}` {
 		t.Fatalf("def = %+v", def)
 	}
-	if action, resource := tl.Permission(nil); action != "srv_do_thing" || resource != "*" {
-		t.Fatalf("permission = %q %q", action, resource)
+	want := []permission.Request{{Action: "srv_do_thing", Resources: []string{"*"}}}
+	if reqs, err := tl.Requests(tool.Context{}, nil); err != nil || !reflect.DeepEqual(reqs, want) {
+		t.Fatalf("requests = %+v, %v", reqs, err)
+	}
+	if _, err := tl.Requests(tool.Context{}, json.RawMessage(`{nope`)); err == nil {
+		t.Fatal("bad arguments made requests")
 	}
 
 	res, err := tl.Run(tool.Context{Ctx: context.Background()}, json.RawMessage(`{"x":1}`))

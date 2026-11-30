@@ -194,6 +194,7 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 		Rules:    rules.With(d.PermissionRules()),
 		Session:  sess,
 		Dir:      p.Dir,
+		Project:  p.Project,
 		Plan:     p.Plan,
 		Prompt:   d.Prompt,
 		Steps:    d.Steps,

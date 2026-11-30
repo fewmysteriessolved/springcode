@@ -347,3 +347,49 @@ func TestResumedBackgroundResultRow(t *testing.T) {
 		t.Errorf("result row = %+v", it)
 	}
 }
+
+func TestPermissionListsOtherAsks(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "shell", Resource: "cat /etc/x", Reply: make(chan bool, 1),
+		Asks: []permission.Request{
+			{Action: "external_directory", Resources: []string{"/etc/*", "/" + strings.Repeat("long", 60) + "/*"}},
+			{Action: "shell", Resources: []string{"cat /etc/x"}, Save: []string{"cat *"}},
+		}}})
+	v := plain(m.View())
+	for _, want := range []string{"Allow shell: cat /etc/x?", "also: external_directory /etc/*; /long", "…", "[a] always this session"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("missing %q:\n%s", want, v)
+		}
+	}
+	if strings.Contains(v, "also: shell") {
+		t.Errorf("headline listed again:\n%s", v)
+	}
+	if h := strings.Count(v, "\n") + 1; h != 30 {
+		t.Errorf("view is %d lines, want 30", h)
+	}
+}
+
+func TestPermissionNoAlways(t *testing.T) {
+	m, ag := newDialogApp(t, nil)
+	reply := make(chan bool, 1)
+	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "shell", Resource: "sudo rm x", Reply: reply,
+		Asks: []permission.Request{
+			{Action: "shell", Resources: []string{"sudo rm x"}},
+			{Action: "shell", Resources: []string{"rm x\ny"}, Inner: true, NoAlways: true},
+		}}})
+	v := plain(m.View())
+	if strings.Contains(v, "[a]") || !strings.Contains(v, "[y] yes  [n] no") || !strings.Contains(v, "also: shell rm x y") {
+		t.Errorf("dialog wrong:\n%s", v)
+	}
+	m, _ = press(m, "a")
+	if m.(*app).perm == nil || len(reply) != 0 {
+		t.Error("a answered")
+	}
+	if decide(ag.Rules, "shell", "ls") != permission.Ask {
+		t.Error("a granted the action")
+	}
+	press(m, "y")
+	if !<-reply {
+		t.Error("y did not allow")
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 )
 
@@ -11,16 +12,19 @@ type listTool struct{}
 
 func (listTool) Name() string          { return "list" }
 func (listTool) Def() provider.ToolDef { return def("list") }
-func (listTool) Permission(args json.RawMessage) (string, string) {
-	p := pathOf(args)
-	if p == "" {
-		p = "."
+
+type listArgs struct{ Path string }
+
+func (listTool) Requests(c Context, args json.RawMessage) ([]permission.Request, error) {
+	var a listArgs
+	if err := parse(args, &a); err != nil {
+		return nil, err
 	}
-	return "list", p
+	return pathRequests(c, a.Path, "list", true), nil
 }
 
 func (listTool) Run(c Context, args json.RawMessage) (Result, error) {
-	var a struct{ Path string }
+	var a listArgs
 	if err := parse(args, &a); err != nil {
 		return Result{}, err
 	}

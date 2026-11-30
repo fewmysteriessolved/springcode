@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 )
 
@@ -42,22 +43,31 @@ func fileExists(p string) bool {
 
 func (shellTool) Name() string          { return "shell" }
 func (shellTool) Def() provider.ToolDef { return def("shell") }
-func (shellTool) Permission(args json.RawMessage) (string, string) {
-	var a struct{ Command string }
-	_ = json.Unmarshal(args, &a)
-	return "shell", a.Command
+
+type shellArgs struct {
+	Command, Workdir string
+	Timeout          *int
+}
+
+func parseShell(args json.RawMessage) (a shellArgs, err error) {
+	if err = parse(args, &a); err == nil && strings.TrimSpace(a.Command) == "" {
+		err = fmt.Errorf("command must not be empty")
+	}
+	return a, err
+}
+
+func (shellTool) Requests(c Context, args json.RawMessage) ([]permission.Request, error) {
+	a, err := parseShell(args)
+	if err != nil {
+		return nil, err
+	}
+	return shellRequests(c, a.Command, a.Workdir)
 }
 
 func (shellTool) Run(c Context, args json.RawMessage) (Result, error) {
-	var a struct {
-		Command, Workdir string
-		Timeout          *int
-	}
-	if err := parse(args, &a); err != nil {
+	a, err := parseShell(args)
+	if err != nil {
 		return Result{}, err
-	}
-	if strings.TrimSpace(a.Command) == "" {
-		return Result{}, fmt.Errorf("command must not be empty")
 	}
 	timeout := defaultTimeoutMS
 	if a.Timeout != nil && *a.Timeout > 0 {
@@ -78,7 +88,7 @@ func (shellTool) Run(c Context, args json.RawMessage) (Result, error) {
 	var buf bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 
-	err := cmd.Run()
+	err = cmd.Run()
 	out := Cap(buf.String())
 	title := strings.SplitN(strings.TrimSpace(a.Command), "\n", 2)[0]
 	switch {

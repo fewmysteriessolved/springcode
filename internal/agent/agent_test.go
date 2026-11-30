@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/skills"
@@ -71,6 +72,7 @@ func newAgent(t *testing.T, m *testutil.MockServer, cfg map[string]string) (*Age
 		Rules:    manualRules(cfg),
 		Session:  s,
 		Dir:      dir,
+		Project:  project.Find(dir),
 	}, dir
 }
 
@@ -638,8 +640,10 @@ func (s mcpStub) Name() string { return s.name }
 func (s mcpStub) Def() provider.ToolDef {
 	return provider.ToolDef{Name: s.name, Description: "stub", Schema: json.RawMessage(`{"type":"object"}`)}
 }
-func (s mcpStub) Permission(json.RawMessage) (string, string) { return s.name, "*" }
-func (s mcpStub) Source() string                              { return s.src }
+func (s mcpStub) Requests(tool.Context, json.RawMessage) ([]permission.Request, error) {
+	return []permission.Request{{Action: s.name, Resources: []string{"*"}}}, nil
+}
+func (s mcpStub) Source() string { return s.src }
 func (s mcpStub) Run(tool.Context, json.RawMessage) (tool.Result, error) {
 	if s.ran != nil {
 		s.ran.Add(1)

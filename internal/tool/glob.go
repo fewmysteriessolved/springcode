@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -8,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 )
 
@@ -17,19 +19,22 @@ type globTool struct{}
 
 func (globTool) Name() string          { return "glob" }
 func (globTool) Def() provider.ToolDef { return def("glob") }
-func (globTool) Permission(args json.RawMessage) (string, string) {
-	p := pathOf(args)
-	if p == "" {
-		p = "."
+
+type globArgs struct {
+	Pattern, Path string
+	Limit         int
+}
+
+func (globTool) Requests(c Context, args json.RawMessage) ([]permission.Request, error) {
+	var a globArgs
+	if err := parse(args, &a); err != nil {
+		return nil, err
 	}
-	return "glob", p
+	return external([]string{outside(c, c.Dir, a.Path)}, permission.Request{Action: "glob", Resources: []string{cmp.Or(a.Pattern, "*")}}), nil
 }
 
 func (globTool) Run(c Context, args json.RawMessage) (Result, error) {
-	var a struct {
-		Pattern, Path string
-		Limit         int
-	}
+	var a globArgs
 	if err := parse(args, &a); err != nil {
 		return Result{}, err
 	}

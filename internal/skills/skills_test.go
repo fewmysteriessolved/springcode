@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
@@ -148,8 +150,14 @@ func TestSkillToolRun(t *testing.T) {
 	if !strings.Contains(res.Output, "files") || !strings.Contains(res.Output, "ref.md\nscripts/run.sh") || strings.Contains(res.Output, "SKILL.md") {
 		t.Errorf("output = %q", res.Output)
 	}
-	if act, res2 := tl.Permission(json.RawMessage(`{"name":"a"}`)); act != "skill" || res2 != "a" {
-		t.Errorf("permission = %s %s", act, res2)
+	for args, want := range map[string]string{`{"name":"a"}`: "a", `{}`: "*"} {
+		reqs, err := tl.Requests(tool.Context{}, json.RawMessage(args))
+		if err != nil || !reflect.DeepEqual(reqs, []permission.Request{{Action: "skill", Resources: []string{want}}}) {
+			t.Errorf("requests of %s = %+v, %v", args, reqs, err)
+		}
+	}
+	if _, err := tl.Requests(tool.Context{}, json.RawMessage(`{"name":1}`)); err == nil {
+		t.Error("bad arguments made requests")
 	}
 }
 

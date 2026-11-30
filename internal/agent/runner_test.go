@@ -709,7 +709,7 @@ func TestChildPermissionsOverlay(t *testing.T) {
 	a, dir := newAgent(t, testutil.NewMock(t), nil)
 	steps := [][]provider.ToolCall{
 		{{ID: "s1", Name: "shell", Args: `{"command":"echo hi"}`}},
-		{{ID: "r1", Name: "read", Args: `{"path":"a.txt"}`}},
+		{{ID: "r1", Name: "grep", Args: `{"pattern":"hello"}`}},
 		{{ID: "w1", Name: "write", Args: `{"path":"b.txt","content":"one"}`}},
 		{{ID: "w2", Name: "write", Args: `{"path":"c.txt","content":"two"}`}},
 	}
@@ -720,14 +720,14 @@ func TestChildPermissionsOverlay(t *testing.T) {
 		return textReply("done")
 	}}
 	def := museDef()
-	def.Permission = map[string]string{"bash": "allow", "read": "deny"}
+	def.Permission = map[string]string{"bash": "allow", "grep": "deny"}
 	var r *Runner
 	var asked atomic.Int32
 	var bad atomic.Value
 	r = newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
 	col := collect(t, r, func(e SubEvent, p PermissionEvent) {
 		asked.Add(1)
-		if e.Agent != "muse" || p.Action != "write" || p.ID != "w1" {
+		if e.Agent != "muse" || p.Action != "edit" || p.ID != "w1" {
 			bad.Store(toJSON(e))
 		}
 		r.Allow(e.ID, p.Action) // "always", for this agent only
@@ -749,14 +749,14 @@ func TestChildPermissionsOverlay(t *testing.T) {
 		t.Errorf("shell result = %q", got)
 	}
 	if got := toolResult(reqs[2], "r1"); got != "denied by config" {
-		t.Errorf("read result = %q", got)
+		t.Errorf("grep result = %q", got)
 	}
 	for _, f := range []string{"b.txt", "c.txt"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
 			t.Errorf("%s not written: %v", f, err)
 		}
 	}
-	if decide(a.Rules, "shell", "") != "ask" || decide(a.Rules, "read", "") != "allow" || decide(a.Rules, "write", "") != "ask" {
+	if decide(a.Rules, "shell", "") != "ask" || decide(a.Rules, "grep", "") != "allow" || decide(a.Rules, "write", "") != "ask" {
 		t.Error("the child's rules leaked into the parent's")
 	}
 }

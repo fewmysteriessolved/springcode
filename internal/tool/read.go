@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 )
 
@@ -13,15 +14,22 @@ type readTool struct{}
 
 func (readTool) Name() string          { return "read" }
 func (readTool) Def() provider.ToolDef { return def("read") }
-func (readTool) Permission(args json.RawMessage) (string, string) {
-	return "read", pathOf(args)
+
+type readArgs struct {
+	Path          string
+	Offset, Limit int
+}
+
+func (readTool) Requests(c Context, args json.RawMessage) ([]permission.Request, error) {
+	var a readArgs
+	if err := parse(args, &a); err != nil {
+		return nil, err
+	}
+	return pathRequests(c, a.Path, "read", false), nil
 }
 
 func (readTool) Run(c Context, args json.RawMessage) (Result, error) {
-	var a struct {
-		Path          string
-		Offset, Limit int
-	}
+	var a readArgs
 	if err := parse(args, &a); err != nil {
 		return Result{}, err
 	}

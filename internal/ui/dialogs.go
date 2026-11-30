@@ -228,11 +228,15 @@ func (a *app) permView() string {
 		title = fmt.Sprintf("%s wants to %s %s", a.perm.agent, e.Action, e.Resource)
 	}
 	rows := []string{truncate(title, inner)}
+	others := e.Others()
+	for _, q := range others {
+		rows = append(rows, truncate(oneLine("also: "+q.Action+" "+strings.Join(q.Resources, "; ")), inner))
+	}
 	if e.Preview != "" {
 		lines := splitLines(strings.TrimRight(e.Preview, "\n"))
 		// At most 20 lines, fewer on a short terminal so the box fits and a
 		// few rows of chat stay visible.
-		limit := min(previewMaxLines, max(a.height-inputHeight-styleInputBox.GetVerticalFrameSize()-a.statusHeight()-4-6, 3))
+		limit := min(previewMaxLines, max(a.height-inputHeight-styleInputBox.GetVerticalFrameSize()-a.statusHeight()-4-6-len(others), 3))
 		hidden := 0
 		if len(lines) > limit {
 			hidden = len(lines) - limit
@@ -246,7 +250,11 @@ func (a *app) permView() string {
 			rows = append(rows, styleDim.Render(fmt.Sprintf("… %d more lines", hidden)))
 		}
 	}
-	rows = append(rows, "", "[y] yes  [a] always this session  [n] no")
+	keys := "[y] yes  [a] always this session  [n] no"
+	if e.NoAlways() {
+		keys = "[y] yes  [n] no"
+	}
+	rows = append(rows, "", keys)
 	if !a.perm.armed {
 		rows = append(rows, styleDim.Render(unarmedLine))
 	}
@@ -383,8 +391,8 @@ func (a *app) onPermissionKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "y":
 		return a, a.answerPermission(true, false)
 	case "a":
-		if a.perm.load != nil {
-			return a, nil // a load prompt is y/n
+		if a.perm.load != nil || a.perm.ev.NoAlways() {
+			return a, nil // y/n only
 		}
 		return a, a.answerPermission(true, true)
 	case "n", "esc":
