@@ -393,99 +393,111 @@ func TestSwitchesKeepFileOrder(t *testing.T) {
 // looser reports whether effect a is looser than both b and c.
 func looser(a, b, c string) bool { return stricter(b, a) && stricter(c, a) }
 
-// Small permission objects, with and without a permissions rule: the same
-// decisions as from an opencode file, and an unlocked row's change is safe:
-// in the session and after a restart its action has the new effect, nothing
-// is looser than it was and than the new effect, and no other action changes.
-func TestSwitchesKeepFileOrderGenerated(t *testing.T) {
-	values := []string{`"allow"`, `"ask"`, `"deny"`, `{"*":"ask","rm *":"deny"}`, `{"rm *":"deny","*":"allow"}`, `{"git *":"allow"}`,
-		`{"git *":"allow","*":"deny"}`, `{"git *":"allow","*":"ask"}`}
-	lists := []string{
-		``,
-		`{"action":"shell","resource":"*","effect":"deny"}`,
-		`{"action":"*","resource":"**","effect":"ask"}`,
-		`{"action":"shell","resource":"rm *","effect":"deny"}`,
-	}
-	var reqs []permission.Request
+// genValues are the values the generated tests give a key.
+var genValues = []string{`"allow"`, `"ask"`, `"deny"`, `{"*":"ask","rm *":"deny"}`, `{"rm *":"deny","*":"allow"}`, `{"git *":"allow"}`,
+	`{"git *":"allow","*":"deny"}`, `{"git *":"allow","*":"ask"}`}
+
+// genRequests are the requests the generated tests compare.
+func genRequests() (reqs []permission.Request) {
 	for _, action := range []string{"shell", "read", "edit"} {
 		for _, res := range []string{"rm x", "git x", "ls", "a"} {
 			reqs = append(reqs, permission.Request{Action: action, Resources: []string{res}})
 		}
 	}
-	decide := func(set permission.Set, action, effect string) (out []string) {
-		rules := permission.NewRules(nil, set, nil)
-		if action != "" {
-			rules.SetSwitch(action, effect)
-		}
-		for _, q := range reqs {
-			out = append(out, rules.Decide(q).Effect)
-		}
-		return out
+	return reqs
+}
+
+// generator checks generated permission objects.
+type generator struct {
+	t       *testing.T
+	reqs    []permission.Request
+	failed  int
+	toggled int // the changes of a row checked
+}
+
+func (g *generator) fail(format string, args ...any) {
+	g.t.Helper()
+	if g.failed++; g.failed > 20 {
+		g.t.FailNow()
 	}
-	spring := func(obj []byte) permission.Set {
-		r := ruleReader{file: "springcode.jsonc", spring: true, switches: true}
-		if err := r.read(obj); err != nil {
-			t.Fatal(err)
-		}
-		set := permission.Set{Switches: map[string]permission.Rule{}}
-		set.Locked = r.takeSwitches(set.Switches, nil)
-		set.Global = r.rules
-		return set
+	g.t.Errorf(format, args...)
+}
+
+// decide gives the effects of the requests, after changing action's row to
+// effect unless action is "".
+func (g *generator) decide(set permission.Set, action, effect string) (out []string) {
+	rules := permission.NewRules(nil, set, nil)
+	if action != "" {
+		rules.SetSwitch(action, effect)
 	}
-	failed, toggled := 0, 0
-	fail := func(format string, args ...any) {
-		t.Helper()
-		if failed++; failed > 20 {
-			t.FailNow()
-		}
-		t.Errorf(format, args...)
+	for _, q := range g.reqs {
+		out = append(out, rules.Decide(q).Effect)
 	}
-	check := func(members, list string, strings map[string]bool, actions []string) {
-		obj := []byte(`{"permission":{` + members + `},"permissions":[` + list + `]}`)
-		global, err := RulesFrom("opencode.jsonc", obj)
-		if err != nil {
-			t.Fatal(err)
+	return out
+}
+
+// spring reads obj as the global springcode file after one with the rules
+// earlier.
+func (g *generator) spring(earlier []permission.Rule, obj []byte) permission.Set {
+	r := ruleReader{file: "springcode.jsonc", spring: true, switches: true}
+	if err := r.read(obj); err != nil {
+		g.t.Fatal(err)
+	}
+	set := permission.Set{Switches: map[string]permission.Rule{}}
+	set.Locked = r.takeSwitches(set.Switches, earlier)
+	set.Global = append(append(set.Global, earlier...), r.rules...)
+	return set
+}
+
+// opencode reads obj as the global opencode file.
+func (g *generator) opencode(obj string) []permission.Rule {
+	rules, err := RulesFrom("opencode.jsonc", []byte(obj))
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	return rules
+}
+
+// toggle checks that the unlocked rows of actions change safely: in the
+// session and after a restart the action has the new effect, nothing is
+// looser than it was and than the new effect, and no other action changes.
+func (g *generator) toggle(note string, earlier []permission.Rule, obj []byte, actions []string) {
+	set := g.spring(earlier, obj)
+	before := g.decide(set, "", "")
+	for _, action := range actions {
+		if _, locked := set.Locked[action]; locked {
+			continue
 		}
-		set := spring(obj)
-		before := decide(set, "", "")
-		// Two strings for one action: the stricter, in springcode files only.
-		if !(strings["bash"] && strings["shell"]) && !(strings["edit"] && strings["write"]) {
-			for i, e := range decide(permission.Set{Global: global}, "", "") {
-				if e != before[i] {
-					fail("%s %s %v: opencode %s, springcode %s", obj, reqs[i].Action, reqs[i].Resources, e, before[i])
-				}
+		for _, effect := range []string{permission.Allow, permission.Ask, permission.Deny} {
+			g.toggled++
+			v, err := hujson.Parse(obj)
+			if err != nil {
+				g.t.Fatal(err)
 			}
-		}
-		for _, action := range actions {
-			if _, locked := set.Locked[action]; locked {
-				continue
+			if err := SetSwitch(&v, action, effect); err != nil {
+				g.t.Fatal(err)
 			}
-			for _, effect := range []string{permission.Allow, permission.Ask, permission.Deny} {
-				toggled++
-				v, err := hujson.Parse(obj)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := SetSwitch(&v, action, effect); err != nil {
-					t.Fatal(err)
-				}
-				for when, after := range map[string][]string{
-					"in the session":  decide(set, action, effect),
-					"after a restart": decide(spring(v.Pack()), "", ""),
-				} {
-					for i, q := range reqs {
-						if q.Action != action && after[i] != before[i] || looser(after[i], before[i], effect) ||
-							q.Action == action && q.Resources[0] == "ls" && after[i] != effect {
-							fail("%s, %s set to %s, %s: %s %v was %s, is %s", obj, action, effect, when, q.Action, q.Resources, before[i], after[i])
-						}
+			for when, after := range map[string][]string{
+				"in the session":  g.decide(set, action, effect),
+				"after a restart": g.decide(g.spring(earlier, v.Pack()), "", ""),
+			} {
+				for i, q := range g.reqs {
+					if q.Action != action && after[i] != before[i] || looser(after[i], before[i], effect) ||
+						q.Action == action && q.Resources[0] == "ls" && after[i] != effect {
+						g.fail("%s%s, %s set to %s, %s: %s %v was %s, is %s", note, obj, action, effect, when, q.Action, q.Resources, before[i], after[i])
 					}
 				}
 			}
 		}
 	}
-	// All ordered choices of n keys.
-	var build func(keys []string, n int, members string, strs map[string]bool, leaf func(string, map[string]bool))
-	build = func(keys []string, n int, members string, strs map[string]bool, leaf func(string, map[string]bool)) {
+}
+
+// genObjects calls leaf with the members of every object of n of the keys,
+// in every order, and whether each key's value is a string.
+func genObjects(keys, values []string, n int, leaf func(members string, strs map[string]bool)) {
+	strs := map[string]bool{}
+	var build func(members string)
+	build = func(members string) {
 		if len(strs) == n {
 			leaf(members, strs)
 			return
@@ -500,13 +512,39 @@ func TestSwitchesKeepFileOrderGenerated(t *testing.T) {
 					next = members + "," + next
 				}
 				strs[k] = v[0] == '"'
-				build(keys, n, next, strs, leaf)
+				build(next)
 			}
 			delete(strs, k)
 		}
 	}
+	build("")
+}
+
+// Small permission objects, with and without a permissions rule: the same
+// decisions as from an opencode file, and an unlocked row changes safely.
+func TestSwitchesKeepFileOrderGenerated(t *testing.T) {
+	lists := []string{
+		``,
+		`{"action":"shell","resource":"*","effect":"deny"}`,
+		`{"action":"*","resource":"**","effect":"ask"}`,
+		`{"action":"shell","resource":"rm *","effect":"deny"}`,
+	}
+	g := &generator{t: t, reqs: genRequests()}
+	check := func(members, list string, strs map[string]bool, actions []string) {
+		obj := `{"permission":{` + members + `},"permissions":[` + list + `]}`
+		// Two strings for one action: the stricter, in springcode files only.
+		if !(strs["bash"] && strs["shell"]) && !(strs["edit"] && strs["write"]) {
+			got := g.decide(g.spring(nil, []byte(obj)), "", "")
+			for i, e := range g.decide(permission.Set{Global: g.opencode(obj)}, "", "") {
+				if e != got[i] {
+					g.fail("%s %s %v: opencode %s, springcode %s", obj, g.reqs[i].Action, g.reqs[i].Resources, e, got[i])
+				}
+			}
+		}
+		g.toggle("", nil, []byte(obj), actions)
+	}
 	for n := 0; n <= 2; n++ {
-		build([]string{"*", "bash", "shell", "sh*", "read", "edit", "write"}, n, "", map[string]bool{}, func(m string, strs map[string]bool) {
+		genObjects([]string{"*", "bash", "shell", "sh*", "read", "edit", "write"}, genValues, n, func(m string, strs map[string]bool) {
 			for _, list := range lists {
 				check(m, list, strs, SwitchActions)
 			}
@@ -517,17 +555,41 @@ func TestSwitchesKeepFileOrderGenerated(t *testing.T) {
 		{[]string{"*", "edit", "write"}, []string{"edit"}},
 	} {
 		i := 0
-		build(c.keys, 3, "", map[string]bool{}, func(m string, strs map[string]bool) {
+		genObjects(c.keys, genValues, 3, func(m string, strs map[string]bool) {
 			i++
 			check(m, lists[i%2*3], strs, c.actions) // without, or with the patterned rule
 		})
 	}
-	if toggled < 10000 {
-		t.Errorf("only %d changes checked", toggled)
+	if g.toggled < 10000 {
+		t.Errorf("only %d changes checked", g.toggled)
 	}
 }
 
-// A deny of the springcode file that the row would replace holds back the
+// An unlocked row changes safely over an opencode file too.
+func TestTogglesOverEarlierFileGenerated(t *testing.T) {
+	g := &generator{t: t, reqs: genRequests()}
+	both := func(v string) string { return `{"permission":{"bash":` + v + `,"edit":` + v + `}}` }
+	values := append([]string{`{"*":"allow"}`, `{"*":"ask"}`, `{"*":"deny"}`}, genValues...)
+	for _, oc := range []string{
+		`{}`, both(`{"git *":"allow"}`), both(`{"git *":"ask"}`), both(`{"rm *":"deny"}`),
+		both(`{"git *":"allow","*":"deny"}`), `{"permission":{"*":{"git *":"allow"}}}`,
+	} {
+		earlier := g.opencode(oc)
+		for n := 0; n <= 2; n++ {
+			// Not mixed: the names of one action don't touch the other.
+			for _, keys := range [][]string{{"*", "bash", "shell"}, {"*", "edit", "write"}} {
+				genObjects(keys, values, n, func(m string, _ map[string]bool) {
+					g.toggle(oc+" then ", earlier, []byte(`{"permission":{`+m+`}}`), SwitchActions)
+				})
+			}
+		}
+	}
+	if g.toggled < 10000 {
+		t.Errorf("only %d changes checked", g.toggled)
+	}
+}
+
+// A rule of the springcode file that the row would replace holds back the
 // patterned allows of the opencode file, so the row is locked.
 func TestLockedByEarlierFile(t *testing.T) {
 	for _, c := range []struct {
@@ -536,30 +598,51 @@ func TestLockedByEarlierFile(t *testing.T) {
 	}{
 		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"permission": {"bash": "deny"}}`, true},
 		{`{"permission": {"bash": {"*": "ask", "git *": "allow"}}}`, `{"permission": {"shell": {"*": "deny"}}}`, true},
+		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"permission": {"bash": "ask", "shell": {"*": "ask"}}}`, true},
+		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"permission": {"bash": "deny", "shell": {"*": "ask"}}}`, true},
+		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"permission": {"bash": "allow", "shell": {"*": "ask"}}}`, true},
+		{`{"permission": {"*": {"git *": "allow"}}}`, `{"permission": {"bash": "deny"}}`, true},
+		// The row already allows git.
+		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"permission": {"bash": "ask", "shell": {"*": "allow"}}}`, false},
+		{`{"permission": {"bash": {"git *": "ask"}}}`, `{"permission": {"bash": "deny"}}`, false},
+		{``, `{"permission": {"bash": "ask", "shell": {"*": "ask"}}}`, false},
 		{`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`, `{"permission": {"bash": "deny"}}`, false},
 		{`{"permission": {"bash": {"git *": "deny"}}}`, `{"permission": {"bash": "deny"}}`, false},
 		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"permission": {"bash": "ask"}}`, false},
 		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"permission": {"*": "ask", "bash": "deny"}}`, false},
 		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"tools": {"bash": false}}`, false},
 		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"tools": {"bash": false}, "permission": {"bash": "deny"}}`, false},
-		{`{"permission": {"edit": {"git *": "allow"}}}`, `{"permission": {"bash": "deny"}}`, false},
+		{`{"permission": {"webfetch": {"git *": "allow"}}}`, `{"permission": {"bash": "deny"}}`, false},
 	} {
-		for _, effect := range []string{permission.Allow, permission.Ask, permission.Deny} {
-			o, _ := srcEnv(t, c.oc, c.sp)
-			set := loadSet(t, o)
-			if _, got := set.Locked["shell"]; got != c.want {
-				t.Errorf("%s then %s: locked %v", c.oc, c.sp, got)
+		for _, action := range SwitchActions {
+			oc, sp := c.oc, c.sp
+			if action == "edit" {
+				names := strings.NewReplacer(`"bash"`, `"edit"`, `"shell"`, `"write"`)
+				oc, sp = names.Replace(oc), names.Replace(sp)
 			}
-			if c.want {
-				continue
-			}
-			if err := SaveSpring(o.SpringGlobal, func(v *hujson.Value) error { return SetSwitch(v, "shell", effect) }); err != nil {
-				t.Fatal(err)
-			}
-			saved := loadSet(t, o)
-			for _, res := range []string{"git x", "ls"} {
-				if before, after := decided(set, "shell", res), decided(saved, "shell", res); looser(after, before, effect) {
-					t.Errorf("%s then %s: %q was %s, set to %s, is %s", c.oc, c.sp, res, before, effect, after)
+			for _, effect := range []string{permission.Allow, permission.Ask, permission.Deny} {
+				o, _ := srcEnv(t, oc, sp)
+				set := loadSet(t, o)
+				if _, got := set.Locked[action]; got != c.want {
+					t.Errorf("%s then %s: locked %v", oc, sp, got)
+				}
+				if c.want {
+					continue
+				}
+				if err := SaveSpring(o.SpringGlobal, func(v *hujson.Value) error { return SetSwitch(v, action, effect) }); err != nil {
+					t.Fatal(err)
+				}
+				session := permission.NewRules(nil, set, nil)
+				session.SetSwitch(action, effect)
+				saved := permission.NewRules(nil, loadSet(t, o), nil)
+				for _, res := range []string{"git x", "ls"} {
+					q := permission.Request{Action: action, Resources: []string{res}}
+					before := decided(set, action, res)
+					for when, after := range map[string]string{"in the session": session.Decide(q).Effect, "after a restart": saved.Decide(q).Effect} {
+						if looser(after, before, effect) {
+							t.Errorf("%s then %s: %q was %s, set to %s, is %s %s", oc, sp, res, before, effect, after, when)
+						}
+					}
 				}
 			}
 		}

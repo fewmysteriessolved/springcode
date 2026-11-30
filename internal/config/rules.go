@@ -268,11 +268,8 @@ func (r *ruleReader) permissions(v *hujson.Value) error {
 	return nil
 }
 
-// takeSwitches moves to switches the rules under permission that allow or
-// ask for one action as a whole, when nothing later in the file says
-// otherwise and no earlier pattern is for the action: there a switch, which
-// is below every pattern, decides as the rule would. All others stay in file
-// order. It returns Set.Locked; earlier are the rules of the files before.
+// takeSwitches moves the rules that can be a switch to switches. All others
+// stay in file order. It returns Set.Locked; earlier are the rules of the files before.
 func (r *ruleReader) takeSwitches(switches map[string]permission.Rule, earlier []permission.Rule) map[string]permission.Rule {
 	var locked map[string]permission.Rule
 	for _, action := range SwitchActions {
@@ -285,10 +282,7 @@ func (r *ruleReader) takeSwitches(switches map[string]permission.Rule, earlier [
 	}
 	var rest []permission.Rule
 	for i, rule := range r.rules {
-		if slices.Contains(r.firsts, i) && rule.Resource == "*" && rule.Effect != permission.Deny &&
-			!strings.ContainsAny(rule.Action, "*?") &&
-			!slices.ContainsFunc(r.rules[:i], func(l permission.Rule) bool { return pattern(l, rule.Action) }) &&
-			!slices.ContainsFunc(r.rules[i+1:], func(l permission.Rule) bool { return covers(l, rule.Action) }) {
+		if r.isSwitch(i) {
 			switches[rule.Action] = rule
 			continue
 		}
@@ -296,6 +290,18 @@ func (r *ruleReader) takeSwitches(switches map[string]permission.Rule, earlier [
 	}
 	r.rules = rest
 	return locked
+}
+
+// isSwitch reports whether rules[i] is one under permission that allows or
+// asks for one action as a whole, when nothing later in the file says
+// otherwise and no earlier pattern is for the action: there a switch, which
+// is below every pattern, decides as the rule would.
+func (r *ruleReader) isSwitch(i int) bool {
+	rule := r.rules[i]
+	return slices.Contains(r.firsts, i) && rule.Resource == "*" && rule.Effect != permission.Deny &&
+		!strings.ContainsAny(rule.Action, "*?") &&
+		!slices.ContainsFunc(r.rules[:i], func(l permission.Rule) bool { return pattern(l, rule.Action) }) &&
+		!slices.ContainsFunc(r.rules[i+1:], func(l permission.Rule) bool { return covers(l, rule.Action) })
 }
 
 // lock finds the rule that keeps action from having a switch: one that would
@@ -309,16 +315,17 @@ func (r *ruleReader) lock(action string, earlier []permission.Rule) (permission.
 			break
 		}
 	}
-	var patterned, denied *permission.Rule // the first pattern, an own "*" that denies
-	based := false                         // another rule for all resources
+	var patterned, own *permission.Rule // the first pattern, the last own "*"
+	held := false                       // an own "*" in file order is above the earlier files' patterns
+	based := false                      // so is a rule that stays
 	for i, l := range r.rules {
-		own := i >= r.from && i < r.end && l.Action == action && l.Resource == "*" // SetSwitch replaces it
+		isOwn := i >= r.from && i < r.end && l.Action == action && l.Resource == "*" // SetSwitch replaces it
 		switch {
-		case own && patterned != nil:
+		case isOwn && patterned != nil:
 			return *patterned, true
-		case own && l.Effect == permission.Deny:
-			denied = &l
-		case own:
+		case isOwn:
+			own = &l
+			held = held || !r.isSwitch(i)
 		case covers(l, action):
 			if i >= at {
 				return l, true
@@ -333,13 +340,14 @@ func (r *ruleReader) lock(action string, earlier []permission.Rule) (permission.
 			}
 		}
 	}
-	if denied == nil || based {
+	if !held || based || own.Effect == permission.Allow {
 		return permission.Rule{}, false
 	}
-	// Without the deny, the allows of the files before would count again.
+	// A switch in their place would be below the patterns of the files
+	// before, so their allows would count again.
 	for i := len(earlier) - 1; i >= 0 && !covers(earlier[i], action); i-- {
 		if pattern(earlier[i], action) && earlier[i].Effect == permission.Allow {
-			return *denied, true
+			return *own, true
 		}
 	}
 	return permission.Rule{}, false
