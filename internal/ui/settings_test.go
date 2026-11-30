@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -380,7 +381,7 @@ func TestConfigCyclePermission(t *testing.T) {
 	path := springFile(t, "")
 	a, ag := configApp(t)
 	a.openConfig()
-	selectConfig(t, a, "Approve bash")
+	selectConfig(t, a, "Approve shell")
 	if decide(ag.Rules, "shell", "") != permission.Ask {
 		t.Fatal("setup: shell should ask")
 	}
@@ -395,13 +396,55 @@ func TestConfigCyclePermission(t *testing.T) {
 	if got := decide(ag.Rules, "shell", ""); got != permission.Allow {
 		t.Errorf("shell = %s, want allow", got)
 	}
-	selectConfig(t, a, "Approve write")
+	selectConfig(t, a, "Approve edit")
 	a.Update(kp("space")) // ask → deny
 	if got := decide(ag.Rules, "write", ""); got != permission.Deny {
 		t.Errorf("write = %s", got)
 	}
-	if got := at(readJSON(t, path), "permission", "write"); got != "deny" {
-		t.Errorf("file write = %v", got)
+	if got := at(readJSON(t, path), "permission"); !reflect.DeepEqual(got, map[string]any{"bash": "allow", "edit": "deny"}) {
+		t.Errorf("file permission = %v", got)
+	}
+	for _, r := range a.configRows() {
+		if strings.HasPrefix(r.label, "Approve ") && r.label != "Approve edit" && r.label != "Approve shell" {
+			t.Errorf("row %q", r.label)
+		}
+	}
+}
+
+// A row that a project file decides says so and does not change.
+func TestConfigRowSetByProject(t *testing.T) {
+	path := springFile(t, "")
+	a, ag := configApp(t)
+	set := permission.Set{
+		Global:  []permission.Rule{{Action: "edit", Resource: "*", Effect: permission.Ask, Source: "/g/opencode.jsonc"}},
+		Project: []permission.Rule{{Action: "shell", Resource: "*", Effect: permission.Ask, Source: "/proj/opencode.json"}},
+	}
+	a.deps.Config.Permissions = set
+	ag.Rules = permission.NewRules(nil, set, nil)
+	a.openConfig()
+	if got := plain(a.View()); !strings.Contains(got, "ask (set by opencode.json)") {
+		t.Errorf("view:\n%s", got)
+	}
+	for _, running := range []bool{false, true} {
+		a.running = running
+		selectConfig(t, a, "Approve shell")
+		a.Update(kp("enter"))
+		if a.cfgv.msg != "set by opencode.json; not changed" {
+			t.Errorf("msg = %q", a.cfgv.msg)
+		}
+		if e, _ := ag.Rules.Switch("shell"); e != permission.Ask || len(a.pendingRules) != 0 {
+			t.Errorf("shell = %s, pending %v", e, a.pendingRules)
+		}
+		if _, err := os.Stat(path); err == nil {
+			t.Error("file written")
+		}
+	}
+	a.running = false
+	// A global file's rule does not stop the row.
+	selectConfig(t, a, "Approve edit")
+	a.Update(kp("enter"))
+	if got := decide(ag.Rules, "edit", "a"); got != permission.Deny {
+		t.Errorf("edit = %s", got)
 	}
 }
 
@@ -505,34 +548,31 @@ func TestConfigOpensMCP(t *testing.T) {
 	}
 }
 
-// edit and write are one action: either row changes both, and a restart
-// keeps that.
+// edit and write are one action: the row changes both, and a restart keeps
+// that.
 func TestConfigEditCoversWrite(t *testing.T) {
-	path := springFile(t, "")
+	path := springFile(t, `{"permission": {"write": "deny", "edit": {"a": "ask"}}}`)
 	a, ag := configApp(t)
 	a.openConfig()
-	for _, c := range []struct{ row, want string }{
-		{"Approve edit", permission.Deny}, {"Approve write", permission.Allow}, {"Approve edit", permission.Ask},
-	} {
-		selectConfig(t, a, c.row)
+	selectConfig(t, a, "Approve edit")
+	for _, want := range []string{permission.Deny, permission.Allow, permission.Ask} {
 		a.Update(kp("enter"))
-		if decide(ag.Rules, "edit", "") != c.want || decide(ag.Rules, "write", "") != c.want {
-			t.Fatalf("%s: edit %s write %s, want %s", c.row, decide(ag.Rules, "edit", ""), decide(ag.Rules, "write", ""), c.want)
+		if decide(ag.Rules, "edit", "") != want || decide(ag.Rules, "write", "") != want {
+			t.Fatalf("edit %s write %s, want %s", decide(ag.Rules, "edit", ""), decide(ag.Rules, "write", ""), want)
 		}
-		cfg, err := config.Load(path, t.TempDir())
+		cfg, _, err := config.LoadAll(config.LoadOptions{SpringGlobal: path, ProjectDir: t.TempDir()})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := decide(manualRules(cfg.Permission), "edit", ""); got != c.want {
-			t.Fatalf("%s: after reload %s, want %s", c.row, got, c.want)
+		if got := decide(permission.NewRules(nil, cfg.Permissions, nil), "edit", ""); got != want {
+			t.Fatalf("after reload %s, want %s", got, want)
 		}
 	}
-	// During a turn the change waits, and both rows show it.
+	// During a turn the change waits, and the row shows it.
 	a.running = true
-	selectConfig(t, a, "Approve edit")
 	a.Update(kp("enter"))
-	if a.rule("write") != permission.Deny || decide(ag.Rules, "edit", "") != permission.Ask {
-		t.Fatalf("pending: row %s, rules %s", a.rule("write"), decide(ag.Rules, "edit", ""))
+	if got, _ := a.rule("edit"); got != permission.Deny || decide(ag.Rules, "edit", "") != permission.Ask {
+		t.Fatalf("pending: row %s, rules %s", got, decide(ag.Rules, "edit", ""))
 	}
 	a.running = false
 	a.applyPendingRules()

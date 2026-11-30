@@ -565,7 +565,7 @@ func (a *app) enterAgent(d agents.Def) tea.Cmd {
 		prov: ag.Provider, model: ag.Model, ref: a.modelRef, window: a.deps.Window}
 	a.syncRunnerBase()
 	ag.Prompt = d.Prompt
-	ag.Rules = ag.Rules.With(permission.FromMap(d.Permission))
+	ag.Rules = ag.Rules.With(d.PermissionRules())
 	a.filterAgentTools(d)
 	if d.Model == "" || a.deps.Config == nil {
 		return nil

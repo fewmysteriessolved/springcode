@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -407,9 +408,12 @@ func (a *app) configRows() []cfgRow {
 		cfgRow{"Sidebar min width", fmt.Sprint(a.deps.Spring.SidebarMinWidth), (*app).cycleMinWidth},
 		cfgRow{"Bottom bar", bar, (*app).toggleBar},
 	)
-	for _, k := range []string{"edit", "bash", "write"} {
-		k := k
-		rows = append(rows, cfgRow{"Approve " + k, a.rule(k), func(a *app) tea.Cmd { return a.cycleRule(k) }})
+	for _, action := range []string{"edit", "shell"} {
+		value, file := a.rule(action)
+		if file != "" {
+			value += " (set by " + file + ")"
+		}
+		rows = append(rows, cfgRow{"Approve " + action, value, func(a *app) tea.Cmd { return a.cycleRule(action) }})
 	}
 	rows = append(rows, cfgRow{"MCP servers", fmt.Sprintf("%d configured", len(a.mcpStatuses())),
 		func(a *app) tea.Cmd { a.openMCP(); return nil }})
@@ -575,32 +579,42 @@ func (a *app) toggleBar() tea.Cmd {
 	return nil
 }
 
-// rule is the decision for a permission key: a change waiting for the turn
-// to end, else the agent's rules.
-func (a *app) rule(key string) string {
-	if d, ok := a.pendingRules[permission.NormalizeAction(key)]; ok {
-		return d
+// rule is an action's effect: a change waiting for the turn to end, else the
+// agent's rules. file names the project file that decides it, if one does.
+func (a *app) rule(action string) (effect, file string) {
+	if d, ok := a.pendingRules[action]; ok {
+		return d, ""
 	}
 	rules := permission.NewRules(new(permission.Mode), permission.Set{}, nil)
 	if a.deps.Agent != nil {
 		rules = a.deps.Agent.Rules
 	}
-	effect, _ := rules.Switch(key)
-	return effect
+	effect, source := rules.Switch(action)
+	if a.deps.Config != nil && source != "" {
+		for _, r := range a.deps.Config.Permissions.Project {
+			if r.Source == source {
+				return effect, filepath.Base(source)
+			}
+		}
+	}
+	return effect, ""
 }
 
-// cycleRule moves a permission key to the next of allow, ask, deny. The
+// cycleRule moves an action's switch to the next of allow, ask, deny. The
 // agent reads its rules while a turn runs, so then the change waits for the
-// turn to end.
-func (a *app) cycleRule(key string) tea.Cmd {
+// turn to end. A project file's rule stays: the switch could not change it.
+func (a *app) cycleRule(action string) tea.Cmd {
 	next := ruleCycle[0]
-	cur := a.rule(key)
+	cur, file := a.rule(action)
+	if file != "" {
+		a.cfgv.msg = "set by " + file + "; not changed"
+		return nil
+	}
 	for i, d := range ruleCycle {
 		if d == cur {
 			next = ruleCycle[(i+1)%len(ruleCycle)]
 		}
 	}
-	action := permission.NormalizeAction(key)
 	if a.running {
 		if a.pendingRules == nil {
 			a.pendingRules = map[string]string{}
@@ -609,27 +623,7 @@ func (a *app) cycleRule(key string) tea.Cmd {
 	} else {
 		a.setRule(action, next)
 	}
-	// edit and write are one action, so their keys are kept the same.
-	keys := []string{key}
-	if action == "edit" {
-		keys = []string{"edit", "write"}
-	}
-	if a.deps.Config != nil {
-		if a.deps.Config.Permission == nil {
-			a.deps.Config.Permission = map[string]string{}
-		}
-		for _, k := range keys {
-			a.deps.Config.Permission[k] = next
-		}
-	}
-	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error {
-		for _, k := range keys {
-			if err := config.SetPermission(v, k, next); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetSwitch(v, action, next) }))
 	return nil
 }
 

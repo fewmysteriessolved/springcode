@@ -3,7 +3,6 @@ package permission
 import (
 	"fmt"
 	"runtime"
-	"sort"
 	"strings"
 )
 
@@ -142,35 +141,6 @@ func normalized(rules []Rule) []Rule {
 	for i, r := range rules {
 		r.Action, r.Effect = NormalizeAction(r.Action), known(r.Effect)
 		out[i] = r
-	}
-	return out
-}
-
-// FromMap turns an action-to-effect map into rules, sorted by key. Invalid
-// effects are ignored; of two keys for one action the stricter applies.
-// Temporary: it goes when config reads rules in file order.
-func FromMap(m map[string]string) []Rule {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	var out []Rule
-	at := map[string]int{}
-	for _, k := range keys {
-		e := m[k]
-		if e != Allow && e != Ask && e != Deny {
-			continue
-		}
-		r := Rule{Action: NormalizeAction(k), Resource: "*", Effect: e}
-		i, ok := at[r.Action]
-		switch {
-		case !ok:
-			at[r.Action] = len(out)
-			out = append(out, r)
-		case severity(e) > severity(out[i].Effect):
-			out[i] = r
-		}
 	}
 	return out
 }

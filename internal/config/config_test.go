@@ -184,18 +184,6 @@ func TestMCPFlatShape(t *testing.T) {
 	}
 }
 
-func TestPermissionBareString(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "opencode.json"), `{"permission":"allow"}`)
-	cfg, err := Load(filepath.Join(dir, "none.json"), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Permission["bash"] != "allow" || cfg.Permission["edit"] != "allow" || cfg.Permission["write"] != "allow" {
-		t.Fatalf("got %v", cfg.Permission)
-	}
-}
-
 // cwd: a leading ~ is the home directory; a relative path is resolved
 // against the directory of the file that set it. command[0] expands ~ too.
 func TestMCPCwdAndCommand(t *testing.T) {

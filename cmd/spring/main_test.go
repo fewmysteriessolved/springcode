@@ -170,6 +170,68 @@ func TestBadConfigExit2(t *testing.T) {
 	}
 }
 
+func TestMalformedRuleExit2(t *testing.T) {
+	bin := build(t)
+	p := filepath.Join(t.TempDir(), "opencode.jsonc")
+	if err := os.WriteFile(p, []byte("{\n  \"permission\": {\"bash\": {\"rm *\": \"dney\"}}\n}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code := runSpring(t, bin, t.TempDir(), p, "--print", "hi")
+	if code != 2 {
+		t.Fatalf("exit %d, want 2 (stderr %q)", code, stderr)
+	}
+	if !strings.HasPrefix(stderr, p+":2: permission.bash.rm *: ") || strings.Count(stderr, "\n") != 1 {
+		t.Errorf("stderr = %q", stderr)
+	}
+}
+
+// A deny from the permissions list stops the command and tells the model.
+func TestPrintDenyRule(t *testing.T) {
+	bin := build(t)
+	call, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{
+		"tool_calls": []any{map[string]any{"index": 0, "id": "c1", "type": "function",
+			"function": map[string]any{"name": "shell", "arguments": `{"command":"rm x"}`}}}}}}})
+	mock := testutil.NewMock(t,
+		[]string{string(call), `{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`, "[DONE]"},
+		[]string{`{"choices":[{"delta":{"content":"done"}}]}`, `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, "[DONE]"},
+	)
+	cfg := writeCfg(t, mock.URL)
+	b, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(string(b), "{", `{"permissions": [{"action": "shell", "resource": "rm *", "effect": "deny"}],`, 1)
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := runSpring(t, bin, dir, cfg, "--print", "go"); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+	reqs := mock.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("got %d requests, want 2", len(reqs))
+	}
+	var second struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(reqs[1], &second); err != nil {
+		t.Fatal(err)
+	}
+	if m := second.Messages[len(second.Messages)-1]; m.Role != "tool" || m.Content != "denied by config" {
+		t.Errorf("last message = %+v", m)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "x")); err != nil {
+		t.Error("the file was removed")
+	}
+}
+
 func TestProviderErrorExit1(t *testing.T) {
 	bin := build(t)
 	mock := testutil.NewMock(t) // no script: every request gets a 500

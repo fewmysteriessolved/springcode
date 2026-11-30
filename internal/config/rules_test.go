@@ -1,0 +1,408 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/tailscale/hujson"
+
+	"github.com/fewmysteriessolved/springcode/internal/permission"
+)
+
+// rulesOf is RulesFrom as "action resource effect" lines.
+func rulesOf(t *testing.T, obj string) []string {
+	t.Helper()
+	rs, err := RulesFrom("f.json", []byte(obj))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rs {
+		if r.Source != "f.json" {
+			t.Errorf("source = %q", r.Source)
+		}
+	}
+	return lines(rs)
+}
+
+func lines(rs []permission.Rule) []string {
+	out := []string{}
+	for _, r := range rs {
+		out = append(out, r.Action+" | "+r.Resource+" | "+r.Effect)
+	}
+	return out
+}
+
+func wantLines(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if len(got) != len(want) || len(want) > 0 && !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
+// decided is the effect of one call under the loaded rules, in auto mode.
+func decided(set permission.Set, action, resource string) string {
+	return permission.NewRules(nil, set, nil).Decide(
+		permission.Request{Action: action, Resources: []string{resource}}).Effect
+}
+
+func wantEffect(t *testing.T, set permission.Set, action, resource, want string) {
+	t.Helper()
+	if got := decided(set, action, resource); got != want {
+		t.Errorf("%s %q: got %s want %s", action, resource, got, want)
+	}
+}
+
+func loadSet(t *testing.T, o LoadOptions) permission.Set {
+	t.Helper()
+	cfg, _, err := LoadAll(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg.Permissions
+}
+
+func TestRulesOrder(t *testing.T) {
+	wantLines(t, rulesOf(t, `{"permission":{"bash":{"*":"ask","rm *":"deny","git *":"allow"}}}`),
+		"shell | * | ask", "shell | rm * | deny", "shell | git * | allow")
+	// Whatever their order in the file: tools, permission, permissions.
+	wantLines(t, rulesOf(t, `{
+		// comments and trailing commas are fine
+		"permissions": [{"action": "read", "resource": "z", "effect": "deny"},
+			{"action": "a", "resource": "b", "effect": "ask"}],
+		"permission": {"webfetch": "ask", "*": "allow", "grep": {"x": "deny"}},
+		"tools": {"write": false, "glob": true},
+	}`),
+		"edit | * | deny", "glob | * | allow",
+		"webfetch | * | ask", "* | * | allow", "grep | x | deny",
+		"read | z | deny", "a | b | ask")
+	wantLines(t, rulesOf(t, `{"model": "x"}`))
+	wantLines(t, rulesOf(t, `null`))
+}
+
+func TestRulesNormalizeNames(t *testing.T) {
+	wantLines(t, rulesOf(t, `{
+		"tools": {"bash": true, "patch": false},
+		"permission": {"write": "ask", "apply_patch": {"x": "deny"}, "task": "deny", "mcp_x": "ask"},
+		"permissions": [{"action": "bash", "resource": "rm *", "effect": "deny"},
+			{"action": "gh_*", "resource": "*", "effect": "ask"}]}`),
+		"shell | * | allow", "edit | * | deny",
+		"edit | * | ask", "edit | x | deny", "subagent | * | deny", "mcp_x | * | ask",
+		"shell | rm * | deny", "gh_* | * | ask")
+}
+
+// Env references and the home directory expand in rules; ~ only in those
+// about paths.
+func TestRulesExpand(t *testing.T) {
+	t.Setenv("HOME", "/h")
+	t.Setenv("EFFECT", "deny")
+	t.Setenv("DIR", "secret")
+	wantLines(t, rulesOf(t, `{
+		"permission": {"read": {"~/{env:DIR}/*": "{env:EFFECT}"}, "bash": {"~/x *": "ask"}},
+		"permissions": [{"action": "edit", "resource": "$HOME/{env:DIR}", "effect": "{env:EFFECT}"}]}`),
+		"read | /h/secret/* | deny", "shell | ~/x * | ask", "edit | /h/secret | deny")
+}
+
+// Spec case 3: "deny" used to leave read allowed.
+func TestBareStringCoversRead(t *testing.T) {
+	wantLines(t, rulesOf(t, `{"permission": "deny"}`), "* | * | deny")
+	o, _ := srcEnv(t, `{"permission": "deny"}`, "")
+	set := loadSet(t, o)
+	for _, a := range []string{"read", "edit", "shell", "srv_tool"} {
+		wantEffect(t, set, a, "x", permission.Deny)
+	}
+}
+
+// Spec case 1: the permissions list used to be ignored.
+func TestV2PermissionsDeny(t *testing.T) {
+	o, _ := srcEnv(t, `{"permissions": [{"action": "shell", "resource": "rm *", "effect": "deny"}]}`, "")
+	set := loadSet(t, o)
+	wantEffect(t, set, "shell", "rm x", permission.Deny)
+	wantEffect(t, set, "shell", "ls", permission.Allow)
+}
+
+// Spec case 2: patterned maps used to be ignored.
+func TestPatternMap(t *testing.T) {
+	o, _ := srcEnv(t, `{"permission": {"bash": {"rm *": "deny", "git *": "ask"}}}`, "")
+	set := loadSet(t, o)
+	wantEffect(t, set, "shell", "rm x", permission.Deny)
+	wantEffect(t, set, "shell", "git push", permission.Ask)
+	wantEffect(t, set, "shell", "ls", permission.Allow)
+}
+
+func TestMalformedRuleIsFatal(t *testing.T) {
+	for _, c := range []struct{ obj, key string }{
+		{`{"permission": "alow"}`, "permission"},
+		{`{"permission": 3}`, "permission"},
+		{`{"permission": null}`, "permission"},
+		{`{"permission": ["deny"]}`, "permission"},
+		{`{"permission": {"bash": "alow"}}`, "permission.bash"},
+		{`{"permission": {"bash": 3}}`, "permission.bash"},
+		{`{"permission": {"bash": ["deny"]}}`, "permission.bash"},
+		{`{"permission": {"bash": {"rm *": "Deny"}}}`, "permission.bash.rm *"},
+		{`{"permission": {"bash": {"rm *": true}}}`, "permission.bash.rm *"},
+		{`{"permissions": {}}`, "permissions"},
+		{`{"permissions": ["deny"]}`, "permissions[0]"},
+		{`{"permissions": [{"action": "a", "effect": "deny"}]}`, "permissions[0].resource"},
+		{`{"permissions": [{"action": "a", "resource": "*", "effect": "deny"}, {"resource": "x", "effect": "deny"}]}`, "permissions[1].action"},
+		{`{"permissions": [{"action": 1, "resource": "x", "effect": "deny"}]}`, "permissions[0].action"},
+		{`{"permissions": [{"action": "a", "resource": "x"}]}`, "permissions[0].effect"},
+		{`{"permissions": [{"action": "a", "resource": "x", "effect": "no"}]}`, "permissions[0].effect"},
+		{`{"tools": []}`, "tools"},
+		{`{"tools": {"bash": "deny"}}`, "tools.bash"},
+	} {
+		_, err := RulesFrom("f.json", []byte(c.obj))
+		var re *permission.RuleError
+		if !errors.As(err, &re) || re.File != "f.json" || re.Key != c.key || re.Line != 1 {
+			t.Errorf("%s: err = %#v, want key %s", c.obj, err, c.key)
+		}
+		// Every file is checked, and the same in each place.
+		for i, name := range []string{"opencode.json", "springcode.json"} {
+			o, _ := srcEnv(t, "", "")
+			path := filepath.Join(o.ProjectDir, name)
+			writeFile(t, path, c.obj)
+			if _, _, err := LoadAll(o); !errors.As(err, &re) || re.File != path || re.Key != c.key {
+				t.Errorf("%s in project file %d: err = %v", c.obj, i, err)
+			}
+			o, _ = srcEnv(t, "", c.obj)
+			if _, _, err := LoadAll(o); !errors.As(err, &re) || re.File != o.SpringGlobal || re.Key != c.key {
+				t.Errorf("%s in the global springcode file: err = %v", c.obj, err)
+			}
+		}
+	}
+	_, err := RulesFrom("f.json", []byte("{\n  // x\n  \"permission\": {\n    \"bash\": {\n      \"rm *\": \"dney\"\n    }\n  }\n}"))
+	var re *permission.RuleError
+	if !errors.As(err, &re) || re.Line != 5 {
+		t.Errorf("err = %v, want line 5", err)
+	}
+}
+
+// edit and write are one action: in a springcode file the stricter of the
+// two strings applies, where the later one stands.
+func TestSpringEditWriteStricter(t *testing.T) {
+	for _, obj := range []string{
+		`{"permission": {"edit": "deny", "*": "ask", "write": "allow"}}`,
+		`{"permission": {"write": "deny", "*": "ask", "edit": "allow"}}`,
+	} {
+		o, _ := srcEnv(t, "", "")
+		writeFile(t, filepath.Join(o.ProjectDir, "springcode.json"), obj)
+		wantLines(t, lines(loadSet(t, o).Project), "* | * | ask", "edit | * | deny")
+
+		o, _ = srcEnv(t, "", obj)
+		set := loadSet(t, o)
+		wantLines(t, lines(set.Global), "* | * | ask")
+		if sw := set.Switches["edit"]; len(set.Switches) != 1 || sw.Effect != permission.Deny {
+			t.Errorf("%s: switches %v", obj, set.Switches)
+		}
+	}
+	// An opencode file keeps opencode's order.
+	o, _ := srcEnv(t, `{"permission": {"edit": "deny", "write": "allow"}}`, "")
+	wantLines(t, lines(loadSet(t, o).Global), "edit | * | deny", "edit | * | allow")
+	// Only string values pair up.
+	o, _ = srcEnv(t, "", "")
+	writeFile(t, filepath.Join(o.ProjectDir, "springcode.json"), `{"permission": {"edit": {"a": "deny"}, "write": "allow"}}`)
+	wantLines(t, lines(loadSet(t, o).Project), "edit | a | deny", "edit | * | allow")
+}
+
+func TestSpringGlobalSwitches(t *testing.T) {
+	o, _ := srcEnv(t, "", `{
+		"tools": {"glob": false},
+		"permission": {"*": "ask", "bash": {"rm *": "deny", "*": "allow"}, "task": "deny"},
+		"permissions": [{"action": "grep", "resource": "*", "effect": "ask"}]}`)
+	set := loadSet(t, o)
+	wantLines(t, lines(set.Global), "glob | * | deny", "* | * | ask", "shell | rm * | deny", "grep | * | ask")
+	want := map[string]permission.Rule{
+		"shell":    {Action: "shell", Resource: "*", Effect: "allow", Source: o.SpringGlobal},
+		"subagent": {Action: "subagent", Resource: "*", Effect: "deny", Source: o.SpringGlobal},
+	}
+	if !reflect.DeepEqual(set.Switches, want) {
+		t.Errorf("switches = %v", set.Switches)
+	}
+	wantEffect(t, set, "shell", "rm x", permission.Deny)
+	wantEffect(t, set, "shell", "ls", permission.Allow)
+
+	// A map under "*" and a bare string are ordinary rules too.
+	o, _ = srcEnv(t, "", `{"permission": {"*": {"*": "ask", "x": "deny"}}}`)
+	if set = loadSet(t, o); len(set.Switches) != 0 {
+		t.Errorf("switches = %v", set.Switches)
+	}
+	wantLines(t, lines(set.Global), "* | * | ask", "* | x | deny")
+	o, _ = srcEnv(t, "", `{"permission": "ask"}`)
+	if set = loadSet(t, o); len(set.Switches) != 0 {
+		t.Errorf("switches = %v", set.Switches)
+	}
+	wantLines(t, lines(set.Global), "* | * | ask")
+
+	// Two names of one action make one switch, the stricter.
+	o, _ = srcEnv(t, "", `{"permission": {"shell": "deny", "bash": "allow"}}`)
+	set = loadSet(t, o)
+	if sw := set.Switches["shell"]; len(set.Switches) != 1 || sw.Effect != permission.Deny {
+		t.Errorf("switches = %v", set.Switches)
+	}
+
+	// A project springcode file has no switches.
+	o, _ = srcEnv(t, "", "")
+	writeFile(t, filepath.Join(o.ProjectDir, "springcode.jsonc"), `{"permission": {"bash": "deny"}}`)
+	if set = loadSet(t, o); len(set.Switches) != 0 {
+		t.Errorf("switches = %v", set.Switches)
+	}
+	wantLines(t, lines(set.Project), "shell | * | deny")
+}
+
+func TestFileOrder(t *testing.T) {
+	o, _ := srcEnv(t, `{"permission": {"bash": "deny"}}`, `{"permission": {"edit": {"a": "ask"}}}`)
+	oc := filepath.Join(o.ProjectDir, "opencode.json")
+	sp := filepath.Join(o.ProjectDir, "springcode.json")
+	writeFile(t, oc, `{"permission": {"bash": "allow"}}`)
+	writeFile(t, sp, `{"permission": {"bash": {"rm *": "ask"}}}`)
+	set := loadSet(t, o)
+	want := permission.Set{
+		Global: []permission.Rule{
+			{Action: "shell", Resource: "*", Effect: "deny", Source: o.OpencodeGlobal},
+			{Action: "edit", Resource: "a", Effect: "ask", Source: o.SpringGlobal}},
+		Project: []permission.Rule{
+			{Action: "shell", Resource: "*", Effect: "allow", Source: oc},
+			{Action: "shell", Resource: "rm *", Effect: "ask", Source: sp}},
+		Switches: map[string]permission.Rule{},
+	}
+	if !reflect.DeepEqual(set, want) {
+		t.Errorf("got  %+v\nwant %+v", set, want)
+	}
+	wantEffect(t, set, "shell", "ls", permission.Allow)
+	wantEffect(t, set, "shell", "rm x", permission.Ask)
+
+	o.Source = SourceOpencode
+	if set = loadSet(t, o); len(set.Global) != 1 || len(set.Project) != 1 {
+		t.Errorf("opencode only: %+v", set)
+	}
+	o.Source = SourceSpringcode
+	if set = loadSet(t, o); len(set.Global) != 1 || set.Global[0].Action != "edit" || len(set.Project) != 1 {
+		t.Errorf("springcode only: %+v", set)
+	}
+}
+
+func TestSetSwitch(t *testing.T) {
+	for _, c := range []struct{ in, action, effect, want string }{
+		{`{}`, "shell", "deny", `{"permission":{"bash":"deny"}}`},
+		{`{"permission": {"bash": "ask"}}`, "shell", "deny", `{"permission":{"bash":"deny"}}`},
+		{`{"permission": {"shell": "ask", "x": "ask"}}`, "bash", "deny", `{"permission":{"x":"ask","bash":"deny"}}`},
+		{`{"permission": {"edit": "ask", "write": "deny"}}`, "edit", "allow", `{"permission":{"edit":"allow"}}`},
+		{`{"permission": {"write": "deny"}}`, "write", "allow", `{"permission":{"edit":"allow"}}`},
+		{`{"permission": {"edit": {"a": "deny"}, "write": "deny"}}`, "edit", "ask", `{"permission":{"edit":{"*":"ask","a":"deny"}}}`},
+		{`{"permission": {"write": {"a": "deny", "*": "deny"}}}`, "edit", "ask", `{"permission":{"write":{"a":"deny"},"edit":"ask"}}`},
+		{`{"permission": {"bash": {}}}`, "shell", "ask", `{"permission":{"bash":{"*":"ask"}}}`},
+		{`{"permission": {"bash": {"*": "deny"}}}`, "shell", "ask", `{"permission":{"bash":{"*":"ask"}}}`},
+		{`{"permission": {"bash": {"a": "deny", "*": "deny", "b": "ask",}}}`, "shell", "ask", `{"permission":{"bash":{"*":"ask","a":"deny","b":"ask"}}}`},
+		{`{"permission": "allow"}`, "shell", "deny", `{"permission":{"*":"allow","bash":"deny"}}`},
+	} {
+		v, err := hujson.Parse([]byte(c.in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := SetSwitch(&v, c.action, c.effect); err != nil {
+			t.Fatal(err)
+		}
+		v.Minimize()
+		if got := v.String(); got != c.want {
+			t.Errorf("%s: got %s want %s", c.in, got, c.want)
+		}
+	}
+}
+
+func TestSetSwitchKeepsPatternsAndComments(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "springcode.jsonc")
+	writeFile(t, path, `{
+  "permission": {
+    // commands
+    "bash": { // in order
+      // never
+      "rm *": "deny", // really
+      "git *": "allow", /* fine */
+    }, // end
+    "write": "ask", // w
+    "edit": "deny"
+  }
+}
+`)
+	set := func(action, effect string) {
+		t.Helper()
+		if err := SaveSpring(path, func(v *hujson.Value) error { return SetSwitch(v, action, effect) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() string {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	set("shell", "ask")
+	want := `{
+  "permission": {
+    // commands
+    "bash": { // in order
+      "*": "ask",
+      // never
+      "rm *": "deny", // really
+      "git *": "allow", /* fine */
+    }, // end
+    "write": "ask", // w
+    "edit": "deny"
+  }
+}
+`
+	if got := read(); got != want {
+		t.Errorf("got:\n%s", got)
+	}
+	set("shell", "deny")
+	if got := read(); got != strings.Replace(want, `"*": "ask"`, `"*": "deny"`, 1) {
+		t.Errorf("got:\n%s", got)
+	}
+	set("edit", "allow")
+	got := read()
+	for _, s := range []string{`"edit": "allow"`, "// commands", "// in order", "// never", "// really", "/* fine */", "// end", "// w"} {
+		if !strings.Contains(got, s) {
+			t.Errorf("%s is missing:\n%s", s, got)
+		}
+	}
+	if strings.Contains(got, `"write"`) {
+		t.Errorf("write kept:\n%s", got)
+	}
+
+	// What is saved is what the next start reads.
+	set("edit", "deny")
+	cfg, _, err := LoadAll(LoadOptions{SpringGlobal: path, ProjectDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEffect(t, cfg.Permissions, "edit", "a", permission.Deny)
+	wantEffect(t, cfg.Permissions, "shell", "ls", permission.Deny)
+
+	// A name given twice can't be edited without losing one.
+	twice := `{"permission": {"write": {"a": "deny"}, "write": "ask"}}`
+	writeFile(t, path, twice)
+	err = SaveSpring(path, func(v *hujson.Value) error { return SetSwitch(v, "edit", "ask") })
+	if !errors.Is(err, ErrUnsafeEdit) || read() != twice {
+		t.Errorf("err = %v, file %s", err, read())
+	}
+
+	// One-line objects, and a block comment across lines after the brace.
+	for in, want := range map[string]string{
+		`{"permission": {"bash": {"a": "ask"}}}`:                      `{"permission": {"bash": {"*": "deny", "a": "ask"}}}`,
+		`{"permission": {"bash": { "a": "ask" }}}`:                    `{"permission": {"bash": { "*": "deny", "a": "ask" }}}`,
+		"{\"permission\": {\"bash\": { /* x\n y */ \"a\": \"ask\"}}}": "",
+	} {
+		writeFile(t, path, in)
+		set("shell", "deny")
+		if got := read(); want != "" && got != want+"\n" {
+			t.Errorf("got %s want %s", got, want)
+		} else if strings.Contains(in, "/*") && !strings.Contains(got, "/* x\n y */") {
+			t.Errorf("comment lost: %s", got)
+		}
+	}
+}

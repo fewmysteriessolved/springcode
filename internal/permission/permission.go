@@ -322,11 +322,18 @@ func (r *Rules) SetSwitch(action, effect string) {
 }
 
 // Switch is the effect an action has as a whole, and the file of the rule
-// that decides it.
+// that decides it: the last one for every resource, else ask.
 func (r Rules) Switch(action string) (effect, source string) {
 	action = NormalizeAction(action)
-	by := r.decider(action).rule(action, "*")
-	return by.Effect, by.Source
+	d := r.decider(action)
+	for _, rules := range [][]Rule{d.configured, d.defaults} {
+		for i := len(rules) - 1; i >= 0; i-- {
+			if by := rules[i]; universal(by.Resource) && Match(action, by.Action, false) {
+				return by.Effect, by.Source
+			}
+		}
+	}
+	return Ask, ""
 }
 
 // HasDeny reports whether any configured deny can match the action.

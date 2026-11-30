@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
 func write(t *testing.T, path, s string) {
@@ -269,5 +272,14 @@ func TestNoDescriptionNotSub(t *testing.T) {
 	n := find(defs, "n")
 	if n == nil || n.IsSub() || !n.IsPrimary() {
 		t.Fatalf("n = %+v", n)
+	}
+}
+
+func TestPermissionRules(t *testing.T) {
+	got := Def{Permission: map[string]string{"read": "bogus", "bash": "deny", "*": "allow", "edit": "deny", "write": "allow"}}.PermissionRules()
+	want := []permission.Rule{{Action: "*", Resource: "*", Effect: "allow"},
+		{Action: "shell", Resource: "*", Effect: "deny"}, {Action: "edit", Resource: "*", Effect: "deny"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %v", got)
 	}
 }

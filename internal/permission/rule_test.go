@@ -1,7 +1,6 @@
 package permission
 
 import (
-	"reflect"
 	"runtime"
 	"testing"
 )
@@ -106,19 +105,5 @@ func TestIgnoreCase(t *testing.T) {
 	}
 	if got := decide(r, "shell", "RM x"); got != Allow {
 		t.Errorf("shell must keep case: %s", got)
-	}
-}
-
-func TestFromMap(t *testing.T) {
-	got := FromMap(map[string]string{"shell": "bogus", "read": Ask, "bash": Deny, "*": Allow})
-	want := []Rule{rule("*", "*", Allow), rule("shell", "*", Deny), rule("read", "*", Ask)}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got %v", got)
-	}
-	// Both govern edit: the stricter one applies, whichever sorts last.
-	for _, m := range []map[string]string{{"edit": Deny, "write": Allow}, {"edit": Allow, "write": Deny}} {
-		if got := FromMap(m); !reflect.DeepEqual(got, []Rule{rule("edit", "*", Deny)}) {
-			t.Errorf("%v: got %v", m, got)
-		}
 	}
 }

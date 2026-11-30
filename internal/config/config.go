@@ -14,14 +14,16 @@ import (
 	"strings"
 
 	"github.com/tailscale/hujson"
+
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
 type Config struct {
-	Model      string
-	Providers  map[string]Provider
-	MCP        map[string]MCPServer
-	Permission map[string]string
-	Keybinds   map[string]string
+	Model       string
+	Providers   map[string]Provider
+	MCP         map[string]MCPServer
+	Permissions permission.Set
+	Keybinds    map[string]string
 	// AgentBlocks holds the raw `agent` and `agents` blocks (name to agent
 	// object), one per config file in file order, the older `agent` block
 	// before `agents` within a file. internal/agents parses them.
@@ -90,7 +92,15 @@ func DefaultGlobalPath() string {
 // Load reads globalPath and the project's opencode.json(c) in projectDir and
 // merges them; project values win. Missing files are skipped.
 func Load(globalPath, projectDir string) (*Config, error) {
-	return loadFiles(opencodeFiles(globalPath, projectDir))
+	files := opencodeFiles(globalPath, projectDir)
+	cfg, err := loadFiles(files)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Permissions, err = loadRules(files, files, nil); err != nil {
+		return nil, err
+	}
+	return cfg, nil
 }
 
 func opencodeFiles(global, projectDir string) []string {
@@ -417,7 +427,6 @@ type rawConfig struct {
 	Model       string                 `json:"model"`
 	ProvidersV2 map[string]rawProvider `json:"providers"`
 	ProvidersV1 map[string]rawProvider `json:"provider"`
-	Permission  json.RawMessage        `json:"permission"`
 	Keybinds    map[string]any         `json:"keybinds"`
 }
 
@@ -431,11 +440,10 @@ func normalize(tree map[string]any) (*Config, error) {
 		return nil, fmt.Errorf("config: %w", err)
 	}
 	cfg := &Config{
-		Model:      raw.Model,
-		Providers:  map[string]Provider{},
-		MCP:        map[string]MCPServer{},
-		Permission: permissions(raw.Permission),
-		Keybinds:   stringValues(raw.Keybinds),
+		Model:     raw.Model,
+		Providers: map[string]Provider{},
+		MCP:       map[string]MCPServer{},
+		Keybinds:  stringValues(raw.Keybinds),
 	}
 	for _, src := range []map[string]rawProvider{raw.ProvidersV1, raw.ProvidersV2} {
 		for id, rp := range src {
@@ -484,18 +492,6 @@ func agentBlocks(tree map[string]any) []map[string]json.RawMessage {
 		}
 	}
 	return out
-}
-
-// permissions accepts an object (string values kept) or a bare string, which
-// applies to edit, bash and write.
-func permissions(msg json.RawMessage) map[string]string {
-	var s string
-	if json.Unmarshal(msg, &s) == nil && s != "" {
-		return map[string]string{"edit": s, "bash": s, "write": s}
-	}
-	var m map[string]any
-	_ = json.Unmarshal(msg, &m)
-	return stringValues(m)
 }
 
 func buildProvider(id string, rp rawProvider) Provider {

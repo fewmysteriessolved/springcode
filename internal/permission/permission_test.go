@@ -258,6 +258,22 @@ func TestSwitchPlacement(t *testing.T) {
 	}
 }
 
+// Only rules for the whole action count for its row.
+func TestSwitchIgnoresPatterns(t *testing.T) {
+	r := rules(rule("shell", "?", Deny), rule("shell", "rm *", Deny))
+	if e, src := r.Switch("shell"); e != Allow || src != "" {
+		t.Errorf("Switch = %s %q", e, src)
+	}
+	r = NewRules(new(Mode), Set{Global: []Rule{{"*", "**", Ask, "g.json"}, {"shell", "?", Deny, "p.json"}}}, nil)
+	if e, src := r.Switch("bash"); e != Ask || src != "g.json" {
+		t.Errorf("Switch = %s %q", e, src)
+	}
+	var zero Rules
+	if e, src := zero.With([]Rule{rule("shell", "?", Deny)}).Switch("shell"); e != Ask || src != "" {
+		t.Errorf("no rule for the action: Switch = %s %q", e, src)
+	}
+}
+
 // A deny switch goes after every global rule, so a patterned allow from an
 // earlier file does not weaken it.
 func TestDenySwitchLast(t *testing.T) {

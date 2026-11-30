@@ -17,7 +17,11 @@ import (
 
 // manualRules asks before edits, commands and MCP tools, under cfg's rules.
 func manualRules(cfg map[string]string) permission.Rules {
-	r := permission.NewRules(new(permission.Mode), permission.Set{Global: permission.FromMap(cfg)}, nil)
+	var global []permission.Rule
+	for action, effect := range cfg {
+		global = append(global, permission.Rule{Action: action, Resource: "*", Effect: effect})
+	}
+	r := permission.NewRules(new(permission.Mode), permission.Set{Global: global}, nil)
 	r.Mode().SetManual(true)
 	return r
 }

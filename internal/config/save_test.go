@@ -105,23 +105,6 @@ func TestSaveMode0600(t *testing.T) {
 	}
 }
 
-// A bare-string permission becomes an object keeping its value for the
-// other keys.
-func TestSetPermissionBareString(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "springcode.jsonc")
-	writeFile(t, path, `{"permission": "allow"}`)
-	if err := SaveSpring(path, func(v *hujson.Value) error { return SetPermission(v, "bash", "deny") }); err != nil {
-		t.Fatal(err)
-	}
-	cfg, err := Load(path, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Permission["bash"] != "deny" || cfg.Permission["edit"] != "allow" || cfg.Permission["write"] != "allow" {
-		t.Fatalf("permission = %v", cfg.Permission)
-	}
-}
-
 func TestSidebarLogo(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "springcode.jsonc")
 	if s, _ := LoadSpring(path); !s.SidebarLogo {

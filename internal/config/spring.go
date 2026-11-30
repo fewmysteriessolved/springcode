@@ -105,6 +105,9 @@ func LoadAll(opts LoadOptions) (*Config, Spring, error) {
 	if err != nil {
 		return nil, defaultSpring(), err
 	}
+	if cfg.Permissions, err = loadRules(cfgFiles, oc, sp); err != nil {
+		return nil, defaultSpring(), err
+	}
 	ocFiles := oc
 	if src == SourceSpringcode {
 		ocFiles = nil

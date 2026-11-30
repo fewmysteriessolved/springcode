@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/tailscale/hujson"
+
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
 // ErrUnsafeEdit means an edit could not be made without changing other
@@ -237,21 +239,80 @@ func hasComment(e hujson.Extra) bool {
 	return bytes.Contains(e, []byte("//")) || bytes.Contains(e, []byte("/*"))
 }
 
-// SetPermission sets permission.<key>. A bare-string permission ("allow"
-// for edit, bash and write) is first turned into the equivalent object.
-func SetPermission(v *hujson.Value, key, value string) error {
+// SetSwitch sets the effect of an action as a whole under permission: its
+// string, or "*" first in its object of patterns. shell is written as bash.
+// What other names of the action (write for edit) say of it as a whole is
+// removed. A bare-string permission first becomes an object with its value
+// under "*".
+func SetSwitch(v *hujson.Value, action, effect string) error {
+	action = permission.NormalizeAction(action)
+	key := action
+	if action == "shell" {
+		key = "bash"
+	}
 	if p := FindPath(v, "permission"); p != nil {
-		if lit, ok := p.Value.(hujson.Literal); ok && lit.Kind() == '"' {
-			s := lit.String()
+		if s, ok := stringOf(p); ok {
 			p.Value = &hujson.Object{}
-			for _, k := range []string{"edit", "bash", "write"} {
-				if err := SetPath(v, s, "permission", k); err != nil {
-					return err
+			if err := SetPath(v, s, "permission", "*"); err != nil {
+				return err
+			}
+		}
+		if obj, ok := p.Value.(*hujson.Object); ok {
+			for i := len(obj.Members) - 1; i >= 0; i-- {
+				name, _ := stringOf(&obj.Members[i].Name)
+				if permission.NormalizeAction(name) != action {
+					continue
+				}
+				if memberIndex(obj, name) != i {
+					return ErrUnsafeEdit // given twice
+				}
+				if name == key {
+					continue
+				}
+				if _, ok := stringOf(&obj.Members[i].Value); ok {
+					DeletePath(v, "permission", name)
+				} else {
+					DeletePath(v, "permission", name, "*")
 				}
 			}
 		}
 	}
-	return SetPath(v, value, "permission", key)
+	if p := FindPath(v, "permission", key); p != nil {
+		if patterns, ok := p.Value.(*hujson.Object); ok {
+			if memberIndex(patterns, "*") > 0 {
+				DeletePath(v, "permission", key, "*")
+			}
+			if len(patterns.Members) > 0 && memberIndex(patterns, "*") < 0 {
+				prependMember(patterns, "*", hujson.String(effect))
+				return nil
+			}
+			return SetPath(v, effect, "permission", key, "*")
+		}
+	}
+	return SetPath(v, effect, "permission", key)
+}
+
+// prependMember adds key: val at the start of obj, which has members.
+// Comments before the first member stay before it, those on the line of the
+// brace stay there.
+func prependMember(obj *hujson.Object, key string, val hujson.ValueTrimmed) {
+	first := &obj.Members[0].Name.BeforeExtra
+	before := hujson.Extra("")
+	if ind, ok := lineIndent(*first); ok && strings.TrimSpace(ind) == "" {
+		before = hujson.Extra("\n" + ind)
+		if i := bytes.IndexByte(*first, '\n'); hasComment((*first)[:i]) && (*first)[:i+1].IsValid() {
+			before = append(append(hujson.Extra{}, (*first)[:i]...), before...)
+			*first = append(hujson.Extra{}, (*first)[i:]...)
+		}
+	} else if !hasComment(*first) {
+		before = append(before, *first...)
+		*first = hujson.Extra(" ")
+	}
+	m := hujson.ObjectMember{
+		Name:  hujson.Value{BeforeExtra: before, Value: hujson.String(key)},
+		Value: hujson.Value{BeforeExtra: hujson.Extra(" "), Value: val},
+	}
+	obj.Members = append([]hujson.ObjectMember{m}, obj.Members...)
 }
 
 // MCPPath is where server name's entry goes in a springcode file: its

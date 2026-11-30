@@ -191,7 +191,7 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 		Provider: prov,
 		Model:    model,
 		Tools:    tool.NewRegistry(filterTools(tools.List(), allowed)...),
-		Rules:    rules.With(permission.FromMap(d.Permission)),
+		Rules:    rules.With(d.PermissionRules()),
 		Session:  sess,
 		Dir:      p.Dir,
 		Plan:     p.Plan,

@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
 const (
@@ -35,6 +37,36 @@ type Def struct {
 	Disable, Hidden                        bool
 	// Source is the file the definition came from, or "config" for a block.
 	Source string
+}
+
+// PermissionRules is d.Permission as rules sorted by key. Invalid effects
+// are ignored; of two keys for one action the stricter applies.
+// Temporary: it goes when definitions read rules in file order.
+func (d Def) PermissionRules() []permission.Rule {
+	keys := make([]string, 0, len(d.Permission))
+	for k := range d.Permission {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	severity := map[string]int{permission.Allow: 1, permission.Ask: 2, permission.Deny: 3}
+	var out []permission.Rule
+	at := map[string]int{}
+	for _, k := range keys {
+		e := d.Permission[k]
+		if severity[e] == 0 {
+			continue
+		}
+		r := permission.Rule{Action: permission.NormalizeAction(k), Resource: "*", Effect: e}
+		i, ok := at[r.Action]
+		switch {
+		case !ok:
+			at[r.Action] = len(out)
+			out = append(out, r)
+		case severity[e] > severity[out[i].Effect]:
+			out[i] = r
+		}
+	}
+	return out
 }
 
 // IsPrimary reports whether the agent can run the main chat.
