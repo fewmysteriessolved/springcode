@@ -9,7 +9,10 @@ import (
 
 // Request is one thing a tool call wants to do.
 type Request struct {
-	Action    string
+	Action string
+	// Resources are what the action touches. With none, the request is
+	// decided once against "", which universal rules match; an Inner one is
+	// allowed.
 	Resources []string
 	Save      []string // what "always" persists; nil: session only
 	Inner     bool     // only a non-universal configured rule counts, when it is the last match; else allow
@@ -254,7 +257,11 @@ func (r Rules) Decide(reqs ...Request) Decision {
 		}
 		d := r.decider(q.Action)
 		worst := 0
-		for _, res := range q.Resources {
+		resources := q.Resources
+		if len(resources) == 0 && !q.Inner {
+			resources = []string{""}
+		}
+		for _, res := range resources {
 			by := d.resource(q, res)
 			n := severity(by.Effect)
 			worst = max(worst, n)

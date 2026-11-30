@@ -358,6 +358,38 @@ func TestInner(t *testing.T) {
 	}
 }
 
+// A request that names no resource must not slip past the rules.
+func TestNoResources(t *testing.T) {
+	denied := rules(rule("shell", "*", Deny))
+	for _, c := range []struct {
+		name string
+		r    Rules
+		q    Request
+		want string
+	}{
+		{"universal deny", denied, Request{Action: "shell"}, Deny},
+		{"empty, not nil", denied, Request{Action: "shell", Resources: []string{}}, Deny},
+		{"manual", manual(), Request{Action: "shell"}, Ask},
+		{"auto", rules(), Request{Action: "shell"}, Allow},
+		{"deny only, denied", denied, Request{Action: "shell", DenyOnly: true}, Deny},
+		{"deny only, ask", manual(), Request{Action: "shell", DenyOnly: true}, Allow},
+		{"inner", denied, Request{Action: "shell", Inner: true}, Allow},
+		{"inner, pattern matching empty text", rules(rule("shell", "", Deny)), Request{Action: "shell", Inner: true}, Allow},
+	} {
+		d := c.r.Decide(c.q)
+		if d.Effect != c.want {
+			t.Errorf("%s: got %s want %s", c.name, d.Effect, c.want)
+		}
+		if (len(d.Asks) == 1) != (c.want == Ask) {
+			t.Errorf("%s: Asks = %+v", c.name, d.Asks)
+		}
+	}
+	// It does not weaken the other requests of the call either.
+	if d := denied.Decide(req("read", "a"), Request{Action: "shell"}); d.Effect != Deny || d.By != rule("shell", "*", Deny) {
+		t.Errorf("two requests: %+v", d)
+	}
+}
+
 func TestHasDeny(t *testing.T) {
 	for _, m := range []Rules{rules(), manual(), rules(rule("edit", "*", Deny)), rules(rule("shell", "*", Ask))} {
 		if m.HasDeny("shell") {
