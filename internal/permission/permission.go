@@ -36,9 +36,9 @@ func (m *Mode) Manual() bool          { return m.manual.Load() }
 func (m *Mode) SetManual(manual bool) { m.manual.Store(manual) }
 
 // Set is the configured rules. Switches, keyed by action, are the rules for
-// an action as a whole that /config changes. Locked are the rules, also in
-// Global, that come after the switches in the switches' own file: an action
-// they cover can have no switch.
+// an action as a whole that /config changes. Locked are rules of the
+// switches' own file that come after a switch's place there: the actions
+// they match can have no switch.
 type Set struct {
 	Global, Project []Rule
 	Switches        map[string]Rule
@@ -313,6 +313,8 @@ func (r *Rules) Always(asks []Request) error {
 
 // SetSwitch sets an action's switch, for this Rules value and any copy
 // sharing its state, replacing an "always" grant for it. /config uses it.
+// A deny goes after all global rules, so until a restart, when the saved
+// deny is read in file order, it is stricter than the patterned allows.
 func (r *Rules) SetSwitch(action, effect string) {
 	r.init()
 	r.s.mu.Lock()

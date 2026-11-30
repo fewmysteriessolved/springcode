@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/tailscale/hujson"
 
@@ -39,12 +40,13 @@ func loadRules(paths, oc, sp []string) (permission.Set, error) {
 		if err != nil {
 			return set, err
 		}
-		r := ruleReader{file: p, spring: slices.Contains(sp, p)}
 		global := p == oc[0] || len(sp) > 0 && p == sp[0]
+		r := ruleReader{file: p, spring: slices.Contains(sp, p)}
+		r.switches = global && r.spring
 		if err := r.read(b); err != nil {
 			return set, err
 		}
-		if global && r.spring {
+		if r.switches {
 			set.Locked = r.takeSwitches(set.Switches)
 		}
 		if global {
@@ -60,10 +62,22 @@ func loadRules(paths, oc, sp []string) (permission.Set, error) {
 type ruleReader struct {
 	file     string
 	spring   bool // a springcode file
+	switches bool // the global one, which has the switches
 	src      []byte
 	home     string
 	rules    []permission.Rule
-	from, to int // the rules read under permission
+	// What takeSwitches needs of the rules read under permission: which are
+	// an action's string or the first entry of its map, where the members
+	// SetSwitch would write start, and where the rules end.
+	firsts []int
+	places []place
+	end    int
+}
+
+// place is where an action's switch goes: before rules[at].
+type place struct {
+	action string
+	at     int
 }
 
 func (r *ruleReader) read(obj []byte) error {
@@ -86,9 +100,6 @@ func (r *ruleReader) read(obj []byte) error {
 		key  string
 		read func(*hujson.Value) error
 	}{{"tools", r.tools}, {"permission", r.permission}, {"permissions", r.permissions}} {
-		if part.key == "permission" {
-			r.from = len(r.rules)
-		}
 		// A key given twice counts twice: no deny is dropped.
 		for i := range top.Members {
 			m := &top.Members[i]
@@ -99,7 +110,7 @@ func (r *ruleReader) read(obj []byte) error {
 			}
 		}
 		if part.key == "permission" {
-			r.to = len(r.rules)
+			r.end = len(r.rules)
 		}
 	}
 	return nil
@@ -152,12 +163,15 @@ func (r *ruleReader) permission(v *hujson.Value) error {
 		}
 	}
 	if r.spring {
-		mergeEditWrite(obj, effects)
+		mergeAliases(obj, effects, r.switches)
 	}
 	for i := range obj.Members {
 		m := &obj.Members[i]
 		name := nameOf(m)
 		action := permission.NormalizeAction(name)
+		if raw, _ := stringOf(&m.Name); raw == switchKey(action) {
+			r.places = append(r.places, place{action, len(r.rules)})
+		}
 		switch patterns := m.Value.Value.(type) {
 		case *hujson.Object:
 			for j := range patterns.Members {
@@ -166,6 +180,9 @@ func (r *ruleReader) permission(v *hujson.Value) error {
 				if err != nil {
 					return err
 				}
+				if j == 0 {
+					r.firsts = append(r.firsts, len(r.rules))
+				}
 				r.add(action, nameOf(p), effect)
 			}
 		default:
@@ -173,6 +190,7 @@ func (r *ruleReader) permission(v *hujson.Value) error {
 				return r.err(&m.Value, key+"."+name, "must be a string or an object")
 			}
 			if effects[i] != "" {
+				r.firsts = append(r.firsts, len(r.rules))
 				r.add(action, "*", effects[i])
 			}
 		}
@@ -180,26 +198,25 @@ func (r *ruleReader) permission(v *hujson.Value) error {
 	return nil
 }
 
-// mergeEditWrite leaves one effect for the string values of edit and write,
-// when an object has both: the stricter, at the later position.
-func mergeEditWrite(obj *hujson.Object, effects []string) {
-	var at []int
-	names := map[string]bool{}
+// mergeAliases leaves one effect for the string values of an action's names,
+// when an object has several: the strictest, at the last position. Without
+// all it looks at edit and write only.
+func mergeAliases(obj *hujson.Object, effects []string, all bool) {
+	last := map[string]int{} // by action
+	names := map[string]string{}
 	for i := range obj.Members {
-		if n := nameOf(&obj.Members[i]); effects[i] != "" && (n == "edit" || n == "write") {
-			at = append(at, i)
-			names[n] = true
+		name := nameOf(&obj.Members[i])
+		if effects[i] == "" || !all && name != "edit" && name != "write" {
+			continue
 		}
-	}
-	if len(names) < 2 {
-		return
-	}
-	last := at[len(at)-1]
-	for _, i := range at[:len(at)-1] {
-		if stricter(effects[i], effects[last]) {
-			effects[last] = effects[i]
+		action := permission.NormalizeAction(name)
+		if j, ok := last[action]; ok && names[action] != name {
+			if stricter(effects[j], effects[i]) {
+				effects[i] = effects[j]
+			}
+			effects[j] = ""
 		}
-		effects[i] = ""
+		last[action], names[action] = i, name
 	}
 }
 
@@ -245,34 +262,44 @@ func (r *ruleReader) permissions(v *hujson.Value) error {
 	return nil
 }
 
-// takeSwitches moves the rules under permission for a whole action to
-// switches; of two for one action the stricter applies. Those the file's
-// permissions list has a rule for, as a whole, stay in file order, as a
-// switch would beat the list's rule. It returns these list rules.
+// takeSwitches moves to switches the rules under permission that allow or
+// ask for one action as a whole, when nothing later in the file says
+// otherwise: there a switch decides as the rule would. All others stay in
+// file order. locked are the rules for the actions that a later rule keeps
+// from having a switch where SetSwitch would write it.
 func (r *ruleReader) takeSwitches(switches map[string]permission.Rule) (locked []permission.Rule) {
-	for _, l := range r.rules[r.to:] {
+	for _, l := range r.rules[r.end:] {
 		if permission.Universal(l.Resource) {
 			locked = append(locked, l)
 		}
 	}
+	for _, p := range r.places {
+		for _, l := range r.rules[p.at:r.end] {
+			// SetSwitch replaces the action's own "*".
+			if covers(l, p.action) && (l.Action != p.action || l.Resource != "*") {
+				l.Action = p.action
+				locked = append(locked, l)
+				break
+			}
+		}
+	}
 	var rest []permission.Rule
 	for i, rule := range r.rules {
-		if i < r.from || i >= r.to || rule.Action == "*" || rule.Resource != "*" ||
-			slices.ContainsFunc(locked, func(l permission.Rule) bool { return overlap(l.Action, rule.Action) }) {
-			rest = append(rest, rule)
+		if slices.Contains(r.firsts, i) && rule.Resource == "*" && rule.Effect != permission.Deny &&
+			!strings.ContainsAny(rule.Action, "*?") &&
+			!slices.ContainsFunc(r.rules[i+1:], func(l permission.Rule) bool { return covers(l, rule.Action) }) {
+			switches[rule.Action] = rule
 			continue
 		}
-		if old, ok := switches[rule.Action]; !ok || stricter(rule.Effect, old.Effect) {
-			switches[rule.Action] = rule
-		}
+		rest = append(rest, rule)
 	}
 	r.rules = rest
 	return locked
 }
 
-// overlap reports whether one of two action patterns covers the other.
-func overlap(a, b string) bool {
-	return permission.Match(a, b, false) || permission.Match(b, a, false)
+// covers reports whether rule decides all of action, a literal name.
+func covers(rule permission.Rule, action string) bool {
+	return permission.Universal(rule.Resource) && permission.Match(action, rule.Action, false)
 }
 
 func (r *ruleReader) add(action, resource, effect string) {

@@ -286,6 +286,21 @@ func TestDenySwitchLast(t *testing.T) {
 	check(t, r, "shell", "git status", Allow)
 }
 
+// A configured deny for the whole action does not stop a switch set at run
+// time, and its patterned rules keep their place.
+func TestSetSwitchOverUniversalDeny(t *testing.T) {
+	r := rules(rule("shell", "*", Deny), rule("shell", "git *", Allow), rule("shell", "rm *", Deny))
+	for _, effect := range []string{Allow, Ask} {
+		r.SetSwitch("shell", effect)
+		check(t, r, "shell", "ls", effect)
+		check(t, r, "shell", "git x", Allow)
+		check(t, r, "shell", "rm x", Deny)
+		if e, _ := r.Switch("shell"); e != effect {
+			t.Errorf("Switch = %s want %s", e, effect)
+		}
+	}
+}
+
 // Of several switches covering an action the most specific one decides, and
 // it still leaves patterned rules alone.
 func TestWildcardSwitch(t *testing.T) {

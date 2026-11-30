@@ -193,8 +193,20 @@ func TestSpringEditWriteStricter(t *testing.T) {
 
 		o, _ = srcEnv(t, "", obj)
 		set := loadSet(t, o)
-		wantLines(t, lines(set.Global), "* | * | ask")
-		if sw := set.Switches["edit"]; len(set.Switches) != 1 || sw.Effect != permission.Deny {
+		wantLines(t, lines(set.Global), "* | * | ask", "edit | * | deny")
+		if len(set.Switches) != 0 {
+			t.Errorf("%s: switches %v", obj, set.Switches)
+		}
+	}
+	// The merged rule is a switch when it is no deny.
+	for _, obj := range []string{
+		`{"permission": {"edit": "ask", "*": "deny", "write": "allow"}}`,
+		`{"permission": {"write": "ask", "*": "deny", "edit": "allow"}}`,
+	} {
+		o, _ := srcEnv(t, "", obj)
+		set := loadSet(t, o)
+		wantLines(t, lines(set.Global), "* | * | deny")
+		if sw := set.Switches["edit"]; len(set.Switches) != 1 || sw.Effect != permission.Ask {
 			t.Errorf("%s: switches %v", obj, set.Switches)
 		}
 	}
@@ -210,37 +222,45 @@ func TestSpringEditWriteStricter(t *testing.T) {
 func TestSpringGlobalSwitches(t *testing.T) {
 	o, _ := srcEnv(t, "", `{
 		"tools": {"glob": false},
-		"permission": {"*": "ask", "bash": {"rm *": "deny", "*": "allow"}, "task": "deny"},
+		"permission": {"*": "ask", "bash": {"*": "allow", "rm *": "deny"}, "task": "ask", "gh_*": "ask"},
 		"permissions": [{"action": "grep", "resource": "*", "effect": "ask"}]}`)
 	set := loadSet(t, o)
-	wantLines(t, lines(set.Global), "glob | * | deny", "* | * | ask", "shell | rm * | deny", "grep | * | ask")
+	wantLines(t, lines(set.Global), "glob | * | deny", "* | * | ask", "shell | rm * | deny", "gh_* | * | ask", "grep | * | ask")
 	want := map[string]permission.Rule{
 		"shell":    {Action: "shell", Resource: "*", Effect: "allow", Source: o.SpringGlobal},
-		"subagent": {Action: "subagent", Resource: "*", Effect: "deny", Source: o.SpringGlobal},
+		"subagent": {Action: "subagent", Resource: "*", Effect: "ask", Source: o.SpringGlobal},
 	}
-	if !reflect.DeepEqual(set.Switches, want) {
-		t.Errorf("switches = %v", set.Switches)
+	if !reflect.DeepEqual(set.Switches, want) || len(set.Locked) != 1 {
+		t.Errorf("switches = %v, locked %v", set.Switches, set.Locked)
 	}
-	wantEffect(t, set, "shell", "rm x", permission.Deny)
-	wantEffect(t, set, "shell", "ls", permission.Allow)
 
-	// A map under "*" and a bare string are ordinary rules too.
-	o, _ = srcEnv(t, "", `{"permission": {"*": {"*": "ask", "x": "deny"}}}`)
-	if set = loadSet(t, o); len(set.Switches) != 0 {
-		t.Errorf("switches = %v", set.Switches)
+	// These are no switches: they stay in file order.
+	for obj, want := range map[string][]string{
+		`{"permission": "ask"}`:                                     {"* | * | ask"},
+		`{"permission": {"*": {"*": "ask", "x": "deny"}}}`:          {"* | * | ask", "* | x | deny"},
+		`{"permission": {"bash": "deny"}}`:                          {"shell | * | deny"},
+		`{"permission": {"bash": {"*": "deny", "git *": "allow"}}}`: {"shell | * | deny", "shell | git * | allow"},
+		`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`:  {"shell | git * | allow", "shell | * | ask"},
+		`{"permission": {"bash": {"*": "allow", "**": "deny"}}}`:    {"shell | * | allow", "shell | ** | deny"},
+		`{"permission": {"bash": {"**": "allow"}}}`:                 {"shell | ** | allow"},
+		`{"permission": {"bash": "allow", "*": "ask"}}`:             {"shell | * | allow", "* | * | ask"},
+		`{"permission": {"gh_search": "allow", "gh_*": "ask"}}`:     {"gh_search | * | allow", "gh_* | * | ask"},
+		`{"permission": {"gh_?": "allow"}}`:                         {"gh_? | * | allow"},
+		`{"permission": {"shell": "deny", "bash": "allow"}}`:        {"shell | * | deny"},
+		`{"permission": {"bash": "deny", "shell": "ask"}}`:          {"shell | * | deny"},
+	} {
+		o, _ := srcEnv(t, "", obj)
+		set := loadSet(t, o)
+		wantLines(t, lines(set.Global), want...)
+		if len(set.Switches) != 0 {
+			t.Errorf("%s: switches %v", obj, set.Switches)
+		}
 	}
-	wantLines(t, lines(set.Global), "* | * | ask", "* | x | deny")
-	o, _ = srcEnv(t, "", `{"permission": "ask"}`)
-	if set = loadSet(t, o); len(set.Switches) != 0 {
-		t.Errorf("switches = %v", set.Switches)
-	}
-	wantLines(t, lines(set.Global), "* | * | ask")
-
 	// Two names of one action make one switch, the stricter.
-	o, _ = srcEnv(t, "", `{"permission": {"shell": "deny", "bash": "allow"}}`)
+	o, _ = srcEnv(t, "", `{"permission": {"shell": "ask", "bash": "allow"}}`)
 	set = loadSet(t, o)
-	if sw := set.Switches["shell"]; len(set.Switches) != 1 || sw.Effect != permission.Deny {
-		t.Errorf("switches = %v", set.Switches)
+	if sw := set.Switches["shell"]; len(set.Switches) != 1 || len(set.Global) != 0 || sw.Effect != permission.Ask {
+		t.Errorf("%+v", set)
 	}
 
 	// A project springcode file has no switches.
@@ -259,7 +279,7 @@ func TestPermissionsListBeatsSwitch(t *testing.T) {
 		for _, resource := range []string{"*", "**"} {
 			o, _ := srcEnv(t, `{"permission": {"bash": "ask"}}`, `{
 				"permissions": [{"action": "`+action+`", "resource": "`+resource+`", "effect": "deny"}],
-				"permission": {"bash": "allow", "task": {"x": "ask", "*": "ask"}}}`)
+				"permission": {"bash": "allow", "task": {"*": "ask", "x": "ask"}}}`)
 			set := loadSet(t, o)
 			wantEffect(t, set, "shell", "ls", permission.Deny)
 			if _, ok := set.Switches["shell"]; ok || len(set.Locked) != 1 || set.Locked[0].Source != o.SpringGlobal {
@@ -294,6 +314,132 @@ func TestPermissionsListBeatsSwitch(t *testing.T) {
 	wantEffect(t, set, "shell", "rm x", permission.Deny)
 	if set.Switches["shell"].Effect != permission.Allow || len(set.Locked) != 0 {
 		t.Errorf("%+v", set)
+	}
+}
+
+// The same content decides the same as the only file, whether opencode's
+// global one or springcode's.
+func TestSwitchesKeepFileOrder(t *testing.T) {
+	for _, obj := range []string{
+		`{"permission": {"bash": "allow", "*": "deny"}}`,
+		`{"permission": {"gh_search": "allow", "gh_*": "deny"}}`,
+		`{"permission": {"bash": {"*": "allow", "**": "deny"}}}`,
+		`{"permission": {"bash": {"*": "deny", "git *": "allow"}}}`,
+		`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`,
+		`{"permission": {"bash": {"git *": "allow", "*": "deny"}}}`,
+		`{"permission": {"bash": {"rm *": "deny"}}}`,
+		`{"permission": {"bash": {"*": "allow", "rm *": "deny"}}}`,
+		`{"permission": {"bash": {"rm *": "deny", "*": "allow"}}}`,
+		`{"permission": {"bash": {"*": "ask", "git *": "allow", "**": "ask", "rm *": "deny"}}}`,
+		`{"permission": {"bash": {"* *": "allow"}, "edit": {"**": "ask"}}}`,
+		`{"permission": {"bash": "deny"}}`,
+		`{"permission": {"bash": "allow", "bash*": "deny", "sh*": "deny"}}`,
+		`{"permission": {"bash": "ask", "*": {"rm *": "deny"}}}`,
+		`{"permission": {"*": "deny", "bash": "allow", "edit": {"*": "ask", "src/*": "deny"}}}`,
+		`{"permission": {"*": "allow", "gh_*": "deny", "gh_search": "ask"}}`,
+		`{"permission": {"gh_*": "allow", "gh_search": "deny"}}`,
+		`{"permission": {"gh_?earch": "ask", "*": "allow", "task": "ask"}}`,
+		`{"permission": {"read": "deny", "edit": "ask", "webfetch": "allow"}}`,
+		`{"permission": {"read": {"*": "allow", "*.env": "deny"}, "write": {"*": "ask", "src/*": "allow"}}}`,
+		`{"permission": "ask"}`,
+		`{"permission": {"read": "allow", "*": {"*": "ask", "rm *": "deny"}}}`,
+		`{"tools": {"bash": false, "gh_*": false}, "permission": {"bash": "allow", "gh_search": "ask"}}`,
+		`{"tools": {"*": false}, "permission": {"bash": {"*": "ask", "rm *": "deny"}}}`,
+		`{"permission": {"bash": "allow"}, "permissions": [{"action": "shell", "resource": "*", "effect": "deny"}]}`,
+		`{"permission": {"bash": "allow"}, "permissions": [{"action": "*", "resource": "**", "effect": "deny"}]}`,
+		`{"permission": {"bash": {"*": "allow", "git *": "ask"}}, "permissions": [{"action": "sh*", "resource": "*", "effect": "ask"}]}`,
+		`{"permission": {"bash": "allow", "gh_*": "deny"}, "permissions": [
+			{"action": "shell", "resource": "rm *", "effect": "deny"}, {"action": "gh_search", "resource": "*", "effect": "allow"}]}`,
+		`{"permissions": [{"action": "*", "resource": "*", "effect": "ask"}, {"action": "edit", "resource": "src/*", "effect": "deny"}]}`,
+	} {
+		o, _ := srcEnv(t, obj, "")
+		oc := permission.NewRules(nil, loadSet(t, o), nil)
+		o, _ = srcEnv(t, "", obj)
+		sp := permission.NewRules(nil, loadSet(t, o), nil)
+		for _, manual := range []bool{false, true} {
+			oc.Mode().SetManual(manual)
+			sp.Mode().SetManual(manual)
+			for _, action := range []string{"shell", "bash*", "edit", "write", "read", "subagent", "webfetch", "gh_search", "gh_other", "x"} {
+				for _, res := range []string{"", "*", "ls", "git x", "rm x", "a", "src/b", ".env"} {
+					for _, q := range []permission.Request{{}, {DenyOnly: true}, {Inner: true}} {
+						q.Action, q.Resources = action, []string{res}
+						if a, b := oc.Decide(q).Effect, sp.Decide(q).Effect; a != b {
+							t.Errorf("%s\n%+v manual %v: opencode %s, springcode %s", obj, q, manual, a, b)
+						}
+					}
+				}
+			}
+		}
+	}
+	// The rows that were wrong.
+	for _, c := range []struct{ obj, action, resource, want string }{
+		{`{"permission": {"bash": "allow", "*": "deny"}}`, "shell", "ls", permission.Deny},
+		{`{"permission": {"gh_search": "allow", "gh_*": "deny"}}`, "gh_search", "*", permission.Deny},
+		{`{"permission": {"bash": {"*": "allow", "**": "deny"}}}`, "shell", "ls", permission.Deny},
+		{`{"permission": {"bash": {"*": "deny", "git *": "allow"}}}`, "shell", "git x", permission.Allow},
+		{`{"permission": {"bash": {"*": "deny", "git *": "allow"}}}`, "shell", "ls", permission.Deny},
+		{`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`, "shell", "git x", permission.Ask},
+	} {
+		o, _ := srcEnv(t, "", c.obj)
+		wantEffect(t, loadSet(t, o), c.action, c.resource, c.want)
+	}
+}
+
+// The exception to TestSwitchesKeepFileOrder: a switch is below every
+// patterned rule, also one that another key gives for its action before it,
+// whether that denies or allows. File order would cancel the pattern.
+func TestSwitchBelowEarlierPatterns(t *testing.T) {
+	for _, c := range []struct{ obj, resource, want string }{
+		{`{"permission": {"*": {"rm *": "deny"}, "bash": "allow"}}`, "rm x", permission.Deny},
+		{`{"permission": {"shell": {"rm *": "deny"}, "bash": "allow"}}`, "rm x", permission.Deny},
+		{`{"permission": {"*": {"git *": "allow"}, "bash": "ask"}}`, "git x", permission.Allow},
+	} {
+		o, _ := srcEnv(t, "", c.obj)
+		wantEffect(t, loadSet(t, o), "shell", c.resource, c.want)
+	}
+}
+
+// An action is locked when a rule after the place SetSwitch writes decides
+// it all the same.
+func TestLocked(t *testing.T) {
+	for _, c := range []struct {
+		obj, action string
+		want        bool
+	}{
+		{`{"permission": {"bash": "allow", "*": "deny"}}`, "shell", true},
+		{`{"permission": {"bash": "deny", "*": "allow"}}`, "shell", true},
+		{`{"permission": {"bash": {}, "sh*": "allow"}}`, "shell", true},
+		{`{"permission": {"bash": {"*": "allow", "**": "deny"}}}`, "shell", true},
+		{`{"permission": {"bash": {"**": "deny"}}}`, "shell", true},
+		{`{"permission": {"bash": "deny", "*": "ask", "shell": "allow"}}`, "shell", true},
+		{`{"permission": {"gh_search": "allow", "gh_*": "deny"}}`, "gh_search", true},
+		{`{"permissions": [{"action": "*", "resource": "*", "effect": "ask"}]}`, "shell", true},
+		{`{"permission": {"bash": "deny"}}`, "shell", false},
+		{`{"permission": {"*": "deny", "bash": "allow"}}`, "shell", false},
+		{`{"permission": {"*": "deny"}}`, "shell", false},
+		{`{"permission": {"shell": "allow", "*": "deny"}}`, "shell", false}, // rewritten as bash, at the end
+		{`{"permission": {"bash": "ask", "shell": "deny"}}`, "shell", false},
+		{`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`, "shell", false},
+		{`{"permission": {"bash": "allow", "*": {"rm *": "deny"}}}`, "shell", false},
+		{`{"permission": {"bash": "allow", "edit": "deny"}}`, "shell", false},
+	} {
+		o, _ := srcEnv(t, "", c.obj)
+		got := false
+		for _, l := range loadSet(t, o).Locked {
+			got = got || permission.Match(c.action, l.Action, false)
+		}
+		if got != c.want {
+			t.Errorf("%s: locked %v", c.obj, got)
+		}
+		// Exactly when SetSwitch would not hold after a restart.
+		for _, effect := range []string{permission.Allow, permission.Ask, permission.Deny} {
+			if err := SaveSpring(o.SpringGlobal, func(v *hujson.Value) error { return SetSwitch(v, c.action, effect) }); err != nil {
+				t.Fatal(err)
+			}
+			if got := decided(loadSet(t, o), c.action, "ls"); !c.want && got != effect {
+				t.Errorf("%s: set to %s, then %s", c.obj, effect, got)
+			}
+		}
 	}
 }
 

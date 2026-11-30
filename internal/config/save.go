@@ -246,10 +246,7 @@ func hasComment(e hujson.Extra) bool {
 // under "*".
 func SetSwitch(v *hujson.Value, action, effect string) error {
 	action = permission.NormalizeAction(action)
-	key := action
-	if action == "shell" {
-		key = "bash"
-	}
+	key := switchKey(action)
 	if p := FindPath(v, "permission"); p != nil {
 		if s, ok := stringOf(p); ok {
 			p.Value = &hujson.Object{}
@@ -290,6 +287,14 @@ func SetSwitch(v *hujson.Value, action, effect string) error {
 		}
 	}
 	return SetPath(v, effect, "permission", key)
+}
+
+// switchKey is the key SetSwitch writes for a normalized action.
+func switchKey(action string) string {
+	if action == "shell" {
+		return "bash"
+	}
+	return action
 }
 
 // prependMember adds key: val at the start of obj, which has members.
