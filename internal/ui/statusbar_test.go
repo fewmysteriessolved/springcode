@@ -7,12 +7,11 @@ import (
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
-	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
 // agentWithDir is an idle agent whose working directory is dir.
 func agentWithDir(dir string) *agent.Agent {
-	return &agent.Agent{Model: "meta/other", Rules: permission.NewRules(nil), Dir: dir}
+	return &agent.Agent{Model: "meta/other", Rules: manualRules(nil), Dir: dir}
 }
 
 // statuslineApp builds an app whose agent works in dir and whose springcode

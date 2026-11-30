@@ -90,7 +90,7 @@ func settingsApp(t *testing.T, sp config.Spring, cfgs map[string]config.MCPServe
 	t.Cleanup(m.Close)
 	cfg := testConfig()
 	cfg.MCP = cfgs
-	ag := &agent.Agent{Dir: "/tmp", Tools: tool.NewRegistry(tool.Builtins()...), Extra: m.Tools, Rules: permission.NewRules(nil)}
+	ag := &agent.Agent{Dir: "/tmp", Tools: tool.NewRegistry(tool.Builtins()...), Extra: m.Tools, Rules: manualRules(nil)}
 	a := sized(t, Deps{Spring: sp, Agent: ag, MCP: m, Config: cfg, SpringPath: config.DefaultSpringPath()}, 140, 40)
 	a.Init()
 	want := map[string]bool{}
@@ -381,23 +381,23 @@ func TestConfigCyclePermission(t *testing.T) {
 	a, ag := configApp(t)
 	a.openConfig()
 	selectConfig(t, a, "Approve bash")
-	if ag.Rules.Decide("shell", "") != permission.Ask {
+	if decide(ag.Rules, "shell", "") != permission.Ask {
 		t.Fatal("setup: shell should ask")
 	}
 	a.Update(kp("enter"))
-	if got := ag.Rules.Decide("shell", ""); got != permission.Deny {
+	if got := decide(ag.Rules, "shell", ""); got != permission.Deny {
 		t.Errorf("shell = %s, want deny", got)
 	}
 	if got := at(readJSON(t, path), "permission", "bash"); got != "deny" {
 		t.Errorf("file bash = %v", got)
 	}
 	a.Update(kp("enter"))
-	if got := ag.Rules.Decide("shell", ""); got != permission.Allow {
+	if got := decide(ag.Rules, "shell", ""); got != permission.Allow {
 		t.Errorf("shell = %s, want allow", got)
 	}
 	selectConfig(t, a, "Approve write")
 	a.Update(kp("space")) // ask → deny
-	if got := ag.Rules.Decide("write", ""); got != permission.Deny {
+	if got := decide(ag.Rules, "write", ""); got != permission.Deny {
 		t.Errorf("write = %s", got)
 	}
 	if got := at(readJSON(t, path), "permission", "write"); got != "deny" {
@@ -505,24 +505,39 @@ func TestConfigOpensMCP(t *testing.T) {
 	}
 }
 
-// Cycling "Approve edit" also pins write, so a restart (NewRules, where edit
-// governs a missing write) keeps write where it was.
-func TestConfigEditPinsWrite(t *testing.T) {
+// edit and write are one action: either row changes both, and a restart
+// keeps that.
+func TestConfigEditCoversWrite(t *testing.T) {
 	path := springFile(t, "")
 	a, ag := configApp(t)
 	a.openConfig()
+	for _, c := range []struct{ row, want string }{
+		{"Approve edit", permission.Deny}, {"Approve write", permission.Allow}, {"Approve edit", permission.Ask},
+	} {
+		selectConfig(t, a, c.row)
+		a.Update(kp("enter"))
+		if decide(ag.Rules, "edit", "") != c.want || decide(ag.Rules, "write", "") != c.want {
+			t.Fatalf("%s: edit %s write %s, want %s", c.row, decide(ag.Rules, "edit", ""), decide(ag.Rules, "write", ""), c.want)
+		}
+		cfg, err := config.Load(path, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := decide(manualRules(cfg.Permission), "edit", ""); got != c.want {
+			t.Fatalf("%s: after reload %s, want %s", c.row, got, c.want)
+		}
+	}
+	// During a turn the change waits, and both rows show it.
+	a.running = true
 	selectConfig(t, a, "Approve edit")
-	a.Update(kp("enter")) // ask → deny
-	if ag.Rules.Decide("edit", "") != permission.Deny || ag.Rules.Decide("write", "") != permission.Ask {
-		t.Fatalf("session: edit %s write %s", ag.Rules.Decide("edit", ""), ag.Rules.Decide("write", ""))
+	a.Update(kp("enter"))
+	if a.rule("write") != permission.Deny || decide(ag.Rules, "edit", "") != permission.Ask {
+		t.Fatalf("pending: row %s, rules %s", a.rule("write"), decide(ag.Rules, "edit", ""))
 	}
-	cfg, err := config.Load(path, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := permission.NewRules(cfg.Permission)
-	if r.Decide("edit", "") != permission.Deny || r.Decide("write", "") != permission.Ask {
-		t.Fatalf("after reload: edit %s write %s", r.Decide("edit", ""), r.Decide("write", ""))
+	a.running = false
+	a.applyPendingRules()
+	if decide(ag.Rules, "write", "") != permission.Deny {
+		t.Fatal("pending change not applied")
 	}
 }
 

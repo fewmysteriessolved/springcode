@@ -191,7 +191,7 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 		Provider: prov,
 		Model:    model,
 		Tools:    tool.NewRegistry(filterTools(tools.List(), allowed)...),
-		Rules:    rules.With(d.Permission),
+		Rules:    rules.With(permission.FromMap(d.Permission)),
 		Session:  sess,
 		Dir:      p.Dir,
 		Plan:     p.Plan,
@@ -523,7 +523,7 @@ func (r *Runner) Allow(id, action string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if c, ok := r.children[id]; ok {
-		c.ag.Rules.Allow(action)
+		_ = c.ag.Rules.Always([]permission.Request{{Action: action}}) // nothing to save, so it cannot fail
 	}
 }
 

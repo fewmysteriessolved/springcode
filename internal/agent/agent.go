@@ -395,7 +395,7 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 		args = json.RawMessage("{}")
 	}
 	action, resource := t.Permission(args)
-	decision := a.Rules.Decide(action, resource)
+	decision := a.Rules.Decide(permission.Request{Action: action, Resources: []string{resource}}).Effect
 	// In plan mode shell and MCP tools always ask, whatever the rules or an
 	// earlier "always" say: either can change files or outside state.
 	// MCP tools; checked by type, not by the source string. The skill tool

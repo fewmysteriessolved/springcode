@@ -7,7 +7,6 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
-	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
@@ -25,7 +24,7 @@ func sessionAgent(t *testing.T, store session.Store, msgs ...provider.Message) *
 		}
 	}
 	return &agent.Agent{
-		Model: "m", Rules: permission.NewRules(nil), Session: sess, Dir: "/proj",
+		Model: "m", Rules: manualRules(nil), Session: sess, Dir: "/proj",
 		Tools: tool.NewRegistry(tool.Builtins()...),
 	}
 }

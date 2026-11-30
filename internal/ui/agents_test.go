@@ -85,7 +85,7 @@ func newAgentsApp(t *testing.T, ensure func(ctx context.Context, ref string) err
 		t.Fatal(err)
 	}
 	env := &agentsEnv{prov: &subProv{text: "fixed it"}, asks: make(chan LoadAsk), msgs: make(chan tea.Msg, 64)}
-	ag := &agent.Agent{Provider: env.prov, Model: "meta/other", Rules: permission.NewRules(nil),
+	ag := &agent.Agent{Provider: env.prov, Model: "meta/other", Rules: manualRules(nil),
 		Tools: tool.NewRegistry(tool.Builtins()...), Session: sess, Dir: "/proj"}
 	r := agent.NewRunner(agent.RunnerOptions{Defs: testDefs, Parent: ag, Store: store,
 		Resolve: func(string) (provider.Provider, string, error) { return env.prov, "meta/muse-glimmer", nil },
@@ -345,7 +345,7 @@ func TestTabCyclesPrimaryAgents(t *testing.T) {
 	if _, ok := ag.Tools.Get("shell"); ok {
 		t.Error("tools map not applied")
 	}
-	if ag.Rules.Decide("edit", "x") != permission.Allow {
+	if decide(ag.Rules, "edit", "x") != permission.Allow {
 		t.Error("permission not applied")
 	}
 	press(a, "tab") // muse is "all": also primary
@@ -356,7 +356,7 @@ func TestTabCyclesPrimaryAgents(t *testing.T) {
 	if a.mode != modeBuild || ag.Prompt != "" || ag.Model != "meta/other" || a.modelRef != "lmonster/other" {
 		t.Errorf("back to build: mode=%s prompt=%q model=%q ref=%q", a.mode, ag.Prompt, ag.Model, a.modelRef)
 	}
-	if len(ag.Tools.List()) != baseTools || ag.Rules.Decide("edit", "x") != permission.Ask {
+	if len(ag.Tools.List()) != baseTools || decide(ag.Rules, "edit", "x") != permission.Ask {
 		t.Error("build did not restore tools and rules")
 	}
 }
@@ -455,7 +455,7 @@ func TestSkillsViewToggleSaves(t *testing.T) {
 	}
 	all := []skills.Skill{mk("alpha"), mk("beta")}
 	path := filepath.Join(dir, "springcode.jsonc")
-	ag := &agent.Agent{Rules: permission.NewRules(nil), Dir: "/proj",
+	ag := &agent.Agent{Rules: manualRules(nil), Dir: "/proj",
 		Tools: tool.NewRegistry(append(tool.Builtins(), skills.NewTool(all))...)}
 	m := New(Deps{Agent: ag, Skills: all, SpringPath: path, Spring: spring()})
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})

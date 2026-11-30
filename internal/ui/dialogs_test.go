@@ -15,6 +15,18 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/session"
 )
 
+// manualRules asks before edits, commands and MCP tools, under cfg's rules.
+func manualRules(cfg map[string]string) permission.Rules {
+	r := permission.NewRules(new(permission.Mode), permission.Set{Global: permission.FromMap(cfg)}, nil)
+	r.Mode().SetManual(true)
+	return r
+}
+
+// decide is r's effect for one resource.
+func decide(r permission.Rules, action, resource string) string {
+	return r.Decide(permission.Request{Action: action, Resources: []string{resource}}).Effect
+}
+
 func press(m tea.Model, s string) (tea.Model, tea.Cmd) {
 	switch s {
 	case "enter":
@@ -55,7 +67,7 @@ func newDialogApp(t *testing.T, run func(ctx context.Context, text string, out c
 	if err != nil {
 		t.Fatal(err)
 	}
-	ag := &agent.Agent{Model: "meta/other", Rules: permission.NewRules(nil), Session: sess, Dir: "/proj"}
+	ag := &agent.Agent{Model: "meta/other", Rules: manualRules(nil), Session: sess, Dir: "/proj"}
 	m := New(Deps{Agent: ag, Config: testConfig(), Store: store, Run: run})
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	return m, ag
@@ -136,7 +148,7 @@ func TestPermissionAlways(t *testing.T) {
 	if !<-replies {
 		t.Error("expected true reply")
 	}
-	if ag.Rules.Decide("shell", "anything") != permission.Allow {
+	if decide(ag.Rules, "shell", "anything") != permission.Allow {
 		t.Error("shell not allowed for the session")
 	}
 	if m.(*app).perm != nil {

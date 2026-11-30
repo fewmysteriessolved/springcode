@@ -174,7 +174,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Provider: provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil),
 		Model:    model.ModelID,
 		Extra:    mgr.Tools,
-		Rules:    permission.NewRules(cfg.Permission),
+		Rules:    permission.NewRules(new(permission.Mode), permission.Set{Global: permission.FromMap(cfg.Permission)}, nil),
 		Session:  sess,
 		Dir:      cwd,
 	}

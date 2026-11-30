@@ -15,6 +15,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
@@ -366,7 +367,7 @@ func (a *app) answerPermission(allow, always bool) tea.Cmd {
 		e.Reply <- allow
 	default:
 		if always && a.deps.Agent != nil {
-			a.deps.Agent.Rules.Allow(e.Action)
+			_ = a.deps.Agent.Rules.Always([]permission.Request{{Action: e.Action}}) // nothing to save, so it cannot fail
 		}
 		e.Reply <- allow
 	}

@@ -22,6 +22,18 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
 
+// manualRules asks before edits, commands and MCP tools, under cfg's rules.
+func manualRules(cfg map[string]string) permission.Rules {
+	r := permission.NewRules(new(permission.Mode), permission.Set{Global: permission.FromMap(cfg)}, nil)
+	r.Mode().SetManual(true)
+	return r
+}
+
+// decide is r's effect for one resource.
+func decide(r permission.Rules, action, resource string) string {
+	return r.Decide(permission.Request{Action: action, Resources: []string{resource}}).Effect
+}
+
 func delta(s string) string {
 	return `{"choices":[{"delta":{"content":"` + s + `"}}]}`
 }
@@ -52,7 +64,7 @@ func newAgent(t *testing.T, m *testutil.MockServer, cfg map[string]string) (*Age
 		Provider: provider.NewOpenAI(m.URL, "", nil),
 		Model:    "m",
 		Tools:    tool.NewRegistry(tool.Builtins()...),
-		Rules:    permission.NewRules(cfg),
+		Rules:    manualRules(cfg),
 		Session:  s,
 		Dir:      dir,
 	}, dir
@@ -642,7 +654,7 @@ func TestPlanModeMCPAlwaysAsks(t *testing.T) {
 		[]string{delta("ok"), finish, "[DONE]"},
 	)
 	a, _ := newAgent(t, m, map[string]string{"srv_do": "allow"})
-	a.Rules.Allow("srv_do")
+	_ = a.Rules.Always([]permission.Request{{Action: "srv_do"}})
 	a.Extra = func() []tool.Tool { return []tool.Tool{mcpStub{name: "srv_do", src: "srv"}} }
 	a.Plan = true
 	ch := run(context.Background(), a, "go")

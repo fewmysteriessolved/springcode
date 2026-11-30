@@ -565,7 +565,7 @@ func (a *app) enterAgent(d agents.Def) tea.Cmd {
 		prov: ag.Provider, model: ag.Model, ref: a.modelRef, window: a.deps.Window}
 	a.syncRunnerBase()
 	ag.Prompt = d.Prompt
-	ag.Rules = ag.Rules.With(d.Permission)
+	ag.Rules = ag.Rules.With(permission.FromMap(d.Permission))
 	a.filterAgentTools(d)
 	if d.Model == "" || a.deps.Config == nil {
 		return nil
@@ -613,14 +613,14 @@ func (a *app) syncRunnerBase() {
 	}
 }
 
-// setRule changes a permission rule for the main agent and, while a primary
+// setRule changes an action's switch for the main agent and, while a primary
 // agent runs, for its rules too.
-func (a *app) setRule(key, decision string) {
+func (a *app) setRule(action, decision string) {
 	if a.deps.Agent == nil {
 		return
 	}
 	if _, ok := a.primary(a.applied); ok {
-		a.base.rules.Set(key, decision)
+		a.base.rules.SetSwitch(action, decision)
 	}
-	a.deps.Agent.Rules.Set(key, decision)
+	a.deps.Agent.Rules.SetSwitch(action, decision)
 }

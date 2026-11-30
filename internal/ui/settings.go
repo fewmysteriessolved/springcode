@@ -575,24 +575,18 @@ func (a *app) toggleBar() tea.Cmd {
 	return nil
 }
 
-// ruleAction maps a permission config key to its action.
-func ruleAction(key string) string {
-	if key == "bash" {
-		return "shell"
-	}
-	return key
-}
-
 // rule is the decision for a permission key: a change waiting for the turn
 // to end, else the agent's rules.
 func (a *app) rule(key string) string {
-	if d, ok := a.pendingRules[key]; ok {
+	if d, ok := a.pendingRules[permission.NormalizeAction(key)]; ok {
 		return d
 	}
+	rules := permission.NewRules(new(permission.Mode), permission.Set{}, nil)
 	if a.deps.Agent != nil {
-		return a.deps.Agent.Rules.Decide(ruleAction(key), "")
+		rules = a.deps.Agent.Rules
 	}
-	return permission.NewRules(nil).Decide(ruleAction(key), "")
+	effect, _ := rules.Switch(key)
+	return effect
 }
 
 // cycleRule moves a permission key to the next of allow, ask, deny. The
@@ -606,45 +600,43 @@ func (a *app) cycleRule(key string) tea.Cmd {
 			next = ruleCycle[(i+1)%len(ruleCycle)]
 		}
 	}
+	action := permission.NormalizeAction(key)
 	if a.running {
 		if a.pendingRules == nil {
 			a.pendingRules = map[string]string{}
 		}
-		a.pendingRules[key] = next
+		a.pendingRules[action] = next
 	} else {
-		a.setRule(key, next)
+		a.setRule(action, next)
+	}
+	// edit and write are one action, so their keys are kept the same.
+	keys := []string{key}
+	if action == "edit" {
+		keys = []string{"edit", "write"}
 	}
 	if a.deps.Config != nil {
 		if a.deps.Config.Permission == nil {
 			a.deps.Config.Permission = map[string]string{}
 		}
-		a.deps.Config.Permission[key] = next
-	}
-	// On load, edit also governs a write that has no key of its own. Pin
-	// write at its current decision so the change does not reach it after a
-	// restart.
-	pinWrite := ""
-	if key == "edit" {
-		pinWrite = a.rule("write")
+		for _, k := range keys {
+			a.deps.Config.Permission[k] = next
+		}
 	}
 	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error {
-		if pinWrite != "" && findWrite(v) == nil {
-			if err := config.SetPermission(v, "write", pinWrite); err != nil {
+		for _, k := range keys {
+			if err := config.SetPermission(v, k, next); err != nil {
 				return err
 			}
 		}
-		return config.SetPermission(v, key, next)
+		return nil
 	}))
 	return nil
 }
 
-// findWrite is the springcode file's permission.write, or nil.
-func findWrite(v *hujson.Value) *hujson.Value { return config.FindPath(v, "permission", "write") }
-
 // applyPendingRules hands rule changes made during a turn to the agent.
 func (a *app) applyPendingRules() {
-	for k, d := range a.pendingRules {
-		a.setRule(k, d)
+	for action, d := range a.pendingRules {
+		a.setRule(action, d)
 	}
 	a.pendingRules = nil
 }

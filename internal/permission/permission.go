@@ -2,137 +2,339 @@
 // user's approval, or is denied.
 package permission
 
-import "sync"
-
-const (
-	Allow = "allow"
-	Ask   = "ask"
-	Deny  = "deny"
+import (
+	"sync"
+	"sync/atomic"
 )
 
-// Rules maps an action to allow, ask or deny. Configured rules (defaults,
-// config, Set) are kept apart from the session's "always" grants (Allow),
-// so With can pass the configured rules on without the grants.
+// Request is one thing a tool call wants to do.
+type Request struct {
+	Action    string
+	Resources []string
+	Save      []string // what "always" persists; nil: session only
+	Inner     bool     // only non-universal configured rules apply; no match means allow
+	DenyOnly  bool     // only a deny counts
+	NoAlways  bool     // "always" answers, given or saved, do not settle it
+}
+
+// Decision is the outcome for a whole call. Asks holds the requests that
+// came out ask, and By the first rule that gave Effect.
+type Decision struct {
+	Effect string
+	Asks   []Request
+	By     Rule
+}
+
+// Mode picks the default rules: auto (the zero value) or manual. It may be
+// switched while agents run.
+type Mode struct{ manual atomic.Bool }
+
+func (m *Mode) Manual() bool          { return m.manual.Load() }
+func (m *Mode) SetManual(manual bool) { m.manual.Store(manual) }
+
+// Set is the configured rules. Switches, keyed by action, are the rules for
+// an action as a whole that /config changes.
+type Set struct {
+	Global, Project []Rule
+	Switches        map[string]Rule
+}
+
+// Saver keeps "always" answers across sessions.
+type Saver interface {
+	Rules() []Rule
+	Add([]Rule) error
+}
+
+var (
+	envRules = []Rule{
+		{Action: "read", Resource: "*.env", Effect: Ask},
+		{Action: "read", Resource: "*.env.*", Effect: Ask},
+		{Action: "read", Resource: "*.env.example", Effect: Allow},
+	}
+	autoDefaults   = append([]Rule{{Action: "*", Resource: "*", Effect: Allow}}, envRules...)
+	manualDefaults = append([]Rule{
+		{Action: "*", Resource: "*", Effect: Ask},
+		{Action: "read", Resource: "*", Effect: Allow},
+		{Action: "glob", Resource: "*", Effect: Allow},
+		{Action: "grep", Resource: "*", Effect: Allow},
+		{Action: "list", Resource: "*", Effect: Allow},
+		{Action: "skill", Resource: "*", Effect: Allow},
+		{Action: "subagent", Resource: "*", Effect: Allow},
+	}, envRules...)
+)
+
+// Rules is an ordered rule list, the last match winning: the mode's
+// defaults, the global rules, the project's, then each With. Configured
+// rules are kept apart from the session's "always" grants, so With can pass
+// them on without the grants.
 //
-// Copies of a Rules value share its maps and its lock, so one goroutine may
-// Set or Allow while another decides (the UI changes rules while an agent
-// runs).
+// Copies of a Rules value share its state and its lock, so one goroutine may
+// SetSwitch or grant while another decides (the UI changes rules while an
+// agent runs). The zero value has no defaults: everything asks.
 type Rules struct {
-	mu       *sync.RWMutex
-	byAction map[string]string
+	mode  *Mode
+	saved Saver
+	s     *state
+}
+
+type state struct {
+	mu       sync.RWMutex
+	global   []Rule // never changed in place
+	layers   []Rule // project rules, then each With; never changed in place
+	switches map[string]Rule
 	granted  map[string]bool
 }
 
-var defaults = map[string]string{
-	"read": Allow, "glob": Allow, "grep": Allow, "list": Allow,
-	"write": Ask, "edit": Ask, "shell": Ask,
-	// Launching a sub-agent only starts work; each of its tool calls is
-	// still decided by its own rules.
-	"subagent": Allow,
-	// Loading a skill only reads its instructions.
-	"skill": Allow,
-}
-
-// NewRules layers a config permission map over the defaults. The config key
-// "bash" is an alias for the shell action. As in opencode, the "edit" key
-// governs both edit and write; an explicit valid "write" key still wins.
-// Invalid values are ignored.
-func NewRules(cfg map[string]string) Rules {
-	by := make(map[string]string, len(defaults))
-	for k, v := range defaults {
-		by[k] = v
+// NewRules layers set over m's defaults. A nil m is auto; saved may be nil.
+func NewRules(m *Mode, set Set, saved Saver) Rules {
+	if m == nil {
+		m = new(Mode)
 	}
-	layer(by, cfg)
-	return Rules{mu: &sync.RWMutex{}, byAction: by, granted: map[string]bool{}}
-}
-
-func (r Rules) rlock() func() {
-	if r.mu == nil {
-		return func() {}
-	}
-	r.mu.RLock()
-	return r.mu.RUnlock
-}
-
-// lock takes the write lock, giving a zero Rules its lock and maps first.
-func (r *Rules) lock() func() {
-	if r.mu == nil {
-		r.mu = &sync.RWMutex{}
-	}
-	r.mu.Lock()
-	if r.byAction == nil {
-		r.byAction = map[string]string{}
-	}
-	if r.granted == nil {
-		r.granted = map[string]bool{}
-	}
-	return r.mu.Unlock
-}
-
-// With returns a copy of r's configured rules with cfg layered over it, by
-// the same key rules as NewRules. r's "always" grants are not carried over:
-// grants are per agent. r is not changed, and the copy shares no map with r.
-func (r Rules) With(cfg map[string]string) Rules {
-	defer r.rlock()()
-	by := make(map[string]string, len(r.byAction)+len(cfg))
-	for k, v := range r.byAction {
-		by[k] = v
-	}
-	layer(by, cfg)
-	return Rules{mu: &sync.RWMutex{}, byAction: by, granted: map[string]bool{}}
-}
-
-func layer(by, cfg map[string]string) {
-	for k, v := range cfg {
-		if v != Allow && v != Ask && v != Deny {
-			continue
+	s := &state{global: normalized(set.Global), layers: normalized(set.Project), switches: map[string]Rule{}, granted: map[string]bool{}}
+	for key, sw := range set.Switches {
+		sw.Action, sw.Resource, sw.Effect = NormalizeAction(key), "*", known(sw.Effect)
+		// Two keys for one action: the stricter applies.
+		if old, ok := s.switches[sw.Action]; !ok || severity(sw.Effect) > severity(old.Effect) {
+			s.switches[sw.Action] = sw
 		}
-		switch k {
-		case "bash":
-			k = "shell"
-		case "edit":
-			if w := cfg["write"]; w != Allow && w != Ask && w != Deny {
-				by["write"] = v
+	}
+	return Rules{mode: m, saved: saved, s: s}
+}
+
+// init gives a zero Rules its state.
+func (r *Rules) init() {
+	if r.s == nil {
+		r.s = &state{switches: map[string]Rule{}, granted: map[string]bool{}}
+	}
+}
+
+// With returns a copy of r with extra layered over its configured rules. It
+// shares r's mode and saved answers, but not r's "always" grants: those are
+// per agent. Later switches on either do not reach the other.
+func (r Rules) With(extra []Rule) Rules {
+	r.init()
+	r.s.mu.RLock()
+	defer r.s.mu.RUnlock()
+	s := &state{global: r.s.global, switches: make(map[string]Rule, len(r.s.switches)), granted: map[string]bool{}}
+	s.layers = append(append([]Rule{}, r.s.layers...), normalized(extra)...)
+	for k, v := range r.s.switches {
+		s.switches[k] = v
+	}
+	return Rules{mode: r.mode, saved: r.saved, s: s}
+}
+
+// Mode is the mode r shares with every Rules made from it by With.
+func (r Rules) Mode() *Mode { return r.mode }
+
+func (r Rules) defaults() []Rule {
+	switch {
+	case r.mode == nil:
+		return nil
+	case r.mode.Manual():
+		return manualDefaults
+	}
+	return autoDefaults
+}
+
+// switchFor is the switch deciding action: of those covering it the most
+// specific, which is the action's own or else the longest pattern.
+func (s *state) switchFor(action string) (Rule, bool) {
+	if sw, ok := s.switches[action]; ok {
+		return sw, true
+	}
+	var best Rule
+	found := false
+	for key, sw := range s.switches {
+		if Match(action, key, false) && (!found || len(key) > len(best.Action) ||
+			len(key) == len(best.Action) && key > best.Action) {
+			best, found = sw, true
+		}
+	}
+	return best, found
+}
+
+// configured is the rules for action without the defaults. The action's
+// switch goes after the last universal global rule it covers, below the
+// patterned ones; a deny goes after all global rules, so that no patterned
+// allow weakens it.
+func (s *state) configured(action string) []Rule {
+	out := make([]Rule, 0, len(s.global)+len(s.layers)+1)
+	if sw, ok := s.switchFor(action); ok {
+		at := 0
+		for i, g := range s.global {
+			if sw.Effect == Deny || universal(g.Resource) && Match(sw.Action, g.Action, false) {
+				at = i + 1
 			}
 		}
-		by[k] = v
+		out = append(append(append(out, s.global[:at]...), sw), s.global[at:]...)
+	} else {
+		out = append(out, s.global...)
 	}
+	return append(out, s.layers...)
 }
 
-// Decide returns "allow", "ask" or "deny" for an action. Unknown actions ask.
-func (r Rules) Decide(action, resource string) string {
-	defer r.rlock()()
-	if r.granted[action] {
-		return Allow
+// last is the last of rules matching; without one, nothing matched.
+func last(rules []Rule, action, resource string) (Rule, bool) {
+	for i := len(rules) - 1; i >= 0; i-- {
+		if rules[i].matches(action, resource) {
+			return rules[i], true
+		}
 	}
-	if v, ok := r.byAction[action]; ok {
-		return v
-	}
-	return Ask
+	return Rule{Action: action, Resource: "*", Effect: Ask}, false
 }
 
-// Allow grants an action for this Rules value (and any copy sharing its
-// maps). Used for "always this session".
-func (r *Rules) Allow(action string) {
-	defer r.lock()()
-	r.granted[action] = true
-	// write and edit share one permission, so "always" on either covers both.
-	switch action {
-	case "edit":
-		r.granted["write"] = true
-	case "write":
-		r.granted["edit"] = true
-	}
+// decider evaluates one request against a fixed view of the rules.
+type decider struct {
+	configured, defaults []Rule
+	granted              bool
+	saved                func() []Rule
 }
 
-// Set gives an action a decision ("bash" means shell), for this Rules value
-// and any copy sharing its maps, replacing an "always" grant for it.
-// /config uses it.
-func (r *Rules) Set(action, decision string) {
-	defer r.lock()()
-	if action == "bash" {
-		action = "shell"
+func (r Rules) decider(action string) decider {
+	d := decider{defaults: r.defaults(), saved: func() []Rule { return nil }}
+	if r.s != nil {
+		r.s.mu.RLock()
+		d.configured, d.granted = r.s.configured(action), r.s.granted[action]
+		r.s.mu.RUnlock()
 	}
-	r.byAction[action] = decision
-	delete(r.granted, action)
+	if r.saved != nil {
+		d.saved = r.saved.Rules
+	}
+	return d
+}
+
+func (d decider) rule(action, resource string) Rule {
+	by, ok := last(d.configured, action, resource)
+	if !ok {
+		by, _ = last(d.defaults, action, resource)
+	}
+	return by
+}
+
+// resource decides one resource of a request.
+func (d decider) resource(q Request, resource string) Rule {
+	allow := Rule{Action: q.Action, Resource: "*", Effect: Allow}
+	if q.Inner {
+		var scoped []Rule
+		for _, c := range d.configured {
+			if !universal(c.Resource) {
+				scoped = append(scoped, c)
+			}
+		}
+		by, ok := last(scoped, q.Action, resource)
+		if !ok || q.DenyOnly && by.Effect != Deny {
+			return allow
+		}
+		return by
+	}
+	by := d.rule(q.Action, resource)
+	if by.Effect != Ask {
+		return by
+	}
+	switch {
+	case q.DenyOnly:
+		return allow
+	case q.NoAlways:
+		return by
+	case d.granted:
+		return allow
+	}
+	for _, s := range d.saved() {
+		if s.Effect == Allow && s.matches(q.Action, resource) {
+			return s
+		}
+	}
+	return by
+}
+
+// Decide gives the effect of a call: deny beats ask beats allow across its
+// requests and their resources. Saved rules and session grants only turn an
+// ask into allow.
+func (r Rules) Decide(reqs ...Request) Decision {
+	out := Decision{Effect: Allow}
+	decided := false
+	for _, q := range reqs {
+		q.Action = NormalizeAction(q.Action)
+		if q.Inner {
+			q.NoAlways = true
+		}
+		d := r.decider(q.Action)
+		worst := 0
+		for _, res := range q.Resources {
+			by := d.resource(q, res)
+			n := severity(by.Effect)
+			worst = max(worst, n)
+			if !decided || n > severity(out.Effect) {
+				out.Effect, out.By, decided = by.Effect, by, true
+			}
+		}
+		if worst == severity(Ask) {
+			out.Asks = append(out.Asks, q)
+		}
+	}
+	return out
+}
+
+// Always records an "always" answer. What a request wants saved goes to the
+// Saver; the others, or all without a Saver, are granted for the session,
+// for every resource of the action. Nothing is granted when saving fails.
+func (r *Rules) Always(asks []Request) error {
+	r.init()
+	var save []Rule
+	var grant []string
+	for _, q := range asks {
+		action := NormalizeAction(q.Action)
+		switch {
+		case q.NoAlways || q.Inner:
+		case q.Save != nil && r.saved != nil:
+			for _, p := range q.Save {
+				save = append(save, Rule{Action: action, Resource: p, Effect: Allow})
+			}
+		default:
+			grant = append(grant, action)
+		}
+	}
+	if len(save) > 0 {
+		if err := r.saved.Add(save); err != nil {
+			return err
+		}
+	}
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	for _, a := range grant {
+		r.s.granted[a] = true
+	}
+	return nil
+}
+
+// SetSwitch sets an action's switch, for this Rules value and any copy
+// sharing its state, replacing an "always" grant for it. /config uses it.
+func (r *Rules) SetSwitch(action, effect string) {
+	r.init()
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	action = NormalizeAction(action)
+	sw := r.s.switches[action]
+	sw.Action, sw.Resource, sw.Effect = action, "*", known(effect)
+	r.s.switches[action] = sw
+	delete(r.s.granted, action)
+}
+
+// Switch is the effect an action has as a whole, and the file of the rule
+// that decides it.
+func (r Rules) Switch(action string) (effect, source string) {
+	action = NormalizeAction(action)
+	by := r.decider(action).rule(action, "*")
+	return by.Effect, by.Source
+}
+
+// HasDeny reports whether any configured deny can match the action.
+func (r Rules) HasDeny(action string) bool {
+	action = NormalizeAction(action)
+	for _, c := range r.decider(action).configured {
+		if c.Effect == Deny && Match(action, c.Action, false) {
+			return true
+		}
+	}
+	return false
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/agents"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/testutil"
@@ -755,7 +756,7 @@ func TestChildPermissionsOverlay(t *testing.T) {
 			t.Errorf("%s not written: %v", f, err)
 		}
 	}
-	if a.Rules.Decide("shell", "") != "ask" || a.Rules.Decide("read", "") != "allow" || a.Rules.Decide("write", "") != "ask" {
+	if decide(a.Rules, "shell", "") != "ask" || decide(a.Rules, "read", "") != "allow" || decide(a.Rules, "write", "") != "ask" {
 		t.Error("the child's rules leaked into the parent's")
 	}
 }
@@ -945,7 +946,7 @@ func TestEmptyAutoTurnSkipped(t *testing.T) {
 
 func TestChildDoesNotInheritAlways(t *testing.T) {
 	a, _ := newAgent(t, testutil.NewMock(t), nil)
-	a.Rules.Allow("shell") // "always" for the main agent
+	_ = a.Rules.Always([]permission.Request{{Action: "shell"}}) // "always" for the main agent
 	muse := &fakeProv{reply: func(_ context.Context, n int, _ provider.Request) []provider.Event {
 		if n == 0 {
 			return callsReply(provider.ToolCall{ID: "s1", Name: "shell", Args: `{"command":"echo hi"}`})
@@ -968,7 +969,7 @@ func TestChildDoesNotInheritAlways(t *testing.T) {
 	if got := toolResult(muse.requests()[1], "s1"); got != "user denied permission" {
 		t.Fatalf("shell result = %q", got)
 	}
-	if a.Rules.Decide("shell", "") != "allow" {
+	if decide(a.Rules, "shell", "") != "allow" {
 		t.Fatal("parent lost its grant")
 	}
 }
