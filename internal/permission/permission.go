@@ -36,13 +36,12 @@ func (m *Mode) Manual() bool          { return m.manual.Load() }
 func (m *Mode) SetManual(manual bool) { m.manual.Store(manual) }
 
 // Set is the configured rules. Switches, keyed by action, are the rules for
-// an action as a whole that /config changes. Locked are rules of the
-// switches' own file that come after a switch's place there: the actions
-// they match can have no switch.
+// an action as a whole that /config changes. Locked, keyed the same, are
+// rules of the switches' own file that keep an action from having one.
 type Set struct {
 	Global, Project []Rule
 	Switches        map[string]Rule
-	Locked          []Rule
+	Locked          map[string]Rule
 }
 
 // Saver keeps "always" answers across sessions.

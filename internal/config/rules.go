@@ -14,6 +14,9 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
+// SwitchActions are the actions whose switch /config changes.
+var SwitchActions = []string{"edit", "shell"}
+
 // RulesFrom reads tools, permission and permissions of one JSON object, in
 // that order; within each the order is the file's. A malformed rule is a
 // *permission.RuleError.
@@ -264,29 +267,24 @@ func (r *ruleReader) permissions(v *hujson.Value) error {
 
 // takeSwitches moves to switches the rules under permission that allow or
 // ask for one action as a whole, when nothing later in the file says
-// otherwise: there a switch decides as the rule would. All others stay in
-// file order. locked are the rules for the actions that a later rule keeps
-// from having a switch where SetSwitch would write it.
-func (r *ruleReader) takeSwitches(switches map[string]permission.Rule) (locked []permission.Rule) {
-	for _, l := range r.rules[r.end:] {
-		if permission.Universal(l.Resource) {
-			locked = append(locked, l)
-		}
-	}
-	for _, p := range r.places {
-		for _, l := range r.rules[p.at:r.end] {
-			// SetSwitch replaces the action's own "*".
-			if covers(l, p.action) && (l.Action != p.action || l.Resource != "*") {
-				l.Action = p.action
-				locked = append(locked, l)
-				break
+// otherwise and no earlier pattern is for the action: there a switch, which
+// is below every pattern, decides as the rule would. All others stay in file
+// order. It returns Set.Locked.
+func (r *ruleReader) takeSwitches(switches map[string]permission.Rule) map[string]permission.Rule {
+	var locked map[string]permission.Rule
+	for _, action := range SwitchActions {
+		if rule, ok := r.lock(action); ok {
+			if locked == nil {
+				locked = map[string]permission.Rule{}
 			}
+			locked[action] = rule
 		}
 	}
 	var rest []permission.Rule
 	for i, rule := range r.rules {
 		if slices.Contains(r.firsts, i) && rule.Resource == "*" && rule.Effect != permission.Deny &&
 			!strings.ContainsAny(rule.Action, "*?") &&
+			!slices.ContainsFunc(r.rules[:i], func(l permission.Rule) bool { return pattern(l, rule.Action) }) &&
 			!slices.ContainsFunc(r.rules[i+1:], func(l permission.Rule) bool { return covers(l, rule.Action) }) {
 			switches[rule.Action] = rule
 			continue
@@ -295,6 +293,36 @@ func (r *ruleReader) takeSwitches(switches map[string]permission.Rule) (locked [
 	}
 	r.rules = rest
 	return locked
+}
+
+// lock finds the rule that keeps action from having a switch.
+func (r *ruleReader) lock(action string) (permission.Rule, bool) {
+	at := r.end // where SetSwitch writes
+	for _, p := range r.places {
+		if p.action == action {
+			at = p.at
+			break
+		}
+	}
+	for _, l := range r.rules[:at] {
+		if pattern(l, action) {
+			return l, true // what SetSwitch writes would cancel it
+		}
+	}
+	for i, l := range r.rules[at:] {
+		// SetSwitch replaces the action's own "*".
+		own := at+i < r.end && l.Action == action && l.Resource == "*"
+		if covers(l, action) && !own {
+			return l, true
+		}
+	}
+	return permission.Rule{}, false
+}
+
+// pattern reports whether rule is for some resources of action, a literal
+// name.
+func pattern(rule permission.Rule, action string) bool {
+	return !permission.Universal(rule.Resource) && permission.Match(action, rule.Action, false)
 }
 
 // covers reports whether rule decides all of action, a literal name.

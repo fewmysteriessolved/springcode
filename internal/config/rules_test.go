@@ -230,7 +230,7 @@ func TestSpringGlobalSwitches(t *testing.T) {
 		"shell":    {Action: "shell", Resource: "*", Effect: "allow", Source: o.SpringGlobal},
 		"subagent": {Action: "subagent", Resource: "*", Effect: "ask", Source: o.SpringGlobal},
 	}
-	if !reflect.DeepEqual(set.Switches, want) || len(set.Locked) != 1 {
+	if !reflect.DeepEqual(set.Switches, want) || len(set.Locked) != 0 {
 		t.Errorf("switches = %v, locked %v", set.Switches, set.Locked)
 	}
 
@@ -282,7 +282,7 @@ func TestPermissionsListBeatsSwitch(t *testing.T) {
 				"permission": {"bash": "allow", "task": {"*": "ask", "x": "ask"}}}`)
 			set := loadSet(t, o)
 			wantEffect(t, set, "shell", "ls", permission.Deny)
-			if _, ok := set.Switches["shell"]; ok || len(set.Locked) != 1 || set.Locked[0].Source != o.SpringGlobal {
+			if _, ok := set.Switches["shell"]; ok || set.Locked["shell"].Source != o.SpringGlobal {
 				t.Errorf("%s %s: %+v", action, resource, set)
 			}
 			if _, ok := set.Switches["subagent"]; ok == (action == "*") {
@@ -343,6 +343,11 @@ func TestSwitchesKeepFileOrder(t *testing.T) {
 		`{"permission": {"read": {"*": "allow", "*.env": "deny"}, "write": {"*": "ask", "src/*": "allow"}}}`,
 		`{"permission": "ask"}`,
 		`{"permission": {"read": "allow", "*": {"*": "ask", "rm *": "deny"}}}`,
+		`{"permission": {"*": {"*": "ask", "rm *": "deny"}, "read": "allow"}}`,
+		`{"permission": {"*": {"rm *": "deny"}, "bash": "allow"}}`,
+		`{"permission": {"*": {"git *": "allow"}, "bash": "ask"}}`,
+		`{"permission": {"shell": {"rm *": "deny"}, "bash": "allow"}}`,
+		`{"permission": {"sh*": {"git *": "allow"}, "bash": {"*": "ask", "rm *": "deny"}}}`,
 		`{"tools": {"bash": false, "gh_*": false}, "permission": {"bash": "allow", "gh_search": "ask"}}`,
 		`{"tools": {"*": false}, "permission": {"bash": {"*": "ask", "rm *": "deny"}}}`,
 		`{"permission": {"bash": "allow"}, "permissions": [{"action": "shell", "resource": "*", "effect": "deny"}]}`,
@@ -385,22 +390,137 @@ func TestSwitchesKeepFileOrder(t *testing.T) {
 	}
 }
 
-// The exception to TestSwitchesKeepFileOrder: a switch is below every
-// patterned rule, also one that another key gives for its action before it,
-// whether that denies or allows. File order would cancel the pattern.
-func TestSwitchBelowEarlierPatterns(t *testing.T) {
-	for _, c := range []struct{ obj, resource, want string }{
-		{`{"permission": {"*": {"rm *": "deny"}, "bash": "allow"}}`, "rm x", permission.Deny},
-		{`{"permission": {"shell": {"rm *": "deny"}, "bash": "allow"}}`, "rm x", permission.Deny},
-		{`{"permission": {"*": {"git *": "allow"}, "bash": "ask"}}`, "git x", permission.Allow},
-	} {
-		o, _ := srcEnv(t, "", c.obj)
-		wantEffect(t, loadSet(t, o), "shell", c.resource, c.want)
+// Every small permission object, with and without a permissions rule: the
+// same decisions as from an opencode file, and a switch that is not locked
+// holds after a restart without cancelling a denied pattern.
+func TestSwitchesKeepFileOrderGenerated(t *testing.T) {
+	keys := []string{"*", "bash", "sh*", "read"}
+	values := []string{`"allow"`, `"ask"`, `"deny"`, `{"*":"ask","rm *":"deny"}`, `{"rm *":"deny","*":"allow"}`, `{"git *":"allow"}`}
+	objs := []string{""}
+	var build func(members string, used map[string]bool)
+	build = func(members string, used map[string]bool) {
+		if len(used) == 3 {
+			return
+		}
+		for _, k := range keys {
+			if used[k] {
+				continue
+			}
+			used[k] = true
+			for _, v := range values {
+				next := `"` + k + `":` + v
+				if members != "" {
+					next = members + "," + next
+				}
+				objs = append(objs, next)
+				build(next, used)
+			}
+			delete(used, k)
+		}
+	}
+	build("", map[string]bool{})
+	if len(objs) != 1+4*6+12*36+24*216 {
+		t.Fatalf("%d objects", len(objs))
+	}
+	reqs := []permission.Request{
+		{Action: "shell", Resources: []string{"rm x"}}, {Action: "shell", Resources: []string{"git x"}},
+		{Action: "shell", Resources: []string{"ls"}}, {Action: "read", Resources: []string{"a"}},
+		{Action: "edit", Resources: []string{"a"}},
+	}
+	spring := func(obj []byte) permission.Set {
+		r := ruleReader{file: "springcode.jsonc", spring: true, switches: true}
+		if err := r.read(obj); err != nil {
+			t.Fatal(err)
+		}
+		set := permission.Set{Switches: map[string]permission.Rule{}}
+		set.Locked = r.takeSwitches(set.Switches)
+		set.Global = r.rules
+		return set
+	}
+	effect := func(rules permission.Rules, resource string) string {
+		return rules.Decide(permission.Request{Action: "shell", Resources: []string{resource}}).Effect
+	}
+	failed := 0
+	fail := func(format string, args ...any) {
+		t.Helper()
+		if failed++; failed > 20 {
+			t.FailNow()
+		}
+		t.Errorf(format, args...)
+	}
+	for _, members := range objs {
+		for _, list := range []string{
+			``,
+			`{"action":"shell","resource":"*","effect":"deny"}`,
+			`{"action":"*","resource":"**","effect":"ask"}`,
+			`{"action":"shell","resource":"rm *","effect":"deny"}`,
+		} {
+			obj := []byte(`{"permission":{` + members + `},"permissions":[` + list + `]}`)
+			global, err := RulesFrom("opencode.jsonc", obj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			set := spring(obj)
+			oc, sp := permission.NewRules(nil, permission.Set{Global: global}, nil), permission.NewRules(nil, set, nil)
+			for _, q := range reqs {
+				if a, b := oc.Decide(q).Effect, sp.Decide(q).Effect; a != b {
+					fail("%s %s %v: opencode %s, springcode %s", obj, q.Action, q.Resources, a, b)
+				}
+			}
+			if _, locked := set.Locked["shell"]; locked {
+				continue
+			}
+			row, _ := sp.Switch("shell")
+			for _, next := range []string{permission.Allow, permission.Ask} {
+				v, err := hujson.Parse(obj)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := SetSwitch(&v, "shell", next); err != nil {
+					t.Fatal(err)
+				}
+				saved := permission.NewRules(nil, spring(v.Pack()), nil)
+				if got := effect(saved, "ls"); got != next {
+					fail("%s set to %s: after a restart %s", obj, next, got)
+				}
+				if row != permission.Deny && effect(sp, "rm x") == permission.Deny && effect(saved, "rm x") != permission.Deny {
+					fail("%s set to %s: rm is no longer denied", obj, next)
+				}
+			}
+		}
 	}
 }
 
-// An action is locked when a rule after the place SetSwitch writes decides
-// it all the same.
+// An earlier pattern from another key keeps an action from having a switch,
+// which would be below it.
+func TestNoSwitchAfterPatterns(t *testing.T) {
+	for _, obj := range []string{
+		`{"permission": {"*": {"rm *": "deny"}, "bash": "allow"}}`,
+		`{"permission": {"sh*": {"rm *": "deny"}, "bash": {"*": "allow", "git *": "ask"}}}`,
+		`{"permission": {"shell": {"rm *": "deny"}, "bash": "allow"}}`,
+	} {
+		o, _ := srcEnv(t, "", obj)
+		set := loadSet(t, o)
+		wantEffect(t, set, "shell", "rm x", permission.Allow) // in file order
+		if len(set.Switches) != 0 || set.Locked["shell"].Source != o.SpringGlobal {
+			t.Errorf("%s: %+v", obj, set)
+		}
+	}
+	// Later patterns and other actions' leave the switch.
+	for _, obj := range []string{
+		`{"permission": {"bash": "allow", "*": {"rm *": "deny"}}}`,
+		`{"permission": {"edit": {"rm *": "deny"}, "bash": "allow"}}`,
+	} {
+		o, _ := srcEnv(t, "", obj)
+		set := loadSet(t, o)
+		if _, locked := set.Locked["shell"]; locked || set.Switches["shell"].Effect != permission.Allow {
+			t.Errorf("%s: %+v", obj, set)
+		}
+	}
+}
+
+// An action is locked when a rule of the file keeps SetSwitch from setting
+// it, or an earlier pattern would be cancelled.
 func TestLocked(t *testing.T) {
 	for _, c := range []struct {
 		obj, action string
@@ -412,31 +532,34 @@ func TestLocked(t *testing.T) {
 		{`{"permission": {"bash": {"*": "allow", "**": "deny"}}}`, "shell", true},
 		{`{"permission": {"bash": {"**": "deny"}}}`, "shell", true},
 		{`{"permission": {"bash": "deny", "*": "ask", "shell": "allow"}}`, "shell", true},
-		{`{"permission": {"gh_search": "allow", "gh_*": "deny"}}`, "gh_search", true},
 		{`{"permissions": [{"action": "*", "resource": "*", "effect": "ask"}]}`, "shell", true},
+		{`{"permission": {"*": {"rm *": "deny"}}}`, "shell", true},
+		{`{"permission": {"bash": "ask", "*": {"rm *": "deny"}}}`, "edit", true},
+		{`{"permission": {"shell": {"rm *": "deny"}}}`, "shell", true},
+		{`{"permission": {"write": {"src/*": "deny"}, "edit": "ask"}}`, "edit", true},
+		{`{"permission": {"bash": "ask", "*": {"rm *": "deny"}}}`, "shell", false},
+		{`{"permission": {"bash": {"rm *": "deny"}}}`, "shell", false},
+		{`{"permission": {"gh_*": {"rm *": "deny"}}}`, "shell", false},
 		{`{"permission": {"bash": "deny"}}`, "shell", false},
 		{`{"permission": {"*": "deny", "bash": "allow"}}`, "shell", false},
 		{`{"permission": {"*": "deny"}}`, "shell", false},
 		{`{"permission": {"shell": "allow", "*": "deny"}}`, "shell", false}, // rewritten as bash, at the end
 		{`{"permission": {"bash": "ask", "shell": "deny"}}`, "shell", false},
 		{`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`, "shell", false},
-		{`{"permission": {"bash": "allow", "*": {"rm *": "deny"}}}`, "shell", false},
 		{`{"permission": {"bash": "allow", "edit": "deny"}}`, "shell", false},
 	} {
 		o, _ := srcEnv(t, "", c.obj)
-		got := false
-		for _, l := range loadSet(t, o).Locked {
-			got = got || permission.Match(c.action, l.Action, false)
-		}
-		if got != c.want {
+		if _, got := loadSet(t, o).Locked[c.action]; got != c.want {
 			t.Errorf("%s: locked %v", c.obj, got)
 		}
-		// Exactly when SetSwitch would not hold after a restart.
+		if c.want {
+			continue
+		}
 		for _, effect := range []string{permission.Allow, permission.Ask, permission.Deny} {
 			if err := SaveSpring(o.SpringGlobal, func(v *hujson.Value) error { return SetSwitch(v, c.action, effect) }); err != nil {
 				t.Fatal(err)
 			}
-			if got := decided(loadSet(t, o), c.action, "ls"); !c.want && got != effect {
+			if got := decided(loadSet(t, o), c.action, "ls"); got != effect {
 				t.Errorf("%s: set to %s, then %s", c.obj, effect, got)
 			}
 		}

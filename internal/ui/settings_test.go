@@ -550,7 +550,7 @@ func TestConfigOpensMCP(t *testing.T) {
 
 // A row that the global springcode file decides after the switch's place is
 // locked, whether or not the file has a value for it.
-func TestConfigRowLockedByList(t *testing.T) {
+func TestConfigRowLocked(t *testing.T) {
 	for _, c := range []struct {
 		file, effect string
 		locked       bool
@@ -561,7 +561,10 @@ func TestConfigRowLockedByList(t *testing.T) {
 		{`{"permission": {"bash": "deny", "*": "allow"}}`, "allow", true},
 		{`{"permission": {"bash": {"*": "allow", "**": "deny"}}}`, "deny", true},
 		{`{"permission": {"bash": "deny"}, "permissions": [{"action": "shell", "resource": "rm *", "effect": "deny"}]}`, "deny", false},
+		{`{"permission": {"*": {"rm *": "deny"}, "bash": "ask"}}`, "ask", true},
+		{`{"permission": {"*": {"rm *": "deny"}}}`, "allow", true},
 		{`{"permission": {"shell": "allow", "*": "deny"}}`, "deny", false},
+		{`{"permission": {"bash": "ask", "*": {"rm *": "deny"}}}`, "ask", false},
 	} {
 		path := springFile(t, c.file)
 		a, ag := configApp(t)
@@ -572,8 +575,14 @@ func TestConfigRowLockedByList(t *testing.T) {
 		a.deps.Config.Permissions = cfg.Permissions
 		ag.Rules = permission.NewRules(nil, cfg.Permissions, nil)
 		a.openConfig()
-		if got := strings.Contains(plain(a.View()), c.effect+" (set by springcode.jsonc)"); got != c.locked {
-			t.Errorf("%s: shown as locked: %v", c.file, got)
+		want := c.effect
+		if c.locked {
+			want += " (set by springcode.jsonc)"
+		}
+		for _, r := range a.configRows() {
+			if r.label == "Approve shell" && r.value != want {
+				t.Errorf("%s: row %q, want %q", c.file, r.value, want)
+			}
 		}
 		selectConfig(t, a, "Approve shell")
 		a.Update(kp("enter"))

@@ -408,7 +408,7 @@ func (a *app) configRows() []cfgRow {
 		cfgRow{"Sidebar min width", fmt.Sprint(a.deps.Spring.SidebarMinWidth), (*app).cycleMinWidth},
 		cfgRow{"Bottom bar", bar, (*app).toggleBar},
 	)
-	for _, action := range []string{"edit", "shell"} {
+	for _, action := range config.SwitchActions {
 		value, file := a.rule(action)
 		if file != "" {
 			value += " (set by " + file + ")"
@@ -600,13 +600,11 @@ func (a *app) rule(action string) (effect, file string) {
 			return effect, filepath.Base(source)
 		}
 	}
-	for _, r := range set.Locked {
-		if permission.Match(action, r.Action, false) {
-			if source == "" {
-				source = r.Source
-			}
-			return effect, filepath.Base(source)
+	if r, ok := set.Locked[action]; ok {
+		if source == "" {
+			source = r.Source
 		}
+		return effect, filepath.Base(source)
 	}
 	return effect, ""
 }
