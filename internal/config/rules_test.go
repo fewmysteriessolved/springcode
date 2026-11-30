@@ -390,42 +390,37 @@ func TestSwitchesKeepFileOrder(t *testing.T) {
 	}
 }
 
-// Every small permission object, with and without a permissions rule: the
-// same decisions as from an opencode file, and a switch that is not locked
-// holds after a restart without cancelling a denied pattern.
+// looser reports whether effect a is looser than both b and c.
+func looser(a, b, c string) bool { return stricter(b, a) && stricter(c, a) }
+
+// Small permission objects, with and without a permissions rule: the same
+// decisions as from an opencode file, and an unlocked row's change is safe:
+// in the session and after a restart its action has the new effect, nothing
+// is looser than it was and than the new effect, and no other action changes.
 func TestSwitchesKeepFileOrderGenerated(t *testing.T) {
-	keys := []string{"*", "bash", "sh*", "read"}
-	values := []string{`"allow"`, `"ask"`, `"deny"`, `{"*":"ask","rm *":"deny"}`, `{"rm *":"deny","*":"allow"}`, `{"git *":"allow"}`}
-	objs := []string{""}
-	var build func(members string, used map[string]bool)
-	build = func(members string, used map[string]bool) {
-		if len(used) == 3 {
-			return
-		}
-		for _, k := range keys {
-			if used[k] {
-				continue
-			}
-			used[k] = true
-			for _, v := range values {
-				next := `"` + k + `":` + v
-				if members != "" {
-					next = members + "," + next
-				}
-				objs = append(objs, next)
-				build(next, used)
-			}
-			delete(used, k)
+	values := []string{`"allow"`, `"ask"`, `"deny"`, `{"*":"ask","rm *":"deny"}`, `{"rm *":"deny","*":"allow"}`, `{"git *":"allow"}`,
+		`{"git *":"allow","*":"deny"}`, `{"git *":"allow","*":"ask"}`}
+	lists := []string{
+		``,
+		`{"action":"shell","resource":"*","effect":"deny"}`,
+		`{"action":"*","resource":"**","effect":"ask"}`,
+		`{"action":"shell","resource":"rm *","effect":"deny"}`,
+	}
+	var reqs []permission.Request
+	for _, action := range []string{"shell", "read", "edit"} {
+		for _, res := range []string{"rm x", "git x", "ls", "a"} {
+			reqs = append(reqs, permission.Request{Action: action, Resources: []string{res}})
 		}
 	}
-	build("", map[string]bool{})
-	if len(objs) != 1+4*6+12*36+24*216 {
-		t.Fatalf("%d objects", len(objs))
-	}
-	reqs := []permission.Request{
-		{Action: "shell", Resources: []string{"rm x"}}, {Action: "shell", Resources: []string{"git x"}},
-		{Action: "shell", Resources: []string{"ls"}}, {Action: "read", Resources: []string{"a"}},
-		{Action: "edit", Resources: []string{"a"}},
+	decide := func(set permission.Set, action, effect string) (out []string) {
+		rules := permission.NewRules(nil, set, nil)
+		if action != "" {
+			rules.SetSwitch(action, effect)
+		}
+		for _, q := range reqs {
+			out = append(out, rules.Decide(q).Effect)
+		}
+		return out
 	}
 	spring := func(obj []byte) permission.Set {
 		r := ruleReader{file: "springcode.jsonc", spring: true, switches: true}
@@ -433,14 +428,11 @@ func TestSwitchesKeepFileOrderGenerated(t *testing.T) {
 			t.Fatal(err)
 		}
 		set := permission.Set{Switches: map[string]permission.Rule{}}
-		set.Locked = r.takeSwitches(set.Switches)
+		set.Locked = r.takeSwitches(set.Switches, nil)
 		set.Global = r.rules
 		return set
 	}
-	effect := func(rules permission.Rules, resource string) string {
-		return rules.Decide(permission.Request{Action: "shell", Resources: []string{resource}}).Effect
-	}
-	failed := 0
+	failed, toggled := 0, 0
 	fail := func(format string, args ...any) {
 		t.Helper()
 		if failed++; failed > 20 {
@@ -448,43 +440,126 @@ func TestSwitchesKeepFileOrderGenerated(t *testing.T) {
 		}
 		t.Errorf(format, args...)
 	}
-	for _, members := range objs {
-		for _, list := range []string{
-			``,
-			`{"action":"shell","resource":"*","effect":"deny"}`,
-			`{"action":"*","resource":"**","effect":"ask"}`,
-			`{"action":"shell","resource":"rm *","effect":"deny"}`,
-		} {
-			obj := []byte(`{"permission":{` + members + `},"permissions":[` + list + `]}`)
-			global, err := RulesFrom("opencode.jsonc", obj)
-			if err != nil {
-				t.Fatal(err)
-			}
-			set := spring(obj)
-			oc, sp := permission.NewRules(nil, permission.Set{Global: global}, nil), permission.NewRules(nil, set, nil)
-			for _, q := range reqs {
-				if a, b := oc.Decide(q).Effect, sp.Decide(q).Effect; a != b {
-					fail("%s %s %v: opencode %s, springcode %s", obj, q.Action, q.Resources, a, b)
+	check := func(members, list string, strings map[string]bool, actions []string) {
+		obj := []byte(`{"permission":{` + members + `},"permissions":[` + list + `]}`)
+		global, err := RulesFrom("opencode.jsonc", obj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		set := spring(obj)
+		before := decide(set, "", "")
+		// Two strings for one action: the stricter, in springcode files only.
+		if !(strings["bash"] && strings["shell"]) && !(strings["edit"] && strings["write"]) {
+			for i, e := range decide(permission.Set{Global: global}, "", "") {
+				if e != before[i] {
+					fail("%s %s %v: opencode %s, springcode %s", obj, reqs[i].Action, reqs[i].Resources, e, before[i])
 				}
 			}
-			if _, locked := set.Locked["shell"]; locked {
+		}
+		for _, action := range actions {
+			if _, locked := set.Locked[action]; locked {
 				continue
 			}
-			row, _ := sp.Switch("shell")
-			for _, next := range []string{permission.Allow, permission.Ask} {
+			for _, effect := range []string{permission.Allow, permission.Ask, permission.Deny} {
+				toggled++
 				v, err := hujson.Parse(obj)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := SetSwitch(&v, "shell", next); err != nil {
+				if err := SetSwitch(&v, action, effect); err != nil {
 					t.Fatal(err)
 				}
-				saved := permission.NewRules(nil, spring(v.Pack()), nil)
-				if got := effect(saved, "ls"); got != next {
-					fail("%s set to %s: after a restart %s", obj, next, got)
+				for when, after := range map[string][]string{
+					"in the session":  decide(set, action, effect),
+					"after a restart": decide(spring(v.Pack()), "", ""),
+				} {
+					for i, q := range reqs {
+						if q.Action != action && after[i] != before[i] || looser(after[i], before[i], effect) ||
+							q.Action == action && q.Resources[0] == "ls" && after[i] != effect {
+							fail("%s, %s set to %s, %s: %s %v was %s, is %s", obj, action, effect, when, q.Action, q.Resources, before[i], after[i])
+						}
+					}
 				}
-				if row != permission.Deny && effect(sp, "rm x") == permission.Deny && effect(saved, "rm x") != permission.Deny {
-					fail("%s set to %s: rm is no longer denied", obj, next)
+			}
+		}
+	}
+	// All ordered choices of n keys.
+	var build func(keys []string, n int, members string, strs map[string]bool, leaf func(string, map[string]bool))
+	build = func(keys []string, n int, members string, strs map[string]bool, leaf func(string, map[string]bool)) {
+		if len(strs) == n {
+			leaf(members, strs)
+			return
+		}
+		for _, k := range keys {
+			if _, used := strs[k]; used {
+				continue
+			}
+			for _, v := range values {
+				next := `"` + k + `":` + v
+				if members != "" {
+					next = members + "," + next
+				}
+				strs[k] = v[0] == '"'
+				build(keys, n, next, strs, leaf)
+			}
+			delete(strs, k)
+		}
+	}
+	for n := 0; n <= 2; n++ {
+		build([]string{"*", "bash", "shell", "sh*", "read", "edit", "write"}, n, "", map[string]bool{}, func(m string, strs map[string]bool) {
+			for _, list := range lists {
+				check(m, list, strs, SwitchActions)
+			}
+		})
+	}
+	for _, c := range []struct{ keys, actions []string }{
+		{[]string{"*", "bash", "shell", "sh*"}, []string{"shell"}},
+		{[]string{"*", "edit", "write"}, []string{"edit"}},
+	} {
+		i := 0
+		build(c.keys, 3, "", map[string]bool{}, func(m string, strs map[string]bool) {
+			i++
+			check(m, lists[i%2*3], strs, c.actions) // without, or with the patterned rule
+		})
+	}
+	if toggled < 10000 {
+		t.Errorf("only %d changes checked", toggled)
+	}
+}
+
+// A deny of the springcode file that the row would replace holds back the
+// patterned allows of the opencode file, so the row is locked.
+func TestLockedByEarlierFile(t *testing.T) {
+	for _, c := range []struct {
+		oc, sp string
+		want   bool
+	}{
+		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"permission": {"bash": "deny"}}`, true},
+		{`{"permission": {"bash": {"*": "ask", "git *": "allow"}}}`, `{"permission": {"shell": {"*": "deny"}}}`, true},
+		{`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`, `{"permission": {"bash": "deny"}}`, false},
+		{`{"permission": {"bash": {"git *": "deny"}}}`, `{"permission": {"bash": "deny"}}`, false},
+		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"permission": {"bash": "ask"}}`, false},
+		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"permission": {"*": "ask", "bash": "deny"}}`, false},
+		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"tools": {"bash": false}}`, false},
+		{`{"permission": {"bash": {"git *": "allow"}}}`, `{"tools": {"bash": false}, "permission": {"bash": "deny"}}`, false},
+		{`{"permission": {"edit": {"git *": "allow"}}}`, `{"permission": {"bash": "deny"}}`, false},
+	} {
+		for _, effect := range []string{permission.Allow, permission.Ask, permission.Deny} {
+			o, _ := srcEnv(t, c.oc, c.sp)
+			set := loadSet(t, o)
+			if _, got := set.Locked["shell"]; got != c.want {
+				t.Errorf("%s then %s: locked %v", c.oc, c.sp, got)
+			}
+			if c.want {
+				continue
+			}
+			if err := SaveSpring(o.SpringGlobal, func(v *hujson.Value) error { return SetSwitch(v, "shell", effect) }); err != nil {
+				t.Fatal(err)
+			}
+			saved := loadSet(t, o)
+			for _, res := range []string{"git x", "ls"} {
+				if before, after := decided(set, "shell", res), decided(saved, "shell", res); looser(after, before, effect) {
+					t.Errorf("%s then %s: %q was %s, set to %s, is %s", c.oc, c.sp, res, before, effect, after)
 				}
 			}
 		}
@@ -537,6 +612,12 @@ func TestLocked(t *testing.T) {
 		{`{"permission": {"bash": "ask", "*": {"rm *": "deny"}}}`, "edit", true},
 		{`{"permission": {"shell": {"rm *": "deny"}}}`, "shell", true},
 		{`{"permission": {"write": {"src/*": "deny"}, "edit": "ask"}}`, "edit", true},
+		{`{"permission": {"bash": {"git *": "allow", "*": "deny"}}}`, "shell", true},
+		{`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`, "shell", true},
+		{`{"permission": {"bash": {"git *": "allow"}, "shell": "ask"}}`, "shell", true},
+		{`{"permission": {"bash": {"git *": "allow"}, "shell": "deny"}}`, "shell", true},
+		{`{"permission": {"bash": {"git *": "allow"}, "shell": {"*": "deny"}}}`, "shell", true},
+		{`{"permission": {"edit": {"a": "allow"}, "write": "deny"}}`, "edit", true},
 		{`{"permission": {"bash": "ask", "*": {"rm *": "deny"}}}`, "shell", false},
 		{`{"permission": {"bash": {"rm *": "deny"}}}`, "shell", false},
 		{`{"permission": {"gh_*": {"rm *": "deny"}}}`, "shell", false},
@@ -545,7 +626,7 @@ func TestLocked(t *testing.T) {
 		{`{"permission": {"*": "deny"}}`, "shell", false},
 		{`{"permission": {"shell": "allow", "*": "deny"}}`, "shell", false}, // rewritten as bash, at the end
 		{`{"permission": {"bash": "ask", "shell": "deny"}}`, "shell", false},
-		{`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`, "shell", false},
+		{`{"permission": {"bash": {"*": "ask", "git *": "allow"}}}`, "shell", false},
 		{`{"permission": {"bash": "allow", "edit": "deny"}}`, "shell", false},
 	} {
 		o, _ := srcEnv(t, "", c.obj)

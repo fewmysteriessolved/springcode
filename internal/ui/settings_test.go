@@ -561,12 +561,22 @@ func TestConfigRowLocked(t *testing.T) {
 		{`{"permission": {"bash": "deny", "*": "allow"}}`, "allow", true},
 		{`{"permission": {"bash": {"*": "allow", "**": "deny"}}}`, "deny", true},
 		{`{"permission": {"bash": "deny"}, "permissions": [{"action": "shell", "resource": "rm *", "effect": "deny"}]}`, "deny", false},
+		{`{"permission": {"bash": {"git *": "allow", "*": "deny"}}}`, "deny", true},
+		{`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`, "ask", true},
+		{`{"permission": {"bash": {"git *": "allow"}, "shell": "ask"}}`, "ask", true},
+		{`{"permission": {"bash": {"git *": "allow"}, "shell": "deny"}}`, "deny", true},
+		{`{"permission": {"edit": {"a": "allow"}, "write": "deny"}}`, "deny", true},
+		{`{"permission": {"bash": {"*": "ask", "git *": "allow"}}}`, "ask", false},
 		{`{"permission": {"*": {"rm *": "deny"}, "bash": "ask"}}`, "ask", true},
 		{`{"permission": {"*": {"rm *": "deny"}}}`, "allow", true},
 		{`{"permission": {"shell": "allow", "*": "deny"}}`, "deny", false},
 		{`{"permission": {"bash": "ask", "*": {"rm *": "deny"}}}`, "ask", false},
 	} {
 		path := springFile(t, c.file)
+		action := "shell"
+		if strings.Contains(c.file, `"edit"`) {
+			action = "edit"
+		}
 		a, ag := configApp(t)
 		cfg, _, err := config.LoadAll(config.LoadOptions{SpringGlobal: path, ProjectDir: t.TempDir()})
 		if err != nil {
@@ -580,11 +590,11 @@ func TestConfigRowLocked(t *testing.T) {
 			want += " (set by springcode.jsonc)"
 		}
 		for _, r := range a.configRows() {
-			if r.label == "Approve shell" && r.value != want {
+			if r.label == "Approve "+action && r.value != want {
 				t.Errorf("%s: row %q, want %q", c.file, r.value, want)
 			}
 		}
-		selectConfig(t, a, "Approve shell")
+		selectConfig(t, a, "Approve "+action)
 		a.Update(kp("enter"))
 		b, _ := os.ReadFile(path)
 		if got := a.cfgv.msg == "set by springcode.jsonc; not changed"; got != c.locked {
@@ -593,12 +603,12 @@ func TestConfigRowLocked(t *testing.T) {
 		if same := string(b) == c.file; same != c.locked {
 			t.Errorf("%s: file is now %s", c.file, b)
 		}
-		if e := decide(ag.Rules, "shell", "ls"); (e == c.effect) != c.locked {
-			t.Errorf("%s: shell = %s", c.file, e)
+		if e := decide(ag.Rules, action, "ls"); (e == c.effect) != c.locked {
+			t.Errorf("%s: %s = %s", c.file, action, e)
 		}
 		// Rules on top, as a primary agent's, do not unlock the row.
-		ag.Rules = ag.Rules.With([]permission.Rule{{Action: "shell", Resource: "*", Effect: permission.Ask}})
-		if _, file := a.rule("shell"); (file == "springcode.jsonc") != c.locked {
+		ag.Rules = ag.Rules.With([]permission.Rule{{Action: action, Resource: "*", Effect: permission.Ask}})
+		if _, file := a.rule(action); (file == "springcode.jsonc") != c.locked {
 			t.Errorf("%s: under an agent: %q", c.file, file)
 		}
 	}

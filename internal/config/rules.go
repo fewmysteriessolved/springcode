@@ -50,7 +50,7 @@ func loadRules(paths, oc, sp []string) (permission.Set, error) {
 			return set, err
 		}
 		if r.switches {
-			set.Locked = r.takeSwitches(set.Switches)
+			set.Locked = r.takeSwitches(set.Switches, set.Global)
 		}
 		if global {
 			set.Global = append(set.Global, r.rules...)
@@ -71,10 +71,10 @@ type ruleReader struct {
 	rules    []permission.Rule
 	// What takeSwitches needs of the rules read under permission: which are
 	// an action's string or the first entry of its map, where the members
-	// SetSwitch would write start, and where the rules end.
-	firsts []int
-	places []place
-	end    int
+	// SetSwitch would write start, and where the rules start and end.
+	firsts    []int
+	places    []place
+	from, end int
 }
 
 // place is where an action's switch goes: before rules[at].
@@ -103,6 +103,9 @@ func (r *ruleReader) read(obj []byte) error {
 		key  string
 		read func(*hujson.Value) error
 	}{{"tools", r.tools}, {"permission", r.permission}, {"permissions", r.permissions}} {
+		if part.key == "permission" {
+			r.from = len(r.rules)
+		}
 		// A key given twice counts twice: no deny is dropped.
 		for i := range top.Members {
 			m := &top.Members[i]
@@ -269,11 +272,11 @@ func (r *ruleReader) permissions(v *hujson.Value) error {
 // ask for one action as a whole, when nothing later in the file says
 // otherwise and no earlier pattern is for the action: there a switch, which
 // is below every pattern, decides as the rule would. All others stay in file
-// order. It returns Set.Locked.
-func (r *ruleReader) takeSwitches(switches map[string]permission.Rule) map[string]permission.Rule {
+// order. It returns Set.Locked; earlier are the rules of the files before.
+func (r *ruleReader) takeSwitches(switches map[string]permission.Rule, earlier []permission.Rule) map[string]permission.Rule {
 	var locked map[string]permission.Rule
 	for _, action := range SwitchActions {
-		if rule, ok := r.lock(action); ok {
+		if rule, ok := r.lock(action, earlier); ok {
 			if locked == nil {
 				locked = map[string]permission.Rule{}
 			}
@@ -295,8 +298,10 @@ func (r *ruleReader) takeSwitches(switches map[string]permission.Rule) map[strin
 	return locked
 }
 
-// lock finds the rule that keeps action from having a switch.
-func (r *ruleReader) lock(action string) (permission.Rule, bool) {
+// lock finds the rule that keeps action from having a switch: one that would
+// beat what SetSwitch writes, or a pattern that SetSwitch would cancel, or
+// bring back by replacing the "*" that overrides it.
+func (r *ruleReader) lock(action string, earlier []permission.Rule) (permission.Rule, bool) {
 	at := r.end // where SetSwitch writes
 	for _, p := range r.places {
 		if p.action == action {
@@ -304,16 +309,37 @@ func (r *ruleReader) lock(action string) (permission.Rule, bool) {
 			break
 		}
 	}
-	for _, l := range r.rules[:at] {
-		if pattern(l, action) {
-			return l, true // what SetSwitch writes would cancel it
+	var patterned, denied *permission.Rule // the first pattern, an own "*" that denies
+	based := false                         // another rule for all resources
+	for i, l := range r.rules {
+		own := i >= r.from && i < r.end && l.Action == action && l.Resource == "*" // SetSwitch replaces it
+		switch {
+		case own && patterned != nil:
+			return *patterned, true
+		case own && l.Effect == permission.Deny:
+			denied = &l
+		case own:
+		case covers(l, action):
+			if i >= at {
+				return l, true
+			}
+			based = true
+		case pattern(l, action):
+			if i < at {
+				return l, true
+			}
+			if patterned == nil {
+				patterned = &l
+			}
 		}
 	}
-	for i, l := range r.rules[at:] {
-		// SetSwitch replaces the action's own "*".
-		own := at+i < r.end && l.Action == action && l.Resource == "*"
-		if covers(l, action) && !own {
-			return l, true
+	if denied == nil || based {
+		return permission.Rule{}, false
+	}
+	// Without the deny, the allows of the files before would count again.
+	for i := len(earlier) - 1; i >= 0 && !covers(earlier[i], action); i-- {
+		if pattern(earlier[i], action) && earlier[i].Effect == permission.Allow {
+			return *denied, true
 		}
 	}
 	return permission.Rule{}, false
