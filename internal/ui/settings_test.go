@@ -830,3 +830,47 @@ func TestConfigSkillsSourceCycles(t *testing.T) {
 		t.Fatalf("third press: skills.source = %v", v)
 	}
 }
+
+// Saving a skills setting keeps the folders of a list of skills.
+func TestSkillsListSurvivesSave(t *testing.T) {
+	for _, list := range []string{
+		`["my/a", "~/b", "https://x.example/s", "{env:SKDIR}/c", ""]`,
+		"[\n    // first\n    \"my/a\", // own\n    /* second */ \"~/b\",\n    \"https://x.example/s\", \"{env:SKDIR}/c\",\n    // last\n  ]",
+		`[]`,
+	} {
+		for name, save := range map[string]func(*app) string{
+			"source":   func(a *app) string { a.cfgv = &configView{}; a.cycleSkillsSource(); return a.cfgv.msg },
+			"disabled": func(a *app) string { a.skv = &skillsView{}; a.toggleSkill("x"); return a.skv.msg },
+		} {
+			t.Setenv("SKDIR", "/sk")
+			t.Setenv("HOME", "/home/me")
+			path := springFile(t, "{\n  // skills\n  \"skills\": "+list+", // after\n  \"model\": \"a/b\"\n}\n")
+			oc := filepath.Join(t.TempDir(), "opencode.json")
+			if err := os.WriteFile(oc, []byte(`{"skills": {"paths": ["other"]}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opts := config.LoadOptions{OpencodeGlobal: oc, SpringGlobal: path, ProjectDir: t.TempDir()}
+			_, before, err := config.LoadAll(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, _ := configApp(t)
+			if msg := save(a); msg != "" {
+				t.Errorf("%s: %s", name, msg)
+			}
+			_, after, err := config.LoadAll(opts)
+			b, _ := os.ReadFile(path)
+			if err != nil || !reflect.DeepEqual(after.SkillPaths, before.SkillPaths) {
+				t.Errorf("%s: paths %q, want %q, %v\n%s", name, after.SkillPaths, before.SkillPaths, err, b)
+			}
+			if name == "source" && after.SkillsSource != config.SourceOpencode || name == "disabled" && !reflect.DeepEqual(after.SkillsDisabled, []string{"x"}) {
+				t.Errorf("%s: %+v", name, after)
+			}
+			for _, c := range []string{"// skills", "// after", "// first", "// own", "/* second */", "// last"} {
+				if (strings.Contains(list, c) || c == "// skills" || c == "// after") && !strings.Contains(string(b), c) {
+					t.Errorf("%s: %s is missing:\n%s", name, c, b)
+				}
+			}
+		}
+	}
+}

@@ -234,8 +234,8 @@ func parseModel(v any) (m modelValue, why string) {
 	return m, notAn("a string or an object", v)
 }
 
-// takeSkills moves a list of skills from d.tree to d.skills and makes the
-// paths of either form absolute.
+// takeSkills reads the skill folders into d.skills: a list of them and
+// skills.paths mean the same.
 func (d *doc) takeSkills() {
 	switch t := d.tree["skills"].(type) {
 	case nil:
@@ -247,7 +247,7 @@ func (d *doc) takeSkills() {
 		d.skills = d.skillPaths(t, "skills")
 	case map[string]any:
 		if ps, ok := t["paths"].([]any); ok {
-			t["paths"] = d.skillPaths(ps, "skills.paths")
+			d.skills = d.skillPaths(ps, "skills.paths")
 		}
 		if s, ok := t["source"].(string); ok && !validSource(s) {
 			d.skip(t, "must be both, opencode or springcode", "skills", "source")
@@ -258,7 +258,7 @@ func (d *doc) takeSkills() {
 }
 
 // skillPaths are the strings of list, the value of key, as absolute paths.
-// A list of skills may have URLs in it, which are skipped.
+// URLs are skipped.
 func (d *doc) skillPaths(list []any, key string) []string {
 	out := []string{}
 	for i, v := range list {
@@ -267,7 +267,7 @@ func (d *doc) skillPaths(list []any, key string) []string {
 			d.note("skipped %s[%d]: %s", key, i, notAn("a string", v))
 			continue
 		}
-		if s := strings.ToLower(p); key == "skills" && (strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")) {
+		if s := strings.ToLower(p); strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") {
 			d.note("skipped %s[%d]: URLs are not supported", key, i)
 			continue
 		}
@@ -284,13 +284,43 @@ func (d *doc) skillPaths(list []any, key string) []string {
 
 func sortedKeys(m map[string]any) []string { return slices.Sorted(maps.Keys(m)) }
 
-// decode is v, from a JSON tree, as the type of into.
+// decode is v, from a JSON tree, as the type of into. Keys must match
+// exactly.
 func decode(v, into any) error {
-	b, err := json.Marshal(v)
+	b, err := json.Marshal(exact(v, reflect.TypeOf(into)))
 	if err != nil {
 		return err
 	}
 	return json.Unmarshal(b, into)
+}
+
+// exact is v without the keys that encoding/json would take for a field of t
+// though their case differs.
+func exact(v any, t reflect.Type) any {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	m, ok := v.(map[string]any)
+	if !ok {
+		return v
+	}
+	out := map[string]any{}
+	switch t.Kind() {
+	case reflect.Struct:
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if x, ok := m[f.Tag.Get("json")]; ok {
+				out[f.Tag.Get("json")] = exact(x, f.Type)
+			}
+		}
+	case reflect.Map:
+		for k, x := range m {
+			out[k] = exact(x, t.Elem())
+		}
+	default:
+		return v
+	}
+	return out
 }
 
 // reason says what is wrong with the type of a value, never the value.

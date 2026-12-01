@@ -68,11 +68,14 @@ func TestSkillsArray(t *testing.T) {
 		oc+": skipped skills[4]: must be a string, not a number",
 		oc+": skipped skills[5]: URLs are not supported")
 
-	// The object form: the last file's paths count, as before.
-	o, d = srcEnv(t, `{"skills": {"paths": ["one"]}}`, `{"skills": {"paths": ["two"]}}`)
-	if _, sp = load(t, o); !reflect.DeepEqual(sp.SkillPaths, []string{filepath.Join(d, "two")}) {
+	// The object form means the same: paths add up and URLs are skipped.
+	o, d = srcEnv(t, `{"skills": {"paths": ["one", "https://x.example/tok", 4]}}`, `{"skills": {"paths": ["two"]}}`)
+	cfg, sp = load(t, o)
+	if !reflect.DeepEqual(sp.SkillPaths, []string{filepath.Join(d, "one"), filepath.Join(d, "two")}) {
 		t.Errorf("paths = %q", sp.SkillPaths)
 	}
+	wantNotes(t, cfg.Notes, o.OpencodeGlobal+": skipped skills.paths[1]: URLs are not supported",
+		o.OpencodeGlobal+": skipped skills.paths[2]: must be a string, not a number")
 }
 
 // Spec case 5: the object form used to stop startup.
@@ -592,5 +595,100 @@ func TestParentAgentBlocks(t *testing.T) {
 	want := []map[string]json.RawMessage{{"x": json.RawMessage(`{"description":"far"}`)}, {"x": json.RawMessage(`{"description":"near"}`)}}
 	if !reflect.DeepEqual(cfg.AgentBlocks, want) {
 		t.Errorf("%s", cfg.AgentBlocks)
+	}
+}
+
+// A global file counts again where it is found as another kind of file, or
+// for other keys: no rule is lost.
+func TestGlobalOfAnotherClass(t *testing.T) {
+	link := func(target string) string {
+		t.Helper()
+		l := filepath.Join(t.TempDir(), "global.jsonc")
+		if err := os.Symlink(target, l); err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	for _, src := range []string{SourceOpencode, SourceBoth} {
+		o, _ := srcEnv(t, "", "")
+		o.Source = src
+		oc := filepath.Join(o.ProjectDir, "opencode.json")
+		writeFile(t, oc, `{"permission": {"bash": "deny"}, "mcp": {"m": {"command": ["x"]}, "bad": 1}}`)
+		for _, global := range []string{oc, link(oc)} {
+			o.SpringGlobal = global
+			cfg, _ := load(t, o)
+			wantEffect(t, cfg.Permissions, "shell", "ls", permission.Deny)
+			if m := cfg.MCP["m"]; len(m.Command) != 1 || !m.FromOpencode {
+				t.Errorf("%s, %s: %+v", src, global, cfg.MCP)
+			}
+		}
+	}
+	for _, src := range []string{SourceBoth, SourceOpencode, SourceSpringcode} {
+		o, _ := srcEnv(t, "", "")
+		o.Source = src
+		sp := filepath.Join(o.ProjectDir, "springcode.json")
+		writeFile(t, sp, `{"approval": "manual"}`)
+		for _, global := range []string{sp, link(sp)} {
+			o.OpencodeGlobal = global
+			if _, spring := load(t, o); spring.Approval != ApprovalManual {
+				t.Errorf("%s, %s: %s", src, global, spring.Approval)
+			}
+		}
+	}
+}
+
+func TestExactNestedKeys(t *testing.T) {
+	o, _ := srcEnv(t, "", `{"sidebar": {"minwidth": "x", "Sections": ["a"], "LOGO": false}, "statusbar": {"Hidden": true, "Items": ["a"]},
+		"subagents": {"MAXPARALLEL": 9}, "skills": {"Source": "bogus", "Paths": ["p"], "Disabled": ["d"]}}`)
+	cfg, sp := load(t, o)
+	want := defaultSpring()
+	want.ConfigSource = SourceBoth
+	if !reflect.DeepEqual(sp, want) || len(cfg.Notes) != 0 {
+		t.Errorf("%+v %q", sp, cfg.Notes)
+	}
+
+	o, _ = srcEnv(t, `{"model": {"ProviderID": "a", "model": "b"},
+		"providers": {"p": {"MODELS": {"m": 5}, "Name": 5, "settings": {"ApiKey": 5, "BaseURL": "u"}, "Options": {"apiKey": "k"},
+			"models": {"ok": {"ID": 5, "Name": "N", "limit": {"Context": "x"}, "Limit": {"context": 9}}}}},
+		"mcp": {"m": {"command": ["x"], "Disabled": "x", "ENABLED": false, "Command": "y", "environment": {"Path": "v"}},
+			"n": {"Command": ["x"]}}}`, "")
+	cfg, _ = load(t, o)
+	p := cfg.Providers["p"]
+	if p.ID != "p" || p.Name != "" || p.BaseURL != "" || p.APIKey != "" || len(p.Models) != 1 ||
+		p.Models["ok"] != (Model{Name: "ok", ModelID: "ok"}) {
+		t.Errorf("%+v", p)
+	}
+	m := cfg.MCP["m"]
+	if m.Disabled || len(m.Command) != 1 || m.Environment["Path"] != "v" || len(cfg.MCP) != 1 {
+		t.Errorf("%+v", cfg.MCP)
+	}
+	if cfg.Model != "" {
+		t.Errorf("model %q", cfg.Model)
+	}
+	wantNotes(t, cfg.Notes, o.OpencodeGlobal+": skipped model: must have a providerID and a model")
+}
+
+// {file:} has no path to read.
+func TestFileRefEmptyPath(t *testing.T) {
+	o, _ := srcEnv(t, `{"providers": {"p": {"name": "a{file:}b"}}}`, "")
+	cfg, _ := load(t, o)
+	if got := cfg.Providers["p"].Name; got != "ab" {
+		t.Errorf("%q", got)
+	}
+	wantNotes(t, cfg.Notes, o.OpencodeGlobal+": cannot read {file:}")
+	var re *permission.RuleError
+	for obj, key := range map[string]string{
+		`{"permission": {"read": {"a{file:}": "deny"}}}`: "permission.read.a{file:}",
+		`{"permission": {"read": "{file:}"}}`:            "permission.read",
+		`{"approval": "{file:}"}`:                        "approval",
+	} {
+		o, _ := srcEnv(t, "", obj)
+		if _, _, err := LoadAll(o); !errors.As(err, &re) || re.Key != key || re.Msg != "cannot read {file:}" {
+			t.Errorf("%s: %v", obj, err)
+		}
+	}
+	o, _ = srcEnv(t, `{"permission": {"read": {"a{env:}": "deny"}}}`, "")
+	if _, _, err := LoadAll(o); !errors.As(err, &re) || re.Msg != "{env:} is not set" {
+		t.Errorf("{env:}: %v", err)
 	}
 }

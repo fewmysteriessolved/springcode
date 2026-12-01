@@ -273,7 +273,9 @@ func springFrom(docs []*doc) Spring {
 	if p := raw.Subagents.MaxParallel; p != nil && *p > 0 {
 		s.MaxParallel = *p
 	}
-	s.SkillPaths = skillPaths(docs)
+	for _, d := range docs {
+		s.SkillPaths = append(s.SkillPaths, d.skills...)
+	}
 	if raw.Skills.Source != nil {
 		s.SkillsSource = *raw.Skills.Source
 	}
@@ -283,26 +285,4 @@ func springFrom(docs []*doc) Spring {
 		s.StatusbarItems = raw.Statusbar.Items
 	}
 	return s
-}
-
-// skillPaths are the extra skill folders of docs in file order. Lists add
-// up; of several skills.paths the last counts.
-func skillPaths(docs []*doc) []string {
-	var out []string
-	last := -1
-	for i, d := range docs {
-		if sk, ok := d.tree["skills"].(map[string]any); ok {
-			if _, ok := sk["paths"]; ok {
-				last = i
-			}
-		}
-	}
-	for i, d := range docs {
-		out = append(out, d.skills...)
-		if i == last {
-			paths, _ := d.tree["skills"].(map[string]any)["paths"].([]string)
-			out = append(out, paths...)
-		}
-	}
-	return out
 }

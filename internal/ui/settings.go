@@ -520,7 +520,7 @@ func (a *app) cycleSkillsSource() tea.Cmd {
 		}
 	}
 	a.cfgv.skills = next
-	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, next, "skills", "source") }))
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetSkills(v, next, "source") }))
 	return nil
 }
 
@@ -738,7 +738,7 @@ func (a *app) toggleSkill(name string) {
 	sort.Strings(next)
 	a.deps.Spring.SkillsDisabled = next
 	saved := append([]string{}, next...)
-	a.skv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, saved, "skills", "disabled") }))
+	a.skv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetSkills(v, saved, "disabled") }))
 	if a.running {
 		a.skillsDirty = true
 		return

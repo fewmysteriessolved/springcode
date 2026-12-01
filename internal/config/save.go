@@ -161,6 +161,20 @@ func SetPath(v *hujson.Value, value any, path ...string) error {
 	return nil
 }
 
+// SetSkills sets a key of skills. A list of skills first becomes an object
+// with the list, as written, under paths, which means the same.
+func SetSkills(v *hujson.Value, value any, key string) error {
+	if p := FindPath(v, "skills"); p != nil {
+		if list, ok := p.Value.(*hujson.Array); ok {
+			p.Value = &hujson.Object{Members: []hujson.ObjectMember{{
+				Name:  hujson.Value{Value: hujson.String("paths")},
+				Value: hujson.Value{BeforeExtra: hujson.Extra(" "), Value: list},
+			}}}
+		}
+	}
+	return SetPath(v, value, "skills", key)
+}
+
 // DeletePath removes the member at path; it reports whether one was there.
 func DeletePath(v *hujson.Value, path ...string) bool {
 	if len(path) == 0 {

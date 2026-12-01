@@ -23,7 +23,7 @@ type doc struct {
 	uiOnly bool // only its UI keys count, for the config source
 	data   []byte
 	// Set by parse: the file without its bad values, as written (raw) and
-	// expanded (tree). Models and lists of skills are in neither.
+	// expanded (tree). The model and a list of skills are not in tree.
 	raw, tree map[string]any
 	model     *modelValue
 	skills    []string
@@ -45,10 +45,7 @@ func discover(opts LoadOptions, src string) (docs []*doc, notes []string, err er
 	if docs, err = readGlobal(docs, d); err != nil {
 		return nil, nil, err
 	}
-	var globals []string
-	for _, d := range docs {
-		globals = append(globals, d.path)
-	}
+	globals := slices.Clone(docs)
 
 	proj := project.Find(opts.ProjectDir)
 	up := proj.Up()
@@ -65,7 +62,11 @@ func discover(opts LoadOptions, src string) (docs []*doc, notes []string, err er
 				path := filepath.Join(up[i], class.name+ext)
 				d := &doc{path: path, spring: class.spring, uiOnly: class.spring && src == SourceOpencode}
 				found, err := statFile(path)
-				if found && slices.ContainsFunc(globals, func(g string) bool { return sameFile(g, path) }) {
+				// Only as the same kind of file and for the same keys: else
+				// its rules, say, would be lost.
+				if found && slices.ContainsFunc(globals, func(g *doc) bool {
+					return g.spring == d.spring && g.uiOnly == d.uiOnly && sameFile(g.path, path)
+				}) {
 					continue
 				}
 				if found && err == nil {
@@ -173,7 +174,7 @@ func (d *doc) note(format string, args ...any) {
 }
 
 // A path in {file:path} may have {env:NAME} in it.
-var refs = regexp.MustCompile(`\{env:([^}]*)\}|\{file:((?:\{env:[^}]*\}|[^}])+)\}`)
+var refs = regexp.MustCompile(`\{env:([^}]*)\}|\{file:((?:\{env:[^}]*\}|[^}])*)\}`)
 
 // expanded is a string after expansion: what could not be put in is left
 // empty, and named as written.
@@ -191,12 +192,16 @@ func expand(file, s string) expanded {
 	var e expanded
 	e.text = refs.ReplaceAllStringFunc(s, func(ref string) string {
 		m := refs.FindStringSubmatch(ref)
-		if m[2] == "" {
+		if strings.HasPrefix(ref, "{env:") {
 			v, ok := os.LookupEnv(m[1])
 			if !ok {
-				e.vars = append(e.vars, m[1])
+				e.vars = append(e.vars, firstNonEmpty(m[1], ref))
 			}
 			return v
+		}
+		if m[2] == "" {
+			e.files = append(e.files, ref)
+			return ""
 		}
 		path := expand(file, m[2])
 		e.vars = append(e.vars, path.vars...)
