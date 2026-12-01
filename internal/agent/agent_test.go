@@ -413,6 +413,7 @@ func TestLoopServerDropKeepsPartial(t *testing.T) {
 	m := testutil.NewMock(t)
 	a, _ := newAgent(t, m, nil)
 	a.Provider = provider.NewOpenAI(srv.URL, "", nil)
+	a.KeepPartial = true // --print: text already sent is not taken back
 	evs := drain(t, run(context.Background(), a, "first"))
 	d := lastDone(t, evs)
 	if d.Err == nil || !d.Interrupted {

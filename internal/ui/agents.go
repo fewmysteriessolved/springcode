@@ -95,7 +95,12 @@ func (s *subAgent) working() bool {
 	return s.state == agent.StateRunning || s.state == agent.StateWaiting
 }
 
-func (s *subAgent) stateText() string {
+// stateText is the state, or the countdown while a failed request waits to
+// be sent again.
+func (s *subAgent) stateText(now time.Time) string {
+	if s.working() && s.chat.retry != nil {
+		return s.chat.retry.text(now)
+	}
 	if s.state == agent.StateFailed && s.err != nil {
 		return "failed: " + oneLine(s.err.Error())
 	}
@@ -142,7 +147,7 @@ func (s *subAgent) rowParts(now time.Time) []string {
 // open, the sub-agent's transcript follows, indented by 4.
 func (c *chat) renderAgent(it *item, width int) string {
 	s := it.sub
-	state := s.stateText()
+	state := s.stateText(c.clock())
 	switch {
 	case s.state == agent.StateFailed:
 		state = styleErr.Render(state)
@@ -227,6 +232,7 @@ func (a *app) onSub(e agent.SubEvent) (tea.Model, tea.Cmd) {
 	switch ev := e.Ev.(type) {
 	case agent.SubStateEvent:
 		s.state, s.err = ev.State, ev.Err
+		s.chat.clearRetry()
 		switch {
 		case s.finished():
 			s.ended = a.now()
@@ -257,7 +263,8 @@ func (a *app) onSub(e agent.SubEvent) (tea.Model, tea.Cmd) {
 		}
 		a.queuePerm(&permDialog{ev: ev, sub: e.ID, agent: e.Agent})
 	case agent.ReasoningEvent, agent.ToolArgsEvent:
-		return a, tea.Batch(cmds...) // nothing shown
+		s.chat.clearRetry()          // the next attempt is streaming
+		return a, tea.Batch(cmds...) // nothing else shown
 	case agent.ToolStartEvent:
 		s.calls++
 		s.chat.Apply(ev)
@@ -515,7 +522,7 @@ func (a *app) subsWorking() bool {
 func (a *app) panelAgents() []panel.SubAgent {
 	out := make([]panel.SubAgent, 0, len(a.subOrder))
 	for _, s := range a.subOrder {
-		out = append(out, panel.SubAgent{Name: s.name, Model: s.model, State: s.stateText(), Tokens: s.tokens})
+		out = append(out, panel.SubAgent{Name: s.name, Model: s.model, State: s.stateText(a.now()), Tokens: s.tokens})
 	}
 	return out
 }

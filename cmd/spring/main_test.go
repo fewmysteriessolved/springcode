@@ -242,8 +242,12 @@ func TestPrintDenyRule(t *testing.T) {
 
 func TestProviderErrorExit1(t *testing.T) {
 	bin := build(t)
-	mock := testutil.NewMock(t) // no script: every request gets a 500
-	_, stderr, code := runSpring(t, bin, t.TempDir(), writeCfg(t, mock.URL), "--print", "hi")
+	// A 4xx is not retried (a 500 would be, for about a minute and a half).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"message":"bad request"}}`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+	_, stderr, code := runSpring(t, bin, t.TempDir(), writeCfg(t, srv.URL), "--print", "hi")
 	if code != 1 {
 		t.Fatalf("exit %d, want 1 (stderr %q)", code, stderr)
 	}

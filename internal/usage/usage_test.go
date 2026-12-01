@@ -2,6 +2,7 @@ package usage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -542,4 +543,31 @@ func settle(t *testing.T, l *Log) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("recorders did not end")
+}
+
+func TestWrapPassesProviderErrors(t *testing.T) {
+	// A failure the server sent, in a stream and before one; each attempt is
+	// recorded on its own, and errors.As still finds the provider.Error.
+	srv := testutil.NewMock(t, []string{text("a"), `{"error":{"message":"overloaded","code":"server_error"}}`})
+	l := Open(t.TempDir())
+	p := l.Wrap(provider.NewOpenAI(srv.URL, "k", nil), "mock/m", meta("main"))
+	ch, err := p.Stream(context.Background(), req("hi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last provider.Event
+	for ev := range ch {
+		last = ev
+	}
+	var pe *provider.Error
+	if !errors.As(last.Err, &pe) || pe.Class != provider.Retryable || pe.Msg != "overloaded" {
+		t.Fatalf("stream error %#v", last.Err)
+	}
+	// Past the mock's script it answers 500: Stream itself fails.
+	if _, err := p.Stream(context.Background(), req("hi")); !errors.As(err, &pe) || pe.Status != 500 || provider.Classify(err) != provider.Retryable {
+		t.Fatalf("start error %#v", err)
+	}
+	if es := readAll(t, l); len(es) != 1 {
+		t.Fatalf("entries = %d, want only the accepted request", len(es))
+	}
 }

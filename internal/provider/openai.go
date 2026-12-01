@@ -5,12 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 )
 
 type openAI struct {
@@ -104,7 +104,7 @@ func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) 
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, errors.New(OneLine(resp.StatusCode, b))
+		return nil, newHTTPError(resp.StatusCode, resp.Header, b, o.apiKey, time.Now())
 	}
 	ch := make(chan Event, 16)
 	go func() {
@@ -118,7 +118,7 @@ func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) 
 				return false
 			}
 		}
-		err := o.readStream(resp.Body, send)
+		err := streamBroke(o.readStream(resp.Body, send), o.apiKey)
 		if ctx.Err() != nil {
 			return
 		}
@@ -137,6 +137,9 @@ type chunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
+	// Error is the server's failure in the middle of a stream: an object
+	// with message, code and type, or a string.
+	Error json.RawMessage `json:"error"`
 	Usage *struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
@@ -182,7 +185,10 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 		}
 		var c chunk
 		if err := json.Unmarshal([]byte(data), &c); err != nil {
-			return fmt.Errorf("bad stream chunk: %w", err)
+			return &Error{Msg: redact(fmt.Sprintf("bad stream chunk: %v", err), o.apiKey), Class: Retryable, Err: err}
+		}
+		if e := chunkError(c, o.apiKey); e != nil {
+			return e // with or without choices: an error
 		}
 		for _, ch := range c.Choices {
 			r := ch.Delta.Reasoning
@@ -229,7 +235,7 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 		return err
 	}
 	if !finished {
-		return errors.New("stream ended unexpectedly")
+		return &Error{Msg: "stream ended unexpectedly", Class: Retryable, Err: io.ErrUnexpectedEOF}
 	}
 	flush()
 	return nil

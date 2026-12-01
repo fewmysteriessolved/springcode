@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/rand"
 	"runtime"
 	"slices"
 	"strings"
@@ -84,6 +86,17 @@ type UsageEvent struct {
 	Estimated        bool
 }
 
+// RetryEvent says the request failed and will be sent again after Delay,
+// as retry Attempt of Max (Max is 0 while the network is unreachable, which
+// has no fixed number). The consumer drops everything this request has
+// shown so far (text, reasoning, tool-call fragments): the next attempt
+// replaces it as a whole, and none of it is stored. Reason is one clean line.
+type RetryEvent struct {
+	Attempt, Max int
+	Delay        time.Duration
+	Reason       string
+}
+
 // TurnDoneEvent is always the last event of a Run.
 type TurnDoneEvent struct {
 	Err         error
@@ -123,6 +136,19 @@ type Agent struct {
 	// and the same text is sent with every request of that turn. nil means
 	// none.
 	Instructions func(ctx context.Context) []instructions.File
+
+	// KeepPartial is for --print, where text goes out as it streams and cannot
+	// be taken back: once a request has sent text, a failure ends the turn
+	// (the partial answer is kept) instead of being retried.
+	KeepPartial bool
+	// Sleep waits for a retry; nil means a timer. It returns ctx's error
+	// when ctx ends first.
+	Sleep func(ctx context.Context, d time.Duration) error
+	// Jitter returns [0,1) to spread retry waits over 0.8 to 1.2 times
+	// their length; nil means a random value.
+	Jitter func() float64
+	// Now is the clock of the retry policy; nil means time.Now.
+	Now func() time.Time
 
 	// inbox returns follow-up messages queued for a sub-agent while it
 	// runs; they join the history like Runner's results.
@@ -314,70 +340,11 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 
 			Temperature: a.Temperature,
 		}
-		ch, err := a.Provider.Stream(ctx, req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, true
-			}
-			return err, false
+		r, err, intr := a.request(ctx, out, req)
+		if err != nil || intr {
+			return err, intr
 		}
-		var text strings.Builder
-		var calls []provider.ToolCall
-		prompt, completion, streamed, cancelled := 0, 0, 0, false
-	stream:
-		for {
-			select {
-			case <-ctx.Done():
-				cancelled = true
-				break stream
-			case ev, ok := <-ch:
-				if !ok {
-					cancelled = ctx.Err() != nil
-					break stream
-				}
-				switch ev.Kind {
-				case provider.ReasoningDelta:
-					streamed += len(ev.Text)
-					if !a.emit(ctx, out, ReasoningEvent{Text: ev.Text}) {
-						cancelled = true
-						break stream
-					}
-				case provider.ToolCallDelta:
-					streamed += len(ev.Text)
-					if !a.emit(ctx, out, ToolArgsEvent{Bytes: len(ev.Text)}) {
-						cancelled = true
-						break stream
-					}
-				case provider.TextDelta:
-					text.WriteString(ev.Text)
-					streamed += len(ev.Text)
-					if !a.emit(ctx, out, TextEvent{Text: ev.Text}) {
-						cancelled = true
-						break stream
-					}
-				case provider.ToolCallDone:
-					calls = append(calls, ev.Call)
-				case provider.Usage:
-					prompt = ev.PromptTokens
-					completion = ev.CompletionTokens
-				case provider.Done:
-					if ev.Err != nil {
-						if text.Len() == 0 {
-							return ev.Err, false
-						}
-						// Keep what the user already saw; drop un-run tool calls.
-						if serr := a.saveInterrupted(text.String()); serr != nil {
-							return serr, false
-						}
-						return ev.Err, true
-					}
-					break stream
-				}
-			}
-		}
-		if cancelled {
-			return a.saveInterrupted(text.String()), true
-		}
+		text, calls, prompt, completion, streamed := &r.text, r.calls, r.prompt, r.completion, r.streamed
 		b := tokens.Measure(a.SystemText(""), instr, defs, reg.Source, chat, prompt)
 		ue := UsageEvent{Breakdown: b, CompletionTokens: completion}
 		if completion == 0 && streamed > 0 {
@@ -398,6 +365,161 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		}
 		rounds++
 	}
+}
+
+// attempt is what one try of a request produced.
+type attempt struct {
+	text                         strings.Builder
+	calls                        []provider.ToolCall
+	prompt, completion, streamed int
+	err                          error // the request failed: Stream's or the stream's error
+	cancelled                    bool
+}
+
+// request sends req and reads its answer, sending it again, as a whole,
+// when it fails in a way that may pass. A failed try is dropped: its text,
+// reasoning and tool-call fragments are neither stored nor kept, and the
+// consumer is told through RetryEvent. Everything a try sends is identical:
+// the pending reports and follow-ups were taken into the session before
+// the first try. It returns an error or interrupted instead of an attempt
+// when the turn ends.
+func (a *Agent) request(ctx context.Context, out chan<- Event, req provider.Request) (*attempt, error, bool) {
+	var bo provider.Backoff // per request: each request starts its delays over
+	for {
+		r := a.try(ctx, out, req)
+		if r.cancelled {
+			if r.err != nil && r.text.Len() == 0 { // the start failed because of the cancel
+				return nil, nil, true
+			}
+			return nil, a.saveInterrupted(r.text.String()), true
+		}
+		if r.err == nil {
+			return r, nil, false
+		}
+		sent := r.text.Len() > 0
+		if provider.Classify(r.err) == provider.Overflow && a.handleOverflow(r.err) {
+			continue
+		}
+		var delay time.Duration
+		ok := !(a.KeepPartial && sent) // printed text cannot be taken back
+		if ok {
+			delay, ok = bo.Next(r.err, a.now(), a.jitterFunc())
+		}
+		if !ok {
+			err := r.err
+			if n := bo.Retries(); n > 0 {
+				err = fmt.Errorf("%w after %d %s", err, n, plural(n, "retry", "retries"))
+			}
+			if !sent {
+				return nil, err, false
+			}
+			// Keep what the user already saw; drop un-run tool calls.
+			if serr := a.saveInterrupted(r.text.String()); serr != nil {
+				return nil, serr, false
+			}
+			return nil, err, true
+		}
+		n, limit := bo.Attempt()
+		if !a.emit(ctx, out, RetryEvent{Attempt: n, Max: limit, Delay: delay, Reason: provider.Reason(r.err)}) ||
+			a.sleep(ctx, delay) != nil || ctx.Err() != nil {
+			return nil, a.saveInterrupted(""), true
+		}
+	}
+}
+
+// handleOverflow is where a request that doesn't fit the model's context
+// will be made smaller (project 2, task 7). It reports whether it did, so
+// the request is sent again; until then the turn ends with the error.
+func (a *Agent) handleOverflow(err error) bool { return false }
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+func (a *Agent) jitterFunc() func() float64 {
+	if a.Jitter != nil {
+		return a.Jitter
+	}
+	return rand.Float64
+}
+
+func (a *Agent) now() time.Time {
+	if a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
+}
+
+func (a *Agent) sleep(ctx context.Context, d time.Duration) error {
+	if a.Sleep != nil {
+		return a.Sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// try sends req once and reads the stream to its end, sending the events
+// the consumer shows as they come.
+func (a *Agent) try(ctx context.Context, out chan<- Event, req provider.Request) *attempt {
+	r := &attempt{}
+	ch, err := a.Provider.Stream(ctx, req)
+	if err != nil {
+		r.err, r.cancelled = err, ctx.Err() != nil
+		return r
+	}
+	text := &r.text
+stream:
+	for {
+		select {
+		case <-ctx.Done():
+			r.cancelled = true
+			break stream
+		case ev, ok := <-ch:
+			if !ok {
+				r.cancelled = ctx.Err() != nil
+				break stream
+			}
+			switch ev.Kind {
+			case provider.ReasoningDelta:
+				r.streamed += len(ev.Text)
+				if !a.emit(ctx, out, ReasoningEvent{Text: ev.Text}) {
+					r.cancelled = true
+					break stream
+				}
+			case provider.ToolCallDelta:
+				r.streamed += len(ev.Text)
+				if !a.emit(ctx, out, ToolArgsEvent{Bytes: len(ev.Text)}) {
+					r.cancelled = true
+					break stream
+				}
+			case provider.TextDelta:
+				text.WriteString(ev.Text)
+				r.streamed += len(ev.Text)
+				if !a.emit(ctx, out, TextEvent{Text: ev.Text}) {
+					r.cancelled = true
+					break stream
+				}
+			case provider.ToolCallDone:
+				r.calls = append(r.calls, ev.Call)
+			case provider.Usage:
+				r.prompt = ev.PromptTokens
+				r.completion = ev.CompletionTokens
+			case provider.Done:
+				r.err = ev.Err
+				break stream
+			}
+		}
+	}
+	return r
 }
 
 // pending is what joins the history before a request: finished sub-agent

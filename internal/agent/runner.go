@@ -202,6 +202,8 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 		Instructions: p.Instructions,
 		Steps:        d.Steps,
 
+		Sleep: p.Sleep, Jitter: p.Jitter, Now: p.Now,
+
 		Temperature: d.Temperature,
 	}
 	if extra != nil {

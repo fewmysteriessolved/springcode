@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -251,6 +252,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if printMode {
 		kind = "print"
 	}
+	// --print can't take back text it has already written.
+	ag.KeepPartial = printMode
 	ag.Provider = ulog.Wrap(provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil), cfg.BaseRef(ref), ag.UsageMeta(kind))
 
 	// Instructions: read at the start of each turn; their notes come once.
@@ -572,6 +575,12 @@ func printTurn(ctx context.Context, ag *agent.Agent, prompt string, stdout, stde
 			fmt.Fprintf(stderr, "%s  %s\n", names[e.ID], oneLine(title))
 		case agent.PermissionEvent:
 			e.Reply <- false
+		case agent.RetryEvent:
+			n := fmt.Sprint(e.Attempt)
+			if e.Max > 0 {
+				n += "/" + fmt.Sprint(e.Max)
+			}
+			fmt.Fprintf(stderr, "retrying in %ds (%s): %s\n", int((e.Delay+time.Second-1)/time.Second), n, oneLine(e.Reason))
 		case agent.TurnDoneEvent:
 			fmt.Fprintln(stdout)
 			if e.Err != nil {

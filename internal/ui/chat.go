@@ -76,15 +76,50 @@ type chat struct {
 	waitSince time.Time
 	now       func() time.Time // injectable clock; nil means time.Now
 
+	retry *retryRow // the request failed and is waiting to be sent again
+
 	dir        string          // project dir: tool paths under it are shown relative
 	reasonBuf  strings.Builder // reasoning of the request in flight
 	sel        int             // 1 + index of the selected collapsible row; 0 none
 	cursorLine int             // first view line of the cursor row, set by View
 }
 
+// retryRow is the wait before a failed request is sent again.
+type retryRow struct {
+	until        time.Time
+	attempt, max int
+	reason       string
+}
+
+// text is "retrying in 4s (2/10)": whole seconds, rounded up, never below
+// 0. With no fixed number of tries (no network) it is "(12)".
+func (r *retryRow) text(now time.Time) string {
+	secs := max(int((r.until.Sub(now)+time.Second-1)/time.Second), 0)
+	n := itoa(r.attempt)
+	if r.max > 0 {
+		n += "/" + itoa(r.max)
+	}
+	return fmt.Sprintf("retrying in %ds (%s)", secs, n)
+}
+
+// clearRetry removes the retry row: the next attempt is streaming.
+func (c *chat) clearRetry() { c.retry = nil }
+
+// dropPartial takes back what the failed request showed: its text and its
+// reasoning. (Tool-call fragments are never shown.)
+func (c *chat) dropPartial() {
+	if n := len(c.items); n > 0 && c.items[n-1].kind == itemAssistant && !c.items[n-1].final {
+		c.items = c.items[:n-1]
+		if c.sel > len(c.items) {
+			c.sel = 0
+		}
+	}
+	c.reasonBuf.Reset()
+}
+
 // reset replaces the transcript (resume, /new) and clears the cursor.
 func (c *chat) reset(items []*item) {
-	c.items, c.sel, c.waiting = items, 0, false
+	c.items, c.sel, c.waiting, c.retry = items, 0, false, nil
 	c.reasonBuf.Reset()
 }
 
@@ -156,6 +191,9 @@ func (c *chat) Apply(ev agent.Event) {
 	switch ev.(type) {
 	case agent.TextEvent, agent.ToolStartEvent, agent.TurnDoneEvent:
 		c.waiting = false
+		c.retry = nil
+	case agent.UsageEvent:
+		c.retry = nil
 	case agent.ToolEndEvent:
 		defer func() {
 			if !c.toolRunning() {
@@ -164,6 +202,12 @@ func (c *chat) Apply(ev agent.Event) {
 		}()
 	}
 	switch e := ev.(type) {
+	case agent.RetryEvent:
+		// The next attempt replaces this request as a whole.
+		c.dropPartial()
+		until := c.clock().Add(e.Delay)
+		c.retry = &retryRow{until: until, attempt: e.Attempt, max: e.Max, reason: oneLine(e.Reason)}
+		c.waiting, c.waitSince = true, until
 	case agent.TextEvent:
 		if n := len(c.items); n > 0 && c.items[n-1].kind == itemAssistant && !c.items[n-1].final {
 			c.items[n-1].text += e.Text
@@ -240,7 +284,10 @@ func (c *chat) finishAssistant() {
 
 // AddReasoning collects reasoning text of the request in flight. It is shown
 // only when its think row is expanded, and never stored or sent anywhere.
-func (c *chat) AddReasoning(text string) { c.reasonBuf.WriteString(text) }
+func (c *chat) AddReasoning(text string) {
+	c.retry = nil
+	c.reasonBuf.WriteString(text)
+}
 
 // AddThink adds the request's timing row and attaches its reasoning. A
 // request that produced no text lands inside a trailing tool group, so a run
@@ -362,11 +409,15 @@ func (c *chat) View(width int) string {
 		b.WriteString(row)
 		lines += strings.Count(row, "\n")
 	}
-	if c.waiting {
+	if c.waiting || c.retry != nil {
 		if len(c.items) > 0 {
 			b.WriteString("\n\n")
 		}
-		b.WriteString(c.thinkingRow())
+		if c.retry != nil {
+			b.WriteString(c.retryRow(width))
+		} else {
+			b.WriteString(c.thinkingRow())
+		}
 	}
 	return b.String()
 }
@@ -379,6 +430,17 @@ func (c *chat) thinkingRow() string {
 		text += fmt.Sprintf(" %ds", s)
 	}
 	return "  " + styleSpin.Render(c.frame) + " " + styleDim.Render(text)
+}
+
+// retryRow is "  ⠋ retrying in 4s (2/10): reason". The countdown comes from
+// the clock at each redraw, so it only costs anything while it is visible.
+func (c *chat) retryRow(width int) string {
+	r := c.retry
+	text := r.text(c.clock())
+	if r.reason != "" {
+		text += ": " + r.reason
+	}
+	return "  " + styleSpin.Render(c.frame) + " " + styleDim.Render(truncate(text, max(width-4, 10)))
 }
 
 func (c *chat) render(it *item, width int) string {

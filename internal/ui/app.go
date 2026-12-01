@@ -730,8 +730,15 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		a.speed.delta(a.now(), len(e.Text), false)
 		a.chat.AddReasoning(e.Text)
 		return a, a.wait(a.events) // no re-render: the spinner tick redraws
+	case agent.RetryEvent:
+		// The request starts over after the wait: its timers too.
+		a.speed.begin(a.now().Add(e.Delay))
+		a.chat.Apply(ev)
+		a.refresh()
+		return a, a.wait(a.events)
 	case agent.ToolArgsEvent:
 		// First tool args count as the first visible output.
+		a.chat.clearRetry()
 		a.speed.delta(a.now(), e.Bytes, true)
 		return a, a.wait(a.events) // no re-render: the spinner tick redraws
 	case agent.TextEvent:
