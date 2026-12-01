@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/tailscale/hujson"
 
@@ -882,5 +883,25 @@ func TestSetSwitchKeepsPatternsAndComments(t *testing.T) {
 		} else if strings.Contains(in, "/*") && !strings.Contains(got, "/* x\n y */") {
 			t.Errorf("comment lost: %s", got)
 		}
+	}
+}
+
+// M1: a startup error never carries a control character of the file.
+func TestErrorsCleanControlCharacters(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "open\x1b[2Jcode.json")
+	_, err := RulesFrom(file, []byte(`{"permission": {"ba\u001b[31msh": {"rm *": "dney\u001b[2J"}}}`))
+	if err == nil {
+		t.Fatal("no error")
+	}
+	if strings.ContainsFunc(err.Error(), unicode.IsControl) {
+		t.Errorf("%q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "ba?[31msh") {
+		t.Errorf("%q", err.Error())
+	}
+	e := (&SyntaxError{File: "a\x1b.json", Line: 2, Msg: "m\x07"}).Error()
+	if strings.ContainsFunc(e, unicode.IsControl) {
+		t.Errorf("%q", e)
 	}
 }

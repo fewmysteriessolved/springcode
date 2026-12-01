@@ -14,6 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/fewmysteriessolved/springcode/internal/frontmatter"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
 // Skill is one discovered skill. Dir is its folder; Source says which root
@@ -78,7 +79,7 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 	for _, r := range roots {
 		if _, err := os.ReadDir(r.dir); err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("skipped skills %s: %v", r.dir, err))
+				errs = append(errs, fmt.Errorf("skipped skills %s: %v", permission.Clean(r.dir), permission.Clean(err.Error())))
 			}
 			continue
 		}
@@ -90,12 +91,12 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 				if errors.Is(err, fs.ErrNotExist) {
 					return false
 				}
-				errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
+				errs = append(errs, fmt.Errorf("skipped skill %s: %v", permission.Clean(file), permission.Clean(err.Error())))
 				return true // a broken skill folder is still a skill folder
 			}
 			s, _, err := parse(string(b))
 			if err != nil {
-				errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
+				errs = append(errs, fmt.Errorf("skipped skill %s: %v", permission.Clean(file), permission.Clean(err.Error())))
 				return true
 			}
 			s.Dir, s.Source = dir, r.source

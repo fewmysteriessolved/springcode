@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"path/filepath"
 	"reflect"
@@ -26,7 +25,7 @@ func (d *doc) parse() error {
 	}
 	d.std = std
 	if err := json.Unmarshal(std, &d.raw); err != nil {
-		return fmt.Errorf("%s: %s", d.path, reason(err))
+		return errors.New(cleanText(d.path + ": " + reason(err)))
 	}
 	if d.raw == nil {
 		d.raw = map[string]any{}

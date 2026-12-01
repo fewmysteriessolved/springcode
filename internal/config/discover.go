@@ -10,8 +10,8 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-	"unicode"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/project"
 )
 
@@ -142,7 +142,7 @@ func readNote(path string, found bool, err error) string {
 	if errors.As(err, &pe) {
 		err = pe.Err
 	}
-	return fmt.Sprintf("cannot read %s: %v", path, err)
+	return cleanText(fmt.Sprintf("cannot read %s: %v", path, err))
 }
 
 // sameFile reports whether a and b lead to one file. The names differ in
@@ -183,14 +183,7 @@ func (d *doc) note(format string, args ...any) {
 }
 
 // cleanText is s with its control characters replaced.
-func cleanText(s string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return '?'
-		}
-		return r
-	}, s)
-}
+func cleanText(s string) string { return permission.Clean(s) }
 
 // A path in {file:path} may have {env:NAME} in it.
 var refs = regexp.MustCompile(`\{env:([^}]*)\}|\{file:((?:\{env:[^}]*\}|[^}])*)\}`)

@@ -69,7 +69,9 @@ type SyntaxError struct {
 	Msg  string
 }
 
-func (e *SyntaxError) Error() string { return fmt.Sprintf("%s:%d: %s", e.File, e.Line, e.Msg) }
+func (e *SyntaxError) Error() string {
+	return permission.Clean(fmt.Sprintf("%s:%d: %s", e.File, e.Line, e.Msg))
+}
 
 // DefaultGlobalPath returns $OPENCODE_CONFIG if set, else the first existing of
 // ~/.config/opencode/opencode.jsonc and opencode.json (jsonc if neither exists).
@@ -503,7 +505,7 @@ func (c *Config) ModelWritten() string { return c.modelWritten }
 func (c *Config) Resolve(ref string) (Provider, Model, error) {
 	p, m, err := c.resolve(ref)
 	if err != nil && c.modelWritten != "" && ref == c.Model {
-		err = fmt.Errorf("the model %s names is not configured", c.modelWritten)
+		err = fmt.Errorf("the model %s names is not configured", permission.Clean(c.modelWritten))
 	}
 	return p, m, err
 }

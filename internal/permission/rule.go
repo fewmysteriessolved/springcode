@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -25,7 +26,18 @@ type RuleError struct {
 }
 
 func (e *RuleError) Error() string {
-	return fmt.Sprintf("%s:%d: %s: %s", e.File, e.Line, e.Key, e.Msg)
+	return Clean(fmt.Sprintf("%s:%d: %s: %s", e.File, e.Line, e.Key, e.Msg))
+}
+
+// Clean is s with its control characters replaced by "?": text from a file
+// can't change the terminal.
+func Clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, s)
 }
 
 // Match reports whether all of s matches pattern: "*" is any text, "/" and
