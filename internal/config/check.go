@@ -55,7 +55,7 @@ func (d *doc) skip(m map[string]any, reason string, path ...string) {
 
 // check drops the values of d.raw that have the wrong type.
 func (d *doc) check() {
-	for _, key := range []string{"provider", "providers", "mcp", "agent", "agents", "keybinds", "sidebar", "statusbar", "subagents"} {
+	for _, key := range []string{"provider", "providers", "mcp", "agent", "mode", "agents", "keybinds", "sidebar", "statusbar", "subagents"} {
 		if v, ok := d.raw[key]; ok {
 			if _, ok := v.(map[string]any); !ok {
 				d.skip(d.raw, notAn("an object", v), key)

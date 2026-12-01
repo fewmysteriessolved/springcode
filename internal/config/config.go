@@ -373,12 +373,12 @@ func normalize(tree map[string]any) *Config {
 	return cfg
 }
 
-// AgentBlock is one `agent` or `agents` block of a config file, kept as
+// AgentBlock is one `agent`, `mode` or `agents` block of a config file, kept as
 // written: nothing in it is expanded, so that internal/agents expands the
 // rules of an agent once, as one object.
 type AgentBlock struct {
 	File   string // the config file
-	Key    string // "agent" or "agents"
+	Key    string // "agent", "mode" or "agents"
 	Agents []AgentEntry
 }
 
@@ -392,15 +392,13 @@ type AgentEntry struct {
 	Line int
 }
 
-// agentBlocks returns the `agent` and `agents` blocks of d, the older
-// `agent` first so `agents` wins. A block of the wrong type was dropped by
-// check.
+// agentBlocks returns the `agent`, `mode` and `agents` blocks of d in that
+// order, as opencode merges them: the older `agent` first, `mode` over it,
+// `agents` over both. A key given twice counts twice, and one whose value is
+// not an object (check notes it) leaves the others alone.
 func (d *doc) agentBlocks() []AgentBlock {
 	var out []AgentBlock
-	for _, key := range []string{"agent", "agents"} {
-		if _, ok := d.raw[key].(map[string]any); !ok {
-			continue
-		}
+	for _, key := range []string{"agent", "mode", "agents"} {
 		for _, raw := range membersOf(d.std, key) {
 			if b := d.agentBlock(key, raw); len(b.Agents) > 0 {
 				out = append(out, b)

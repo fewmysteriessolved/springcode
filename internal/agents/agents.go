@@ -155,18 +155,20 @@ func (l *loader) note(format string, args ...any) {
 	}, fmt.Sprintf(format, args...))))
 }
 
-// scan reads the agent/ and agents/ folders of base, every folder below.
+// scan reads the agent/ and agents/ folders of base, every folder below,
+// and the mode/ and modes/ folders, only their own files, whose agents are
+// primary. The order is agent, mode, modes, agents, as for the config keys.
 // Symbolic links are followed, each real folder once.
 func (l *loader) scan(base string) {
-	for _, sub := range []string{"agent", "agents"} {
+	for _, sub := range []string{"agent", "mode", "modes", "agents"} {
 		root := filepath.Join(base, sub)
-		l.walk(base, root, root)
+		l.walk(base, root, root, sub == "mode" || sub == "modes")
 	}
 }
 
 // walk reads the agent files of dir, a folder at or below root, and those
 // of the folders in it.
-func (l *loader) walk(base, root, dir string) {
+func (l *loader) walk(base, root, dir string, modes bool) {
 	real, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) || dir != root {
@@ -190,10 +192,12 @@ func (l *loader) walk(base, root, dir string) {
 		case err != nil:
 			l.note("skipped %s: %v", relTo(base, path), err)
 		case st.IsDir():
-			l.walk(base, root, path)
+			if !modes {
+				l.walk(base, root, path, false)
+			}
 		case st.Mode().IsRegular() && strings.HasSuffix(e.Name(), ".md"):
 			rel, _ := filepath.Rel(root, path)
-			l.file(path, relTo(base, path), strings.TrimSuffix(filepath.ToSlash(rel), ".md"))
+			l.file(path, relTo(base, path), strings.TrimSuffix(filepath.ToSlash(rel), ".md"), modes)
 		}
 	}
 }
@@ -206,7 +210,7 @@ func relTo(base, path string) string {
 }
 
 // file reads one markdown agent file. shown is its path as notes name it.
-func (l *loader) file(path, shown, name string) {
+func (l *loader) file(path, shown, name string, primary bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		l.note("skipped %s: %v", shown, err)
@@ -259,7 +263,7 @@ func (l *loader) file(path, shown, name string) {
 		return
 	}
 	// The line the front matter starts at: after the opening ---.
-	ly, ok := l.parse(source{file: path, shown: shown, name: name, line: 2, literal: true, body: strings.TrimSpace(body)}, raw)
+	ly, ok := l.parse(source{file: path, shown: shown, name: name, line: 2, literal: true, primary: primary, body: strings.TrimSpace(body)}, raw)
 	if ok {
 		l.merge(name, ly)
 	}
@@ -271,7 +275,7 @@ func (l *loader) block(b config.AgentBlock, e config.AgentEntry) {
 		l.note("%s: skipped agent %q: the name can't be typed after @ (no spaces)", b.File, e.Name)
 		return
 	}
-	ly, ok := l.parse(source{file: b.File, name: e.Name, key: b.Key + "." + e.Name, line: e.Line}, e.Raw)
+	ly, ok := l.parse(source{file: b.File, name: e.Name, key: b.Key + "." + e.Name, line: e.Line, primary: b.Key == "mode"}, e.Raw)
 	if ok {
 		l.merge(e.Name, ly)
 	}
@@ -373,6 +377,7 @@ type source struct {
 	line    int    // the line of file the definition starts at
 	literal bool   // front matter: {env:} and {file:} stay as written in rules
 	body    string // the markdown body, the prompt when not empty
+	primary bool   // from a mode folder or the mode key: always primary, a mode inside is ignored
 }
 
 var fileRef = regexp.MustCompile(`\{file:([^}]*)\}`)
@@ -434,6 +439,9 @@ func (l *loader) parse(s source, raw []byte) (layer, bool) {
 		l.note("%s: skipped agent %s: must be an object, not %s", s.file, s.name, kindOf(raw))
 		return ly, false
 	}
+	if s.primary {
+		delete(m, "mode")
+	}
 	if IsBuiltin(s.name) {
 		for _, k := range []string{"disable", "disabled", "hidden", "mode"} {
 			if _, ok := m[k]; ok {
@@ -482,6 +490,10 @@ func (l *loader) parse(s source, raw []byte) (layer, bool) {
 		} else {
 			ly.mode = &v
 		}
+	}
+	if s.primary && !IsBuiltin(s.name) {
+		v := ModePrimary
+		ly.mode = &v
 	}
 	// prompt and system are one; the markdown body beats both.
 	for _, k := range []string{"prompt", "system"} {

@@ -933,3 +933,51 @@ func TestUnreadableFileKeepsAgent(t *testing.T) {
 		}
 	}
 }
+
+// I4: mode/modes folders (not nested) and the `mode` key are primary agents;
+// a mode inside is ignored; the config order is agent, mode, agents.
+func TestModeFoldersAndKey(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "mode", "m1.md"), "---\ndescription: one\nmode: subagent\n---\nmode one")
+	write(t, filepath.Join(d.oc, "modes", "m2.md"), "---\ndescription: two\n---\nmode two")
+	write(t, filepath.Join(d.oc, "modes", "nested", "m3.md"), "---\ndescription: three\n---\nx")
+	write(t, filepath.Join(d.oc, "mode", "build.md"), "---\npermission:\n  edit: deny\n---\nbuild prompt")
+	opts := d.withConfig(t, `{"mode": {"m4": {"description": "four", "mode": "subagent", "prompt": "p4"},
+	  "plan": {"permission": {"bash": "deny"}}},
+	  "agent": {"m4": {"description": "old", "steps": 3, "prompt": "old"}},
+	  "agents": {"m4": {"steps": 9}}}`)
+	defs, errs := Load(opts)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	for _, n := range []string{"m1", "m2", "m4"} {
+		m := find(defs, n)
+		if m == nil || m.Mode != ModePrimary || !m.IsPrimary() {
+			t.Errorf("%s: %+v", n, m)
+		}
+	}
+	if find(defs, "nested/m3") != nil || find(defs, "m3") != nil {
+		t.Error("a nested mode file counts")
+	}
+	if m := find(defs, "m4"); m.Description != "four" || m.Prompt != "p4" || m.Steps != 9 {
+		t.Errorf("m4 order: %+v", m)
+	}
+	if b := find(defs, "build"); b == nil || rules(b.Rules) != "edit|*|deny" || b.Prompt != "build prompt" {
+		t.Errorf("build: %+v", b)
+	}
+	if p := find(defs, "plan"); p == nil || rules(p.Rules) != "shell|*|deny" {
+		t.Errorf("plan: %+v", p)
+	}
+}
+
+// M6: a later agent key that is not an object keeps the rules of the earlier.
+func TestDuplicateAgentKeyKeepsRules(t *testing.T) {
+	d := newDirs(t)
+	opts := d.withConfig(t, `{"agent": {"g": {"description": "d", "permission": {"edit": "deny"}}}, "agent": 5,
+	  "agents": {"h": {"description": "d", "permission": {"bash": "deny"}}, "h": 7}}`)
+	defs, _ := Load(opts)
+	g, h := find(defs, "g"), find(defs, "h")
+	if g == nil || rules(g.Rules) != "edit|*|deny" || h == nil || rules(h.Rules) != "shell|*|deny" {
+		t.Fatalf("%+v %+v", g, h)
+	}
+}
