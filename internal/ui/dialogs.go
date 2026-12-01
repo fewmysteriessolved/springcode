@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
@@ -227,13 +228,21 @@ func (a *app) permView() string {
 	if a.perm.sub != "" {
 		title = fmt.Sprintf("%s wants to %s %s", a.perm.agent, e.Action, e.Resource)
 	}
-	rows := []string{truncate(title, inner)}
+	rows := []string{truncate(oneLine(printable(title)), inner)}
 	others := e.Others()
 	for _, q := range others {
-		rows = append(rows, truncate(oneLine("also: "+q.Action+" "+strings.Join(q.Resources, "; ")), inner))
+		rows = append(rows, truncate(oneLine(printable("also: "+q.Action+" "+strings.Join(q.Resources, "; "))), inner))
+	}
+	var lines []string
+	for _, l := range splitLines(strings.TrimSpace(e.Resource))[1:] { // the rest of a multi-line command
+		lines = append(lines, truncate(printable(l), inner))
 	}
 	if e.Preview != "" {
-		lines := splitLines(strings.TrimRight(e.Preview, "\n"))
+		for _, l := range splitLines(strings.TrimRight(e.Preview, "\n")) {
+			lines = append(lines, styleDiffLine(truncate(l, inner)))
+		}
+	}
+	if len(lines) > 0 {
 		// At most 20 lines, fewer on a short terminal so the box fits and a
 		// few rows of chat stay visible.
 		limit := min(previewMaxLines, max(a.height-inputHeight-styleInputBox.GetVerticalFrameSize()-a.statusHeight()-4-6-len(others), 3))
@@ -242,10 +251,7 @@ func (a *app) permView() string {
 			hidden = len(lines) - limit
 			lines = lines[:limit]
 		}
-		rows = append(rows, "")
-		for _, l := range lines {
-			rows = append(rows, styleDiffLine(truncate(l, inner)))
-		}
+		rows = append(append(rows, ""), lines...)
 		if hidden > 0 {
 			rows = append(rows, styleDim.Render(fmt.Sprintf("… %d more lines", hidden)))
 		}
@@ -259,6 +265,17 @@ func (a *app) permView() string {
 		rows = append(rows, styleDim.Render(unarmedLine))
 	}
 	return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
+}
+
+// printable replaces what could hide or move text on the terminal, line breaks
+// included, with spaces.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if !unicode.IsGraphic(r) {
+			return ' '
+		}
+		return r
+	}, s)
 }
 
 // truncate cuts s to width columns.

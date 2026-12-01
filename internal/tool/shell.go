@@ -64,6 +64,12 @@ func (shellTool) Requests(c Context, args json.RawMessage) ([]permission.Request
 	return shellRequests(c, a.Command, a.Workdir)
 }
 
+// Headline is the command as written: its resources lack the redirects.
+func (shellTool) Headline(args json.RawMessage) string {
+	a, _ := parseShell(args)
+	return a.Command
+}
+
 func (shellTool) Run(c Context, args json.RawMessage) (Result, error) {
 	a, err := parseShell(args)
 	if err != nil {

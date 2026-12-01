@@ -22,7 +22,7 @@ func (writeTool) Requests(c Context, args json.RawMessage) ([]permission.Request
 	if err := parse(args, &a); err != nil {
 		return nil, err
 	}
-	return pathRequests(c, a.Path, "edit", true), nil
+	return editRequests(c, a.Path), nil
 }
 
 func (writeTool) Preview(c Context, args json.RawMessage) string {

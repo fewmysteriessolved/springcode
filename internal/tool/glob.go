@@ -30,7 +30,7 @@ func (globTool) Requests(c Context, args json.RawMessage) ([]permission.Request,
 	if err := parse(args, &a); err != nil {
 		return nil, err
 	}
-	return external([]string{outside(c, c.Dir, a.Path)}, permission.Request{Action: "glob", Resources: []string{cmp.Or(a.Pattern, "*")}}), nil
+	return pathRequests(c, locate(c.Dir, a.Path), permission.Request{Action: "glob", Resources: []string{cmp.Or(a.Pattern, "*")}}), nil
 }
 
 func (globTool) Run(c Context, args json.RawMessage) (Result, error) {

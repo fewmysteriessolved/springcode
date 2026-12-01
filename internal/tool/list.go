@@ -20,7 +20,9 @@ func (listTool) Requests(c Context, args json.RawMessage) ([]permission.Request,
 	if err := parse(args, &a); err != nil {
 		return nil, err
 	}
-	return pathRequests(c, a.Path, "list", true), nil
+	pl := locate(c.Dir, a.Path)
+	list := permission.Request{Action: "list", Resources: []string{c.Project.Resource(pl.abs)}}
+	return pathRequests(c, pl, append([]permission.Request{list}, fileRequests(c, pl, "read", true)...)...), nil
 }
 
 func (listTool) Run(c Context, args json.RawMessage) (Result, error) {

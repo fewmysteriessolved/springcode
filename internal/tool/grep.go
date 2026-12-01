@@ -37,7 +37,11 @@ func (grepTool) Requests(c Context, args json.RawMessage) ([]permission.Request,
 	if err != nil {
 		return nil, err
 	}
-	return external([]string{outside(c, c.Dir, a.Path)}, permission.Request{Action: "grep", Resources: []string{a.Pattern}}), nil
+	pl := locate(c.Dir, a.Path)
+	// Of a file it prints the content, as read does.
+	reqs := fileRequests(c, pl, "read", !fileExists(pl.abs))
+	reqs = append(reqs, permission.Request{Action: "grep", Resources: []string{a.Pattern}})
+	return pathRequests(c, pl, reqs...), nil
 }
 
 const maxMatchLine = 500

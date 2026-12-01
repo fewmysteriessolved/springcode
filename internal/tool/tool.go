@@ -46,6 +46,12 @@ type Previewer interface {
 	Preview(c Context, args json.RawMessage) string
 }
 
+// Headliner is optionally implemented by tools whose resources don't say all
+// of what a call does. Headline is what the permission dialog shows instead.
+type Headliner interface {
+	Headline(args json.RawMessage) string
+}
+
 type Registry struct {
 	order  []Tool
 	byName map[string]Tool

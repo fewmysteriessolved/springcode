@@ -470,3 +470,21 @@ func TestRulesConcurrentSetDecide(t *testing.T) {
 	check(t, zero, "edit", "a", Allow)
 	check(t, zero.With(nil), "edit", "a", Ask)
 }
+
+// A rule for either name of a resource matches it, the last one winning.
+func TestAlias(t *testing.T) {
+	q := Request{Action: "read", Resources: []string{"/p/s/a"}, Alias: "s/a", DenyOnly: true}
+	for _, tc := range []struct {
+		rules []Rule
+		want  string
+	}{
+		{[]Rule{{Action: "read", Resource: "/p/s/*", Effect: Deny}}, Deny},
+		{[]Rule{{Action: "read", Resource: "*", Effect: Deny}, {Action: "read", Resource: "s/*", Effect: Allow}}, Allow},
+		{[]Rule{{Action: "read", Resource: "s/*", Effect: Allow}, {Action: "read", Resource: "/p/*", Effect: Deny}}, Deny},
+		{[]Rule{{Action: "read", Resource: "/p/*", Effect: Ask}}, Allow},
+	} {
+		if got := NewRules(nil, Set{Global: tc.rules}, nil).Decide(q).Effect; got != tc.want {
+			t.Errorf("%+v: %s, want %s", tc.rules, got, tc.want)
+		}
+	}
+}

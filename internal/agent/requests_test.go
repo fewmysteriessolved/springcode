@@ -230,8 +230,39 @@ func TestEventHeadline(t *testing.T) {
 	}
 	// Only the other spelling asks.
 	asked, _ = callTool(t, rules(false, [3]string{"shell", "ls *", "ask"}), false, "shell", shellArgs("sudo ls x"), false)
-	if len(asked) != 1 || asked[0].Resource != "ls x; x" || len(asked[0].Others()) != 0 || !asked[0].Asks[0].NoAlways {
+	if len(asked) != 1 || asked[0].Resource != "sudo ls x" || len(asked[0].Others()) != 1 || !asked[0].Asks[0].NoAlways {
 		t.Errorf("inner alone: %+v", asked)
+	}
+}
+
+// A prompt for a shell call shows the command as written: a rule's resources
+// lack its redirects.
+func TestPromptShowsRawCommand(t *testing.T) {
+	folder := [3]string{"shell", "*", "allow"}
+	for _, tc := range []struct {
+		name, command string
+		r             permission.Rules
+		plan          bool
+		action        string
+		others        int
+	}{
+		{"redirect", "echo x > main.go", rules(true), false, "shell", 0},
+		{"heredoc", "cat > main.go <<X\npackage x\nX", rules(true), false, "shell", 0},
+		{"plan", "echo x > main.go", rules(false), true, "shell", 0},
+		{"opaque", `eval "echo x" > main.go`, rules(true), false, "shell", 1},
+		{"opaque in plan", `eval "echo x" > main.go`, rules(false), true, "shell", 0},
+		// Answering it with "always" grants the folder, not the shell.
+		{"only the folder", "echo x > /nosuch/f", rules(true, folder), false, "external_directory", 1},
+	} {
+		asked, _ := callTool(t, tc.r, tc.plan, "shell", shellArgs(tc.command), false)
+		if len(asked) != 1 {
+			t.Errorf("%s: %d prompts", tc.name, len(asked))
+			continue
+		}
+		e := asked[0]
+		if e.Resource != tc.command || e.Action != tc.action || len(e.Others()) != tc.others {
+			t.Errorf("%s: %s %q, others %+v", tc.name, e.Action, e.Resource, e.Others())
+		}
 	}
 }
 

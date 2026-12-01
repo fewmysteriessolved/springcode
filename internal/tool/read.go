@@ -25,7 +25,8 @@ func (readTool) Requests(c Context, args json.RawMessage) ([]permission.Request,
 	if err := parse(args, &a); err != nil {
 		return nil, err
 	}
-	return pathRequests(c, a.Path, "read", false), nil
+	pl := locate(c.Dir, a.Path)
+	return pathRequests(c, pl, fileRequests(c, pl, "read", false)...), nil
 }
 
 func (readTool) Run(c Context, args json.RawMessage) (Result, error) {

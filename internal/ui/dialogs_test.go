@@ -393,3 +393,30 @@ func TestPermissionNoAlways(t *testing.T) {
 		t.Error("y did not allow")
 	}
 }
+
+func TestPermissionMultiLineCommand(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	cmd := "cat > main.go <<X\n\tpackage x\x1b[8m\n" + strings.Repeat("line\n", 30) + "X\n"
+	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "shell", Resource: cmd, Reply: make(chan bool, 1),
+		Asks: []permission.Request{{Action: "shell", Resources: []string{"cat"}}}}})
+	if v := m.View(); strings.Contains(v, "\x1b[8m") {
+		t.Error("an escape sequence of the command reached the terminal")
+	}
+	v := plain(m.View())
+	for _, want := range []string{"Allow shell: cat > main.go <<X package x [8m line", "│  package x", "│ line", "more lines", "[y] yes"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("missing %q:\n%s", want, v)
+		}
+	}
+	if h := strings.Count(v, "\n") + 1; h != 30 {
+		t.Errorf("view is %d lines, want 30", h)
+	}
+}
+
+func TestPermissionHeadlineOneLine(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	m, _ = m.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "edit", Resource: "a\r\nb\tc", Reply: make(chan bool, 1)}))
+	if v := plain(m.View()); !strings.Contains(v, "muse wants to edit a b c") {
+		t.Errorf("headline:\n%s", v)
+	}
+}

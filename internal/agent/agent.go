@@ -36,20 +36,26 @@ type ToolEndEvent struct {
 // buffered, so answering never blocks.
 type PermissionEvent struct {
 	ID string
-	// Action and Resource are what the call is about: the last of Asks that
-	// isn't another spelling of a command, its resources joined.
+	// Action is that of the last of Asks that isn't another spelling of a
+	// command, and Resource its resources joined, or a shell call's command
+	// as written.
 	Action, Resource string
 	Asks             []permission.Request // what came out ask
 	Preview          string               // unified diff of the pending change, when the tool can show one
 	Reply            chan<- bool
 }
 
-// Others is Asks without the one Action and Resource show.
+// Others is Asks without the one Action and Resource show. A command stands
+// for its own shell ask, not for a folder or another spelling.
 func (e PermissionEvent) Others() []permission.Request {
 	if len(e.Asks) == 0 {
 		return nil
 	}
 	i := mainAsk(e.Asks)
+	q := e.Asks[i]
+	if (q.Action != "shell" || q.Inner) && strings.Join(q.Resources, "; ") != e.Resource {
+		return e.Asks
+	}
 	return slices.Delete(slices.Clone(e.Asks), i, i+1)
 }
 
@@ -449,6 +455,9 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 		ev := PermissionEvent{ID: c.ID, Asks: decision.Asks, Reply: reply}
 		main := decision.Asks[mainAsk(decision.Asks)]
 		ev.Action, ev.Resource = main.Action, strings.Join(main.Resources, "; ")
+		if h, ok := t.(tool.Headliner); ok {
+			ev.Resource = h.Headline(args)
+		}
 		if p, ok := t.(tool.Previewer); ok {
 			ev.Preview = p.Preview(tc, args)
 		}

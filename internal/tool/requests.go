@@ -23,50 +23,54 @@ func (e *OpaqueError) Error() string {
 	return fmt.Sprintf("This command can't be checked against your shell deny rules (%s). Rewrite it without eval or other dynamic execution.", e.Reason)
 }
 
-// resolve makes p absolute against the working directory ("" means the
-// directory itself).
-func resolve(c Context, p string) string { return resolveFrom(c.Dir, p) }
-
-func resolveFrom(dir, p string) string {
-	p, _ = expandHome(p)
-	if filepath.IsAbs(p) {
-		return filepath.Clean(p)
-	}
-	return filepath.Join(dir, p)
+// place is where a path argument points. What opens a path and what asks for
+// it both use locate, so it has one meaning.
+type place struct {
+	abs     string
+	written string // the path as given when it is ~name, which only a shell knows
 }
 
-// expandHome expands ~ and ~/…. It reports false for ~name, which only a shell
-// knows, and returns it as it is.
-func expandHome(p string) (string, bool) {
-	rest, ok := strings.CutPrefix(p, "~")
-	if !ok {
-		return p, true
+// locate resolves p against dir ("" means dir itself). ~ and ~/… are the home
+// folder; ~name is an ordinary file name here.
+func locate(dir, p string) place {
+	pl := place{}
+	if rest, ok := strings.CutPrefix(p, "~"); ok {
+		home, err := os.UserHomeDir()
+		if err == nil && (rest == "" || rest[0] == '/') {
+			p = home + rest
+		} else {
+			pl.written = p
+		}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || rest != "" && rest[0] != '/' {
-		return p, false
+	if pl.abs = filepath.Clean(p); !filepath.IsAbs(p) {
+		pl.abs = filepath.Join(dir, p)
 	}
-	return home + rest, true
+	return pl
 }
 
-// outside is the folder of p, relative to dir, as external_directory rules
-// name it. It is "" inside the project.
-func outside(c Context, dir, p string) string {
-	if _, ok := expandHome(p); !ok {
-		return p
+// resolve makes p absolute against the working directory.
+func resolve(c Context, p string) string { return locate(c.Dir, p).abs }
+
+// folders are the names external_directory rules have for pl's folder when it
+// is outside the project. ~name always counts as outside, as it is written.
+func (pl place) folders(c Context, isDir bool) []string {
+	var out []string
+	if pl.written != "" {
+		out = append(out, pl.written)
 	}
-	abs := resolveFrom(dir, p)
-	if st, err := os.Stat(abs); err == nil && st.IsDir() {
-		return outsideDir(c, abs, abs)
+	if c.Project.Inside(pl.abs) {
+		return out
 	}
-	return outsideDir(c, abs, filepath.Dir(abs))
+	folder := pl.abs
+	if !isDir {
+		folder = filepath.Dir(folder)
+	}
+	return append(out, filepath.ToSlash(filepath.Join(folder, "*")))
 }
 
-func outsideDir(c Context, abs, folder string) string {
-	if c.Project.Inside(abs) {
-		return ""
-	}
-	return filepath.ToSlash(filepath.Join(folder, "*"))
+func isDir(abs string) bool {
+	st, err := os.Stat(abs)
+	return err == nil && st.IsDir()
 }
 
 // external is the request for folders outside the project, followed by reqs.
@@ -88,38 +92,50 @@ func unique(texts []string) []string {
 	return out
 }
 
-// pathRequests asks for the folder of p when it is outside, then for each
-// action on p.
-func pathRequests(c Context, p, action string, readDeny bool) []permission.Request {
-	res := []string{c.Project.Resource(resolve(c, p))}
-	reqs := []permission.Request{{Action: action, Resources: res}}
-	if readDeny {
-		reqs = append(reqs, permission.Request{Action: "read", Resources: res, DenyOnly: true})
+// pathRequests is reqs after the request for the folder of pl, if outside.
+func pathRequests(c Context, pl place, reqs ...permission.Request) []permission.Request {
+	return external(pl.folders(c, isDir(pl.abs)), reqs...)
+}
+
+// fileRequests asks for an action on a file. Inside the project rules know it
+// by a relative name; a deny of its absolute name counts as well.
+func fileRequests(c Context, pl place, action string, denyOnly bool) []permission.Request {
+	rel, abs := c.Project.Resource(pl.abs), filepath.ToSlash(pl.abs)
+	reqs := []permission.Request{{Action: action, Resources: []string{rel}, DenyOnly: denyOnly}}
+	if rel != abs {
+		reqs = append(reqs, permission.Request{Action: action, Resources: []string{abs}, Alias: rel, DenyOnly: true})
 	}
-	return external([]string{outside(c, c.Dir, p)}, reqs...)
+	return reqs
+}
+
+// editRequests asks for the change of a file, which needs it readable.
+func editRequests(c Context, p string) []permission.Request {
+	pl := locate(c.Dir, p)
+	return pathRequests(c, pl, append(fileRequests(c, pl, "edit", false), fileRequests(c, pl, "read", true)...)...)
 }
 
 // shellRequests asks for the folders outside the project a command names, for
 // its commands, and for their other spellings.
 func shellRequests(c Context, command, workdir string) ([]permission.Request, error) {
-	dir := resolve(c, workdir)
-	at := workdir // ~name
-	if _, ok := expandHome(workdir); ok {
-		at = outsideDir(c, dir, dir)
-	}
+	dir := locate(c.Dir, workdir)
+	folders := dir.folders(c, true)
 	scan := shellscan.Scan(command)
 	if scan.Opaque != "" {
 		reqs := []permission.Request{{Action: "external_directory", Resources: []string{"*"}, NoAlways: true}}
-		if at != "" {
-			// "*" doesn't meet a deny on this folder.
-			reqs = append(reqs, permission.Request{Action: "external_directory", Resources: []string{at}, NoAlways: true})
+		if len(folders) > 0 {
+			// "*" doesn't meet a deny on the folder it starts in.
+			reqs = append(reqs, permission.Request{Action: "external_directory", Resources: folders, NoAlways: true})
 		}
 		reqs = append(reqs, permission.Request{Action: "shell", Resources: []string{command}, NoAlways: true})
 		return nil, &OpaqueError{Reason: scan.Opaque, Requests: reqs}
 	}
-	folders := []string{at}
 	for _, p := range scan.Paths {
-		folders = append(folders, outside(c, dir, p))
+		pl := locate(dir.abs, p)
+		if pl.written != "" {
+			folders = append(folders, pl.written) // the shell expands it
+			continue
+		}
+		folders = append(folders, pl.folders(c, isDir(pl.abs))...)
 	}
 	// Save is never nil: "always" for a command without a prefix must not
 	// become a grant for every command.

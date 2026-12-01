@@ -17,7 +17,9 @@ type Request struct {
 	Save      []string // what "always" persists; nil: session only
 	Inner     bool     // only a non-universal configured rule counts, when it is the last match; else allow
 	DenyOnly  bool     // only a deny counts
-	NoAlways  bool     // "always" answers, given or saved, do not settle it
+	// Alias is another name of the one resource: a rule for either matches.
+	Alias    string
+	NoAlways bool // "always" answers, given or saved, do not settle it
 }
 
 // Decision is the outcome for a whole call. Asks holds the requests that
@@ -178,11 +180,14 @@ func (s *state) configured(action string) []Rule {
 	return append(out, s.layers...)
 }
 
-// last is the last of rules matching; without one, nothing matched.
-func last(rules []Rule, action, resource string) (Rule, bool) {
+// last is the last of rules matching one of the names; without one, nothing
+// matched.
+func last(rules []Rule, action string, names ...string) (Rule, bool) {
 	for i := len(rules) - 1; i >= 0; i-- {
-		if rules[i].matches(action, resource) {
-			return rules[i], true
+		for _, name := range names {
+			if rules[i].matches(action, name) {
+				return rules[i], true
+			}
 		}
 	}
 	return Rule{Action: action, Resource: "*", Effect: Ask}, false
@@ -208,10 +213,10 @@ func (r Rules) decider(action string) decider {
 	return d
 }
 
-func (d decider) rule(action, resource string) Rule {
-	by, ok := last(d.configured, action, resource)
+func (d decider) rule(action string, names ...string) Rule {
+	by, ok := last(d.configured, action, names...)
 	if !ok {
-		by, _ = last(d.defaults, action, resource)
+		by, _ = last(d.defaults, action, names...)
 	}
 	return by
 }
@@ -226,7 +231,11 @@ func (d decider) resource(q Request, resource string) Rule {
 		}
 		return by
 	}
-	by := d.rule(q.Action, resource)
+	names := []string{resource}
+	if q.Alias != "" {
+		names = append(names, q.Alias)
+	}
+	by := d.rule(q.Action, names...)
 	if by.Effect != Ask {
 		return by
 	}
