@@ -295,7 +295,9 @@ func TestSubagentRequestName(t *testing.T) {
 }
 
 // M4: a deny a later universal rule overrides doesn't refuse an opaque
-// command.
+// command, when external_directory is allowed too (the third rule): `*`
+// denies external_directory as well, so without it the command is refused
+// (see TestOpaqueRefusedWhenUniversalDeny).
 func TestOpaqueAllowedWhenDenyOverridden(t *testing.T) {
 	r := rules(false, [3]string{"*", "*", "deny"}, [3]string{"bash", "*", "allow"}, [3]string{"external_directory", "*", "allow"})
 	asked, got := callTool(t, r, false, "shell", shellArgs(`eval "echo hi"`), false)
@@ -319,5 +321,22 @@ func TestOpaqueRefusedWithExternalDirectoryDeny(t *testing.T) {
 	both := rules(false, [3]string{"external_directory", other + "/*", "deny"}, [3]string{"shell", "rm *", "deny"})
 	if asked, got := callTool(t, both, false, "shell", shellArgs(`eval "echo hi"`), true); len(asked) > 0 || got != opaqueRefusal {
 		t.Errorf("both: %d prompts, result %q", len(asked), got)
+	}
+}
+
+// Residual 4: `*: deny` with only bash allowed also denies
+// external_directory, so the command is still refused, and the model is told
+// it is the external_directory rules that can't be checked.
+func TestOpaqueRefusedWhenUniversalDeny(t *testing.T) {
+	const want = "This command can't be checked against your external_directory deny rules (eval runs commands that aren't visible). Rewrite it without eval or other dynamic execution."
+	r := rules(false, [3]string{"*", "*", "deny"}, [3]string{"bash", "*", "allow"})
+	asked, got := callTool(t, r, false, "shell", shellArgs(`eval "echo hi"`), true)
+	if len(asked) > 0 || got != want {
+		t.Errorf("%d prompts, result %q", len(asked), got)
+	}
+	// A deny of shell itself keeps the shell message.
+	r = rules(false, [3]string{"*", "*", "deny"})
+	if _, got := callTool(t, r, false, "shell", shellArgs(`eval "echo hi"`), true); got != opaqueRefusal {
+		t.Errorf("shell deny: %q", got)
 	}
 }

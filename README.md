@@ -118,6 +118,9 @@ of opencode or its `permissions` list. The last matching rule wins:
 - When you have a `shell` or `external_directory` deny rule, a command
   springcode can't analyse (for example `eval`, `source`, `... | sh`, or a
   variable as the command name) is refused, and the model is told to rewrite it.
+  A `"*": "deny"` counts too, because it denies `external_directory` as well:
+  `{"*": "deny", "bash": "allow"}` refuses such a command, unless
+  `external_directory` is allowed again after it.
 - A `/config` row decided by a project file, an agent or a locked rule shows
   `(set by <file>)` and can't be changed there; change it in that file. A row
   you switch to deny does not cancel a more specific `allow` (`"git *": "allow"`)

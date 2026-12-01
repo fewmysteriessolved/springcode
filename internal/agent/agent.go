@@ -437,10 +437,18 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 			return finish(tool.Result{Output: msg}, nil, msg)
 		}
 		if a.Rules.HasDeny("external_directory") {
-			// A deny the call surely meets is a plain deny; any other can't
-			// be checked without the command's paths.
+			// A deny of the working folder is a plain deny. The deny that
+			// meets the unknown paths (a pattern, or `*`, which denies
+			// external_directory as in opencode) can't be checked without
+			// them.
 			msg := opaque.ExternalMessage()
-			if a.Rules.Decide(opaque.Requests...).Effect == permission.Deny {
+			var known []permission.Request
+			for _, q := range opaque.Requests {
+				if q.Action != "external_directory" || len(q.Resources) != 1 || q.Resources[0] != "*" {
+					known = append(known, q)
+				}
+			}
+			if a.Rules.Decide(known...).Effect == permission.Deny {
 				msg = "denied by config"
 			}
 			return finish(tool.Result{Output: msg}, nil, msg)
