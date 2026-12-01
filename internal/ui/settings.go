@@ -64,7 +64,7 @@ type mcpView struct {
 const mcpEmpty = `no MCP servers configured — add them under "mcp" in springcode.jsonc`
 
 func (a *app) openMCP() {
-	a.cfgv, a.dlg, a.menu, a.skv = nil, nil, nil, nil
+	a.cfgv, a.dlg, a.menu, a.skv, a.pmv = nil, nil, nil, nil, nil
 	a.mcpv = &mcpView{}
 }
 
@@ -358,7 +358,7 @@ type cfgRow struct {
 }
 
 func (a *app) openConfig() {
-	a.mcpv, a.dlg, a.menu, a.skv = nil, nil, nil, nil
+	a.mcpv, a.dlg, a.menu, a.skv, a.pmv = nil, nil, nil, nil, nil
 	a.cfgv = &configView{}
 }
 
@@ -689,7 +689,7 @@ type skillsView struct {
 const skillsEmpty = "no skills found — add a folder with a SKILL.md under .opencode/skills"
 
 func (a *app) openSkills() {
-	a.mcpv, a.cfgv, a.dlg, a.menu = nil, nil, nil, nil
+	a.mcpv, a.cfgv, a.dlg, a.menu, a.pmv = nil, nil, nil, nil, nil
 	a.skv = &skillsView{}
 }
 

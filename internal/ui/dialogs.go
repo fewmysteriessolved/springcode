@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -196,6 +197,8 @@ func (a *app) dialogView() string {
 		box = a.configViewBox()
 	case a.skv != nil:
 		box = a.skillsViewBox()
+	case a.pmv != nil:
+		box = a.permissionsViewBox()
 	case a.menu != nil:
 		box = a.menuView()
 	default:
@@ -215,14 +218,19 @@ func (a *app) permView() string {
 	if a.perm == nil {
 		return ""
 	}
+	rows, _ := a.permRows()
+	if !a.perm.armed {
+		rows = append(rows, styleDim.Render(unarmedLine))
+	}
+	return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
+}
+
+// permRows is the open request's rows, and whether they offer "always".
+func (a *app) permRows() (rows []string, always bool) {
 	e := a.perm.ev
 	inner := max(a.chatWidth()-stylePermBox.GetHorizontalFrameSize(), 10)
 	if l := a.perm.load; l != nil {
-		rows := []string{truncate(fmt.Sprintf("load %s on %s? y/n", l.Model, l.Provider), inner), "", "[y] yes  [n] no"}
-		if !a.perm.armed {
-			rows = append(rows, styleDim.Render(unarmedLine))
-		}
-		return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
+		return []string{truncate(fmt.Sprintf("load %s on %s? y/n", l.Model, l.Provider), inner), "", keysNoAlways}, false
 	}
 	resource := strings.TrimSpace(e.Resource)
 	title := fmt.Sprintf("Allow %s: %s?", e.Action, resource)
@@ -232,8 +240,9 @@ func (a *app) permView() string {
 	// At most 20 lines below the headline, fewer on a short terminal so the
 	// box fits and a few rows of chat stay visible.
 	others := e.Others()
-	limit := min(previewMaxLines, max(a.height-inputHeight-styleInputBox.GetVerticalFrameSize()-a.statusHeight()-4-6-len(others), 3))
-	var rows []string
+	keys, always := permKeys(e, inner)
+	room := a.height - inputHeight - styleInputBox.GetVerticalFrameSize() - a.statusHeight()
+	limit := min(previewMaxLines, max(room-4-6-len(others)-(len(keys)-1), 3))
 	add := func(lines []string) {
 		if n := len(lines); n > limit {
 			lines = append(lines[:limit:limit], styleDim.Render(fmt.Sprintf("… %d more lines", n-limit)))
@@ -270,15 +279,55 @@ func (a *app) permView() string {
 		rows = append(rows, "")
 		add(lines)
 	}
-	keys := "[y] yes  [a] always this session  [n] no"
+	// Besides the rows: the blank, the unarmed line and one line of chat.
+	if len(keys) > 1 && len(rows)+len(keys)+stylePermBox.GetVerticalFrameSize()+3 > room {
+		keys, always = []string{keysNoAlways}, false // not all of what it saves would show
+	}
+	return append(append(rows, ""), keys...), always
+}
+
+const keysNoAlways = "[y] yes  [n] no"
+
+// permKeys is the rows that name the keys, at most width wide, and whether one
+// is "always".
+func permKeys(e agent.PermissionEvent, width int) ([]string, bool) {
 	if e.NoAlways() {
-		keys = "[y] yes  [n] no"
+		return []string{keysNoAlways}, false
 	}
-	rows = append(rows, "", keys)
-	if !a.perm.armed {
-		rows = append(rows, styleDim.Render(unarmedLine))
+	always := alwaysText(e.Asks)
+	if line := "[y] yes  " + always + "  [n] no"; ansi.StringWidth(line) <= width {
+		return []string{line}, true
 	}
-	return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
+	return append([]string{keysNoAlways}, splitLines(ansi.Wrap(always, width, ""))...), true
+}
+
+// alwaysText says what "always" would remember: prefixes that are saved, and
+// actions, which need no naming when there is only one.
+func alwaysText(asks []permission.Request) string {
+	var save, grant []string
+	add := func(to *[]string, text string) {
+		if text = printable(text); !slices.Contains(*to, text) {
+			*to = append(*to, text)
+		}
+	}
+	for _, q := range asks {
+		for _, p := range q.Save {
+			add(&save, p)
+		}
+		if q.Save == nil {
+			add(&grant, q.Action)
+		}
+	}
+	session := "this session: " + strings.Join(grant, ", ")
+	switch {
+	case len(save) == 0 && len(grant) == 1:
+		return "[a] always this session"
+	case len(save) == 0:
+		return "[a] always " + session
+	case len(grant) == 0:
+		return "[a] always in this project: " + strings.Join(save, ", ")
+	}
+	return "[a] always in this project: " + strings.Join(save, ", ") + "; " + session
 }
 
 // printable replaces what could hide or move text on the terminal, line breaks
@@ -318,7 +367,7 @@ func (a *app) queuePerm(p *permDialog) {
 // showPerm shows p and makes room for it.
 func (a *app) showPerm(p *permDialog) {
 	// Someone is waiting: close anything else that would hide the box.
-	a.menu, a.mcpv, a.cfgv, a.skv = nil, nil, nil, nil
+	a.menu, a.mcpv, a.cfgv, a.skv, a.pmv = nil, nil, nil, nil, nil
 	a.slashOff, a.atOff = a.input.Value(), a.input.Value()
 	a.exitArmed = false
 	p.armed = a.typingIdle()
@@ -395,21 +444,18 @@ func (a *app) dropParentPerms() {
 }
 
 // answerPermission replies to the open request and shows the next one. An
-// answer to the main agent resumes reading its events.
+// answer to the main agent resumes reading its events. An "always" that can't
+// be saved allows this call only.
 func (a *app) answerPermission(allow, always bool) tea.Cmd {
 	p := a.perm
 	e := p.ev
-	switch {
-	case p.load != nil:
+	if p.load != nil {
 		p.load.Reply <- allow
-	case p.sub != "":
-		if always && a.deps.Runner != nil {
-			a.deps.Runner.Allow(p.sub, e.Action)
-		}
-		e.Reply <- allow
-	default:
-		if always && a.deps.Agent != nil {
-			_ = a.deps.Agent.Rules.Always([]permission.Request{{Action: e.Action}}) // nothing to save, so it cannot fail
+	} else {
+		if always {
+			if err := a.remember(p); err != nil {
+				a.note("✗ not saved, allowed once: " + oneLine(err.Error()))
+			}
 		}
 		e.Reply <- allow
 	}
@@ -420,12 +466,23 @@ func (a *app) answerPermission(allow, always bool) tea.Cmd {
 	return a.wait(a.events)
 }
 
+// remember records "always" for all of p's asks.
+func (a *app) remember(p *permDialog) error {
+	switch {
+	case p.sub != "" && a.deps.Runner != nil:
+		return a.deps.Runner.Always(p.sub, p.ev.Asks)
+	case p.sub == "" && a.deps.Agent != nil:
+		return a.deps.Agent.Rules.Always(p.ev.Asks)
+	}
+	return nil
+}
+
 func (a *app) onPermissionKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.String() {
 	case "y":
 		return a, a.answerPermission(true, false)
 	case "a":
-		if a.perm.load != nil || a.perm.ev.NoAlways() {
+		if _, always := a.permRows(); !always {
 			return a, nil // y/n only
 		}
 		return a, a.answerPermission(true, true)

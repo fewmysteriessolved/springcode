@@ -221,16 +221,16 @@ func TestAlwaysSaveFails(t *testing.T) {
 	check(t, r, "external_directory", "/x/*", Ask)
 }
 
-// Without a Saver, an answer that should be saved is not remembered at all:
+// Without a Saver, an answer that should be saved fails like any save:
 // "git commit *" must not become every shell command.
 func TestAlwaysSaveWithoutSaver(t *testing.T) {
 	r := manual()
 	err := r.Always([]Request{req("external_directory", "/x/*"), {Action: "shell", Resources: []string{"ls"}, Save: []string{"ls *"}}})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("no error")
 	}
 	check(t, r, "shell", "ls", Ask)
-	check(t, r, "external_directory", "/x/*", Allow)
+	check(t, r, "external_directory", "/x/*", Ask)
 }
 
 func TestSwitchPlacement(t *testing.T) {

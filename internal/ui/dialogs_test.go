@@ -94,7 +94,8 @@ func permissionRun(replies chan bool, n int) func(context.Context, string, chan<
 	return func(ctx context.Context, text string, out chan<- agent.Event) {
 		for i := 0; i < n; i++ {
 			rc := make(chan bool, 1)
-			out <- agent.PermissionEvent{ID: "p", Action: "shell", Resource: "go test ./...", Reply: rc}
+			out <- agent.PermissionEvent{ID: "p", Action: "edit", Resource: "a.go", Reply: rc,
+				Asks: []permission.Request{{Action: "edit", Resources: []string{"a.go"}}}}
 			replies <- <-rc
 		}
 		out <- agent.TurnDoneEvent{}
@@ -122,7 +123,7 @@ func TestPermissionYes(t *testing.T) {
 		}
 	}
 	v := plain(m.View())
-	if !strings.Contains(v, "Allow shell: go test ./...?") || !strings.Contains(v, "[y] yes  [a] always this session  [n] no") {
+	if !strings.Contains(v, "Allow edit: a.go?") || !strings.Contains(v, "[y] yes  [a] always this session  [n] no") {
 		t.Fatalf("dialog missing:\n%s", v)
 	}
 	m, cmd = press(m, "y")
@@ -152,8 +153,8 @@ func TestPermissionAlways(t *testing.T) {
 	if !<-replies {
 		t.Error("expected true reply")
 	}
-	if decide(ag.Rules, "shell", "anything") != permission.Allow {
-		t.Error("shell not allowed for the session")
+	if decide(ag.Rules, "edit", "anything") != permission.Allow {
+		t.Error("edit not allowed for the session")
 	}
 	if m.(*app).perm != nil {
 		t.Error("dialog open")
@@ -356,7 +357,7 @@ func TestPermissionListsOtherAsks(t *testing.T) {
 			{Action: "shell", Resources: []string{"cat /etc/x"}, Save: []string{"cat *"}},
 		}}})
 	v := plain(m.View())
-	for _, want := range []string{"Allow shell: cat /etc/x?", "also: external_directory /etc/*; /long", "…", "[a] always this session"} {
+	for _, want := range []string{"Allow shell: cat /etc/x?", "also: external_directory /etc/*; /long", "…", "[a] always in this project: cat *; this session: external_directory"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("missing %q:\n%s", want, v)
 		}

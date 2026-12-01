@@ -59,9 +59,10 @@ func (e PermissionEvent) Others() []permission.Request {
 	return slices.Delete(slices.Clone(e.Asks), i, i+1)
 }
 
-// NoAlways reports whether the event must not be answered with "always".
+// NoAlways reports whether the event must not be answered with "always": all
+// of its asks must be possible to remember.
 func (e PermissionEvent) NoAlways() bool {
-	return slices.ContainsFunc(e.Asks, func(q permission.Request) bool { return q.NoAlways })
+	return len(e.Asks) == 0 || slices.ContainsFunc(e.Asks, func(q permission.Request) bool { return !q.CanAlways() })
 }
 
 // ReasoningEvent is streamed thinking. It is only for display timing: it is

@@ -182,18 +182,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 	mode := new(permission.Mode)
 	mode.SetManual(manual || !auto && spring.Approval == config.ApprovalManual)
 
+	proj := project.Find(cwd)
+	// Trouble with the saved answers never stops the app.
+	var notes []string
+	saved, err := permission.OpenSaved(data, proj.Root)
+	if err != nil {
+		notes = append(notes, err.Error())
+	}
+
 	ag := &agent.Agent{
 		Provider: provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil),
 		Model:    model.ModelID,
 		Extra:    mgr.Tools,
-		Rules:    permission.NewRules(mode, cfg.Permissions, nil),
+		Rules:    permission.NewRules(mode, cfg.Permissions, saved),
 		Session:  sess,
 		Dir:      cwd,
-		Project:  project.Find(cwd),
+		Project:  proj,
 	}
 
 	// Agents and skills: a bad file is skipped with a note, never fatal.
-	var notes []string
 	defs, errs := agents.Load(agents.LoadOptions{
 		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
 		ProjectDir: cwd, Source: spring.ConfigSource, Blocks: cfg.AgentBlocks,
@@ -250,6 +257,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Agents:       defs,
 		LoadAsks:     asks,
 		Skills:       allSkills,
+		Saved:        saved,
 		Notes:        notes,
 	}
 	// Cell motion is enough: the chat viewport only needs wheel events.

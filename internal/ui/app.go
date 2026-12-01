@@ -16,6 +16,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
@@ -52,7 +53,10 @@ type Deps struct {
 	// Skills are every discovered skill, disabled ones too; /skills turns
 	// them on and off.
 	Skills []skills.Skill
-	// Notes are shown in the chat at startup (skipped agent and skill files).
+	// Saved are the project's saved "always" answers; nil means none.
+	Saved *permission.Saved
+	// Notes are shown in the chat at startup (skipped agent and skill files,
+	// unreadable saved answers).
 	Notes []string
 }
 
@@ -112,6 +116,7 @@ type app struct {
 	pickDefault  bool              // the model picker chooses the default model
 	pendingRules map[string]string // /config permission changes waiting for the turn to end
 	skv          *skillsView       // open /skills box
+	pmv          *permissionsView  // open /permissions box
 	skillsDirty  bool              // a /skills change waits for the turn to end
 
 	subs        map[string]*item  // sub-agent rows by ID
@@ -372,7 +377,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // the event itself; follow is dropped when it leaves the bottom so new output
 // does not yank the view back down, and restored once it reaches the bottom.
 func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.menu != nil {
+	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.pmv != nil || a.menu != nil {
 		return a, nil // an open box owns the screen; the chat is not visible
 	}
 	var cmd tea.Cmd
@@ -412,6 +417,8 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.onConfigKey(m)
 	case a.skv != nil:
 		return a.onSkillsKey(m)
+	case a.pmv != nil:
+		return a.onPermissionsKey(m)
 	case a.menu != nil:
 		return a.onMenuKey(m)
 	}

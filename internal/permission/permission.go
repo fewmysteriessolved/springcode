@@ -3,6 +3,8 @@
 package permission
 
 import (
+	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -21,6 +23,23 @@ type Request struct {
 	// either matches. It only counts for matching and is never saved or shown.
 	Alias    string
 	NoAlways bool // "always" answers, given or saved, do not settle it
+}
+
+// CanAlways reports whether an "always" answer may be offered: for a shell
+// request only when what it saves covers every resource.
+func (q Request) CanAlways() bool {
+	if q.NoAlways || q.Inner {
+		return false
+	}
+	if q.Save == nil && NormalizeAction(q.Action) != "shell" {
+		return true
+	}
+	for _, res := range q.Resources {
+		if !slices.ContainsFunc(q.Save, func(p string) bool { return Match(res, p, false) }) {
+			return false
+		}
+	}
+	return len(q.Save) > 0 && len(q.Resources) > 0
 }
 
 // Decision is the outcome for a whole call. Asks holds the requests that
@@ -288,9 +307,11 @@ func (r Rules) Decide(reqs ...Request) Decision {
 	return out
 }
 
+var errNoSaver = errors.New("there is no place to save always answers")
+
 // Always records an "always" answer. What a request wants saved goes to the
-// Saver, and without one is not remembered. The others are granted for the
-// session, for every resource of the action, unless saving fails.
+// Saver; without one that fails. The others are granted for the session, for
+// every resource of the action, unless saving fails.
 func (r *Rules) Always(asks []Request) error {
 	r.init()
 	var save []Rule
@@ -307,7 +328,10 @@ func (r *Rules) Always(asks []Request) error {
 			grant = append(grant, action)
 		}
 	}
-	if len(save) > 0 && r.saved != nil {
+	if len(save) > 0 {
+		if r.saved == nil {
+			return errNoSaver
+		}
 		if err := r.saved.Add(save); err != nil {
 			return err
 		}
@@ -318,6 +342,14 @@ func (r *Rules) Always(asks []Request) error {
 		r.s.granted[a] = true
 	}
 	return nil
+}
+
+// ClearGrants ends the session's "always" grants. What is saved stays.
+func (r *Rules) ClearGrants() {
+	r.init()
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	clear(r.s.granted)
 }
 
 // SetSwitch sets an action's switch, for this Rules value and any copy

@@ -486,7 +486,8 @@ func (a *app) subsBusy() bool {
 
 // leaveSession ends the sub-agents' part in the current session before
 // another replaces it: results not yet sent are added to its history, so
-// the file stays complete, and the rows are forgotten.
+// the file stays complete, and the rows are forgotten. So are the session's
+// "always" answers.
 func (a *app) leaveSession() {
 	if r, ag := a.deps.Runner, a.deps.Agent; r != nil && ag != nil && ag.Session != nil {
 		for _, m := range r.TakeResults() {
@@ -497,6 +498,7 @@ func (a *app) leaveSession() {
 		}
 	}
 	a.subs, a.subOrder, a.subCalls, a.autoPending = nil, nil, nil, false
+	a.clearGrants()
 }
 
 // subsWorking reports whether a sub-agent is queued, waiting or running.
@@ -611,6 +613,18 @@ func (a *app) syncRunnerBase() {
 	if r := a.deps.Runner; r != nil {
 		r.SetBase(&agent.Base{Tools: a.base.tools, Extra: a.base.extra, Rules: a.base.rules})
 	}
+}
+
+// clearGrants ends the main agent's session grants and, while a primary agent
+// runs, those of its own setup too.
+func (a *app) clearGrants() {
+	if a.deps.Agent == nil {
+		return
+	}
+	if _, ok := a.primary(a.applied); ok {
+		a.base.rules.ClearGrants()
+	}
+	a.deps.Agent.Rules.ClearGrants()
 }
 
 // setRule changes an action's switch for the main agent and, while a primary

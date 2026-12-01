@@ -308,9 +308,10 @@ func TestSubPermissionLabel(t *testing.T) {
 	a := m.(*app)
 	a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
 	reply := make(chan bool, 1)
-	a.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "shell", Resource: "make", Reply: reply}))
+	a.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "edit", Resource: "make", Reply: reply,
+		Asks: []permission.Request{{Action: "edit", Resources: []string{"make"}}}}))
 	v := plain(a.View())
-	if !strings.Contains(v, "muse wants to shell make") || !strings.Contains(v, "[y] yes  [a] always this session  [n] no") {
+	if !strings.Contains(v, "muse wants to edit make") || !strings.Contains(v, "[y] yes  [a] always this session  [n] no") {
 		t.Fatalf("label wrong:\n%s", v)
 	}
 	// The sub-agent is cancelled while its prompt shows: the prompt goes.

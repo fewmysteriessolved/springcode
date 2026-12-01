@@ -730,7 +730,9 @@ func TestChildPermissionsOverlay(t *testing.T) {
 		if e.Agent != "muse" || p.Action != "edit" || p.ID != "w1" {
 			bad.Store(toJSON(e))
 		}
-		r.Allow(e.ID, p.Action) // "always", for this agent only
+		if err := r.Always(e.ID, p.Asks); err != nil { // for this agent only
+			bad.Store(err.Error())
+		}
 		p.Reply <- true
 	})
 	id, err := r.Start(context.Background(), "muse", "d", "p", "", true)
@@ -1079,5 +1081,77 @@ func TestCloseWithinBounded(t *testing.T) {
 	close(stuck)
 	if !r.CloseWithin(5 * time.Second) {
 		t.Fatal("not closed once the sub-agent let go")
+	}
+}
+
+// A sub-agent's shell answer is the project's: every agent has it. Its session
+// grants stay its own.
+func TestSubagentSharesSavedNotSession(t *testing.T) {
+	data := t.TempDir()
+	saved, err := permission.OpenSaved(data, "/p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	mode := new(permission.Mode)
+	mode.SetManual(true)
+	a.Rules = permission.NewRules(mode, permission.Set{}, saved)
+	muse := &fakeProv{reply: func(_ context.Context, n int, _ provider.Request) []provider.Event {
+		switch n {
+		case 0:
+			return callsReply(provider.ToolCall{ID: "s1", Name: "shell", Args: `{"command":"echo hi"}`},
+				provider.ToolCall{ID: "w1", Name: "write", Args: `{"path":"b.txt","content":"one"}`},
+				provider.ToolCall{ID: "w2", Name: "write", Args: `{"path":"c.txt","content":"two"}`})
+		case 2:
+			return callsReply(provider.ToolCall{ID: "s2", Name: "shell", Args: `{"command":"echo again"}`},
+				provider.ToolCall{ID: "w3", Name: "write", Args: `{"path":"d.txt","content":"three"}`})
+		}
+		return textReply("done")
+	}}
+	var r *Runner
+	var mu sync.Mutex
+	var asked []string
+	r = newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, func(e SubEvent, p PermissionEvent) {
+		mu.Lock()
+		asked = append(asked, p.ID)
+		mu.Unlock()
+		if err := r.Always(e.ID, p.Asks); err != nil {
+			t.Error(err)
+		}
+		p.Reply <- true
+	})
+	for range 2 {
+		id, err := r.Start(context.Background(), "muse", "d", "p", "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		col.waitDone(t, id)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(asked, " "); got != "s1 w1 w3" {
+		t.Errorf("asked %s", got)
+	}
+	if decide(a.Rules, "shell", "echo x") != "allow" || decide(a.Rules, "shell", "ls") != "ask" || decide(a.Rules, "edit", "x") != "ask" {
+		t.Error("the main agent's rules are wrong")
+	}
+	if err := saved.Remove(saved.Rules()[0]); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.children {
+		if decide(c.ag.Rules, "shell", "echo x") != "ask" {
+			t.Error("a sub-agent keeps the removed answer")
+		}
+	}
+}
+
+func TestAlwaysUnknownSubagent(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	r := newRunner(t, a, nil, nil, 1, nil)
+	if r.Always("nosuch", []permission.Request{{Action: "edit"}}) == nil {
+		t.Error("no error")
 	}
 }

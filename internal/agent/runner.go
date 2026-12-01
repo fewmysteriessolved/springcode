@@ -518,14 +518,17 @@ func (r *Runner) CancelFromModel() {
 	}
 }
 
-// Allow is "always" for one sub-agent: it allows action in that agent's
-// rules only. Call it before answering that agent's PermissionEvent.
-func (r *Runner) Allow(id, action string) {
+// Always is "always" for the asks of one sub-agent's PermissionEvent: what is
+// saved counts for the project, the rest in that agent's rules only. Call it
+// before answering the event.
+func (r *Runner) Always(id string, asks []permission.Request) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if c, ok := r.children[id]; ok {
-		_ = c.ag.Rules.Always([]permission.Request{{Action: action}}) // nothing to save, so it cannot fail
+	c, ok := r.children[id]
+	r.mu.Unlock() // saving may wait for another process
+	if !ok {
+		return fmt.Errorf("unknown sub-agent session %q", id)
 	}
+	return c.ag.Rules.Always(asks)
 }
 
 // emit queues e for Events without blocking. One pump goroutine at a time
