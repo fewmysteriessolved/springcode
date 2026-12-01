@@ -388,11 +388,14 @@ func chunkError(c chunk, key string) error {
 	}
 	var msg string
 	var codes []string
+	status := 0
 	var obj struct {
-		Message string `json:"message"`
+		Message string          `json:"message"`
+		Code    json.RawMessage `json:"code"`
 	}
 	if json.Unmarshal(raw, &obj) == nil {
 		msg = obj.Message
+		status = numericStatus(obj.Code)
 		codes = codesOf([]byte(`{"error":`+string(raw)+`}`), "")
 	} else {
 		var s string
@@ -410,7 +413,28 @@ func chunkError(c chunk, key string) error {
 		msg = "stream error"
 	}
 	codes = append(codes, codesOf(nil, msg)...)
-	return &Error{Msg: msg, Class: classifyFailure(0, codes, msg, msg+"\n"+redact(string(raw), key))}
+	return &Error{Status: status, Msg: msg, Class: classifyFailure(status, codes, msg, msg+"\n"+redact(string(raw), key))}
+}
+
+// numericStatus is a stream error's code when it is a number (or a numeric
+// string) from 400 to 599: OpenRouter sends the HTTP status there. 0 else.
+func numericStatus(raw json.RawMessage) int {
+	var n int
+	if json.Unmarshal(raw, &n) != nil {
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			return 0
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil {
+			return 0
+		}
+		n = v
+	}
+	if n < 400 || n > 599 {
+		return 0
+	}
+	return n
 }
 
 // streamBroke wraps a failure of reading the stream.

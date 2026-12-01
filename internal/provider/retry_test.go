@@ -405,3 +405,29 @@ func TestReason(t *testing.T) {
 		t.Fatal("nil")
 	}
 }
+
+func TestStreamErrorNumericCode(t *testing.T) {
+	cases := []struct {
+		data   string
+		status int
+		want   Class
+	}{
+		{`{"error":{"code":429,"message":"slow down"}}`, 429, Retryable},
+		{`{"error":{"code":"429","message":"slow down"}}`, 429, Retryable},
+		{`{"error":{"code":402,"message":"pay"}}`, 402, Fatal},
+		{`{"error":{"code":401,"message":"no"}}`, 401, Fatal},
+		{`{"error":{"code":503,"message":"down"}}`, 503, Retryable},
+		{`{"error":{"code":400,"message":"prompt is too long"}}`, 400, Overflow},
+		{`{"error":{"code":404,"message":"gone"}}`, 404, Fatal},
+		{`{"error":{"code":200,"message":"odd"}}`, 0, Retryable},
+		{`{"error":{"code":1234,"message":"odd"}}`, 0, Retryable},
+		{`{"error":{"code":429,"message":"x","metadata":{"retry_after":99}}}`, 429, Retryable},
+	}
+	for _, c := range cases {
+		err := streamErrorFor(c.data)
+		var pe *Error
+		if !errors.As(err, &pe) || pe.Status != c.status || pe.Class != c.want || pe.RetryAfter != 0 {
+			t.Errorf("%s: %#v", c.data, err)
+		}
+	}
+}
