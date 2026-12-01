@@ -65,6 +65,7 @@ func commandList() []command {
 			RunArgs: func(a *app, args string) tea.Cmd { return a.statusLineArgs(args) }},
 		{Name: "permissions", Desc: "saved always answers",
 			Run: func(a *app) tea.Cmd { a.openPermissions(); return nil }},
+		{Name: "stats", Aliases: []string{"usage"}, Desc: "usage statistics", Run: (*app).openStats},
 		{Name: "skills", Desc: "turn skills on or off",
 			Run: func(a *app) tea.Cmd { a.openSkills(); return nil }},
 		{Name: "copy", Desc: "copy the last answer", Run: (*app).copyLast},

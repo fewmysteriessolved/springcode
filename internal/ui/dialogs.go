@@ -187,6 +187,9 @@ func (a *app) note(text string) {
 
 // dialogView renders the open dialog centred on screen, or "" when none.
 func (a *app) dialogView() string {
+	if a.stv != nil {
+		return a.statsScreen() // a whole screen, not a box
+	}
 	var box string
 	switch {
 	case a.dlg != nil:
@@ -367,7 +370,7 @@ func (a *app) queuePerm(p *permDialog) {
 // showPerm shows p and makes room for it.
 func (a *app) showPerm(p *permDialog) {
 	// Someone is waiting: close anything else that would hide the box.
-	a.menu, a.mcpv, a.cfgv, a.skv, a.pmv = nil, nil, nil, nil, nil
+	a.menu, a.mcpv, a.cfgv, a.skv, a.pmv, a.stv = nil, nil, nil, nil, nil, nil
 	a.slashOff, a.atOff = a.input.Value(), a.input.Value()
 	a.exitArmed = false
 	p.armed = a.typingIdle()

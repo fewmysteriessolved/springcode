@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"math"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -127,7 +128,9 @@ func (d *doc) checkProvider(all map[string]any, key, id string) {
 			return
 		}
 		for _, name := range sortedKeys(models) {
-			d.checkEntry(models, &rawModel{}, key, id, "models", name)
+			if d.checkEntry(models, &rawModel{}, key, id, "models", name) {
+				d.checkCost(models[name].(map[string]any), key, id, "models", name)
+			}
 		}
 	}
 	d.checkEntry(all, &rawProvider{}, key, id)
@@ -366,4 +369,74 @@ func notAn(want string, v any) string {
 		got = "an object"
 	}
 	return "must be " + want + ", not " + got
+}
+
+// checkCost leaves model's "cost" as one object of valid prices: a list
+// means its first entry without a "tier"; a price that is not a number of
+// at least 0 is dropped with a note, and so is a cost without any.
+func (d *doc) checkCost(model map[string]any, path ...string) {
+	v, ok := model["cost"]
+	if !ok || v == nil {
+		return
+	}
+	path = append(path, "cost")
+	obj, _ := v.(map[string]any)
+	if list, isList := v.([]any); isList {
+		obj = nil
+		for _, e := range list {
+			if m, ok := e.(map[string]any); ok && m["tier"] == nil {
+				obj = m
+				break
+			}
+		}
+		if obj == nil {
+			d.skip(model, "no entry without a tier", path...)
+			return
+		}
+	} else if obj == nil {
+		d.skip(model, notAn("an object or a list", v), path...)
+		return
+	}
+	clean := map[string]any{}
+	price := func(m map[string]any, key string, at ...string) {
+		if p, ok := m[key]; ok {
+			f, isNum := p.(float64)
+			if !isNum || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+				d.note("skipped %s: must be a number of at least 0", strings.Join(append(slices.Clone(path), at...), "."))
+				return
+			}
+			clean[key] = f
+		}
+	}
+	price(obj, "input", "input")
+	price(obj, "output", "output")
+	price(obj, "cache_read", "cache_read")
+	if c, ok := obj["cache"].(map[string]any); ok {
+		if _, direct := obj["cache_read"]; !direct {
+			if _, has := c["read"]; has {
+				tmp := map[string]any{"cache_read": c["read"]}
+				price(tmp, "cache_read", "cache", "read")
+			}
+		}
+	}
+	_, hasIn := clean["input"]
+	_, hasOut := clean["output"]
+	if !hasIn && !hasOut {
+		delete(model, "cost")
+		return
+	}
+	model["cost"] = clean
+}
+
+// buildCost reads a cost that checkCost cleaned.
+func buildCost(v any) *Cost {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	c := &Cost{}
+	c.Input, _ = m["input"].(float64)
+	c.Output, _ = m["output"].(float64)
+	c.CacheRead, c.HasCacheRead = m["cache_read"].(float64)
+	return c
 }

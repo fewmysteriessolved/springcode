@@ -42,6 +42,16 @@ type Provider struct {
 type Model struct {
 	Name, ModelID string
 	Context       int
+	// Cost is the price per million tokens; nil when the config has none.
+	Cost *Cost
+}
+
+// Cost is what a model charges per million tokens, in any one currency.
+type Cost struct {
+	Input, Output, CacheRead float64
+	// HasCacheRead is false when no cache price was given: cached tokens
+	// then cost Input.
+	HasCacheRead bool
 }
 
 // MCPServer is one configured MCP server: a local command (stdio) or a remote
@@ -312,6 +322,7 @@ type rawModel struct {
 	Limit   struct {
 		Context int `json:"context"`
 	} `json:"limit"`
+	Cost any `json:"cost"` // checked and cleaned by checkCost
 }
 
 type rawProvider struct {
@@ -470,6 +481,7 @@ func buildProvider(id string, rp rawProvider) Provider {
 			Name:    firstNonEmpty(rm.Name, key),
 			ModelID: firstNonEmpty(rm.ModelID, rm.ID, key),
 			Context: rm.Limit.Context,
+			Cost:    buildCost(rm.Cost),
 		}
 	}
 	return p

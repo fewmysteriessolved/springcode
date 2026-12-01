@@ -138,6 +138,7 @@ type app struct {
 	pendingRules map[string]string // /config permission changes waiting for the turn to end
 	skv          *skillsView       // open /skills box
 	pmv          *permissionsView  // open /permissions box
+	stv          *statsView        // open /stats screen
 	skillsDirty  bool              // a /skills change waits for the turn to end
 
 	subs        map[string]*item  // sub-agent rows by ID
@@ -377,6 +378,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a.onAgent(m.ev)
 	case subMsg:
 		return a.onSub(m.ev)
+	case statsMsg:
+		a.onStatsMsg(m)
+		return a, nil
 	case loadMsg:
 		a.queuePerm(&permDialog{load: &m.ask})
 		return a, a.waitLoad()
@@ -409,7 +413,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // the event itself; follow is dropped when it leaves the bottom so new output
 // does not yank the view back down, and restored once it reaches the bottom.
 func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.pmv != nil || a.menu != nil {
+	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.pmv != nil || a.stv != nil || a.menu != nil {
 		return a, nil // an open box owns the screen; the chat is not visible
 	}
 	var cmd tea.Cmd
@@ -451,6 +455,8 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.onSkillsKey(m)
 	case a.pmv != nil:
 		return a.onPermissionsKey(m)
+	case a.stv != nil:
+		return a.onStatsKey(m)
 	case a.menu != nil:
 		return a.onMenuKey(m)
 	}
