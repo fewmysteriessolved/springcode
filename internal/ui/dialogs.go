@@ -719,8 +719,8 @@ func (a *app) showSession() {
 	a.follow = true
 }
 
-// estimateUsage measures the system prompt, tool definitions and history
-// locally, so the meter shows the fixed cost before any request is made.
+// estimateUsage measures the system prompt, the instructions loaded last,
+// the tool definitions and history locally, so the meter shows the fixed cost before any request is made.
 func (a *app) estimateUsage() tokens.Breakdown {
 	ag := a.deps.Agent
 	if ag == nil || ag.Tools == nil {
@@ -731,7 +731,7 @@ func (a *app) estimateUsage() tokens.Breakdown {
 		msgs = ag.Session.Messages
 	}
 	reg := ag.Registry() // one registry for both, so defs and sources agree
-	return tokens.Measure(ag.SystemText(), ag.DefsOf(reg), reg.Source, msgs, 0)
+	return tokens.Measure(ag.SystemText(""), ag.LastInstructions(), ag.DefsOf(reg), reg.Source, msgs, 0)
 }
 
 // itemsFromMessages rebuilds transcript items. Tool results become collapsed

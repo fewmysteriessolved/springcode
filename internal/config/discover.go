@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/fewmysteriessolved/springcode/internal/instructions"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/project"
 )
@@ -29,7 +30,9 @@ type doc struct {
 	raw, tree map[string]any
 	model     *modelValue
 	skills    []string
-	notes     []string
+	// instructions are the entries of the `instructions` list.
+	instructions []instructions.Source
+	notes        []string
 }
 
 // discover reads the config files that opts selects for src, lowest priority

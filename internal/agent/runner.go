@@ -198,7 +198,9 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 		Project:  p.Project,
 		Plan:     p.Plan,
 		Prompt:   d.Prompt,
-		Steps:    d.Steps,
+
+		Instructions: p.Instructions,
+		Steps:        d.Steps,
 
 		Temperature: d.Temperature,
 	}

@@ -183,7 +183,7 @@ func TestSkillDescriptionListsSkills(t *testing.T) {
 func TestSkillCountedUnderSkills(t *testing.T) {
 	tl := NewTool([]Skill{{Name: "a", Description: "A"}})
 	reg := tool.NewRegistry(append(tool.Builtins(), tl)...)
-	b := tokens.Measure("sys", reg.Defs(), reg.Source, nil, 0)
+	b := tokens.Measure("sys", "", reg.Defs(), reg.Source, nil, 0)
 	if b.ToolsBy["skills"] == 0 || b.ToolsBy["builtin"] == 0 {
 		t.Fatalf("ToolsBy = %v", b.ToolsBy)
 	}

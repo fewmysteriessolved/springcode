@@ -1,0 +1,412 @@
+package instructions
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fewmysteriessolved/springcode/internal/project"
+)
+
+func write(t *testing.T, path, content string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// repo is a project root with a .git folder, and a folder under it.
+func repo(t *testing.T, sub ...string) project.Project {
+	t.Helper()
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(append([]string{root}, sub...)...)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return project.Find(dir)
+}
+
+func paths(fs []File) []string {
+	var out []string
+	for _, f := range fs {
+		out = append(out, f.Path)
+	}
+	return out
+}
+
+func eq(t *testing.T, got, want []string) {
+	t.Helper()
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func load(t *testing.T, l *Loader) ([]File, []string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return l.Load(ctx)
+}
+
+func TestGlobalFirstWins(t *testing.T) {
+	p := repo(t)
+	g := t.TempDir()
+	a := write(t, filepath.Join(g, "a", "AGENTS.md"), "spring")
+	write(t, filepath.Join(g, "b", "AGENTS.md"), "open")
+	c := write(t, filepath.Join(g, "c", "CLAUDE.md"), "claude")
+	files, notes := load(t, &Loader{Global: []string{a, filepath.Join(g, "b", "AGENTS.md"), c}, Project: p})
+	eq(t, paths(files), []string{a})
+	if files[0].Content != "spring" || len(notes) != 0 {
+		t.Fatalf("%+v %v", files, notes)
+	}
+	// The first that exists: the missing one is passed over.
+	files, _ = load(t, &Loader{Global: []string{filepath.Join(g, "none", "AGENTS.md"), filepath.Join(g, "b", "AGENTS.md"), c}, Project: p})
+	eq(t, paths(files), []string{filepath.Join(g, "b", "AGENTS.md")})
+}
+
+func TestClaudeFallback(t *testing.T) {
+	p := repo(t, "pkg")
+	root := p.Root
+	// root has both: AGENTS.md only. pkg has only CLAUDE.md.
+	write(t, filepath.Join(root, "AGENTS.md"), "root agents")
+	write(t, filepath.Join(root, "CLAUDE.md"), "root claude")
+	write(t, filepath.Join(p.Dir, "CLAUDE.md"), "pkg claude")
+	files, _ := load(t, &Loader{Project: p})
+	eq(t, paths(files), []string{filepath.Join(p.Dir, "CLAUDE.md"), filepath.Join(root, "AGENTS.md")})
+	// The global stand-in.
+	g := write(t, filepath.Join(t.TempDir(), ".claude", "CLAUDE.md"), "global claude")
+	files, _ = load(t, &Loader{Global: []string{filepath.Join(filepath.Dir(g), "..", "AGENTS.md"), g}, Project: repo(t)})
+	eq(t, paths(files), []string{g})
+}
+
+func TestExactNames(t *testing.T) {
+	p := repo(t)
+	write(t, filepath.Join(p.Dir, "agents.md"), "lower")
+	write(t, filepath.Join(p.Dir, "claude.md"), "lower")
+	files, _ := load(t, &Loader{Project: p})
+	if len(files) != 0 {
+		t.Fatalf("read %v", paths(files))
+	}
+	g := t.TempDir()
+	write(t, filepath.Join(g, "agents.md"), "lower")
+	files, _ = load(t, &Loader{Global: []string{filepath.Join(g, "AGENTS.md")}, Project: p})
+	if len(files) != 0 {
+		t.Fatalf("global read %v", paths(files))
+	}
+}
+
+func TestWalkStopsAtRoot(t *testing.T) {
+	outer := t.TempDir()
+	write(t, filepath.Join(outer, "AGENTS.md"), "above the root")
+	root := filepath.Join(outer, "repo")
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(root, "AGENTS.md"), "root")
+	dir := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files, _ := load(t, &Loader{Project: project.Find(dir)})
+	eq(t, paths(files), []string{filepath.Join(root, "AGENTS.md")})
+}
+
+func TestNearestFirst(t *testing.T) {
+	p := repo(t, "a", "b")
+	g := write(t, filepath.Join(t.TempDir(), "AGENTS.md"), "g")
+	r := write(t, filepath.Join(p.Root, "AGENTS.md"), "r")
+	m := write(t, filepath.Join(p.Root, "a", "AGENTS.md"), "m")
+	n := write(t, filepath.Join(p.Dir, "AGENTS.md"), "n")
+	files, _ := load(t, &Loader{Global: []string{g}, Project: p})
+	eq(t, paths(files), []string{g, n, m, r})
+	want := "Instructions from: " + g + "\ng\n\nInstructions from: " + n + "\nn\n\nInstructions from: " + m + "\nm\n\nInstructions from: " + r + "\nr"
+	if got := Render(files); got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+	if Render(nil) != "" {
+		t.Fatal("no files, no text")
+	}
+}
+
+func TestGlobalMetOnTheWalkIsUsedOnce(t *testing.T) {
+	p := repo(t, "a")
+	g := write(t, filepath.Join(p.Root, "AGENTS.md"), "g")
+	files, _ := load(t, &Loader{Global: []string{g}, Project: p})
+	eq(t, paths(files), []string{g})
+}
+
+func TestPatterns(t *testing.T) {
+	p := repo(t, "a", "b")
+	root := p.Root
+	one := write(t, filepath.Join(root, "docs", "one.md"), "1")
+	two := write(t, filepath.Join(root, "docs", "deep", "two.md"), "2")
+	write(t, filepath.Join(root, "docs", "skip.txt"), "x")
+	write(t, filepath.Join(root, "node_modules", "pkg", "n.md"), "n")
+	write(t, filepath.Join(root, ".git", "g.md"), "g")
+	up := write(t, filepath.Join(root, "RULES.md"), "rules") // found upward from a/b
+	home, _ := os.UserHomeDir()
+	hm := write(t, filepath.Join(home, "notes", "h.md"), "home")
+	abs := write(t, filepath.Join(t.TempDir(), "abs.md"), "abs")
+
+	src := func(ps ...string) []Source {
+		var out []Source
+		for _, s := range ps {
+			out = append(out, Source{Pattern: s})
+		}
+		return out
+	}
+	cases := []struct {
+		name    string
+		sources []Source
+		want    []string
+	}{
+		{"upward", src("RULES.md"), []string{up}},
+		{"glob", src("docs/*.md"), []string{one}},
+		{"doublestar", src("docs/**/*.md"), []string{two, one}},
+		{"home", src("~/notes/*.md"), []string{hm}},
+		{"absolute", src(abs), []string{abs}},
+		{"absolute glob", src(filepath.Dir(abs) + "/**/*.md"), []string{abs}},
+		{"order and once", src("docs/one.md", "RULES.md", "docs/*.md"), []string{one, up}},
+		{"braces", src("docs/{one,deep/two}.md"), []string{two, one}},
+		{"no match", src("nothing/*.md"), nil},
+	}
+	for _, c := range cases {
+		files, notes := load(t, &Loader{Project: p, Sources: c.sources})
+		eq(t, paths(files), c.want)
+		if len(notes) != 0 {
+			t.Fatalf("%s: %v", c.name, notes)
+		}
+	}
+}
+
+func TestPatternDoesNotLeaveTheRoot(t *testing.T) {
+	outer := t.TempDir()
+	write(t, filepath.Join(outer, "secret.md"), "secret")
+	root := filepath.Join(outer, "repo")
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := project.Find(root)
+	files, notes := load(t, &Loader{Project: p, Sources: []Source{{Pattern: "../secret.md"}}})
+	if len(files) != 0 || len(notes) != 1 || !strings.Contains(notes[0], "leaves the project") {
+		t.Fatalf("%v %v", paths(files), notes)
+	}
+	// An absolute path is allowed.
+	files, _ = load(t, &Loader{Project: p, Sources: []Source{{Pattern: filepath.Join(outer, "secret.md")}}})
+	if len(files) != 1 {
+		t.Fatal("absolute path refused")
+	}
+}
+
+func TestGlobLimits(t *testing.T) {
+	p := repo(t)
+	for i := 0; i < 205; i++ {
+		write(t, filepath.Join(p.Root, "many", "f"+strings.Repeat("x", i%3)+string(rune('a'+i%26))+string(rune('a'+i/26))+".md"), "x")
+	}
+	files, notes := load(t, &Loader{Project: p, Sources: []Source{{Pattern: "many/**/*.md"}}})
+	if len(files) != 200 || len(notes) != 1 || !strings.Contains(notes[0], "200") {
+		t.Fatalf("%d files, notes %v", len(files), notes)
+	}
+}
+
+func TestEmptyAndOddContent(t *testing.T) {
+	p := repo(t, "a", "b", "c", "d")
+	write(t, filepath.Join(p.Root, "AGENTS.md"), " \n\t\n")
+	write(t, filepath.Join(p.Root, "a", "AGENTS.md"), "ok \xff bad\x00nul\x1b[31m\r\nline\ttab\n")
+	files, notes := load(t, &Loader{Project: p})
+	if len(files) != 1 || len(notes) != 0 {
+		t.Fatalf("%v %v", paths(files), notes)
+	}
+	if got, want := files[0].Content, "ok � badnul[31m\nline\ttab"; got != want {
+		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+func TestBigAndOddFiles(t *testing.T) {
+	p := repo(t, "a", "b")
+	write(t, filepath.Join(p.Root, "AGENTS.md"), strings.Repeat("x", 1<<20+1))
+	if err := os.Mkdir(filepath.Join(p.Root, "a", "AGENTS.md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(p.Dir, "AGENTS.md"), strings.Repeat("y", 1<<20))
+	files, notes := load(t, &Loader{Project: p})
+	if len(files) != 1 || len(files[0].Content) != 1<<20 {
+		t.Fatalf("%v", paths(files))
+	}
+	if len(notes) != 2 || !strings.Contains(notes[0]+notes[1], "too large") || !strings.Contains(notes[0]+notes[1], "not a regular file") {
+		t.Fatalf("%v", notes)
+	}
+	// Once per file and reason.
+	_, notes = load(t, &Loader{Project: p})
+	_ = notes
+}
+
+func TestNotesOnce(t *testing.T) {
+	p := repo(t)
+	write(t, filepath.Join(p.Root, "AGENTS.md"), strings.Repeat("x", 1<<20+1))
+	l := &Loader{Project: p}
+	_, n1 := load(t, l)
+	_, n2 := load(t, l)
+	if len(n1) != 1 || len(n2) != 0 {
+		t.Fatalf("%v then %v", n1, n2)
+	}
+}
+
+func TestEachFileOnce(t *testing.T) {
+	p := repo(t, "a")
+	r := write(t, filepath.Join(p.Root, "AGENTS.md"), "r")
+	link := filepath.Join(p.Dir, "AGENTS.md")
+	if err := os.Symlink(r, link); err != nil {
+		t.Fatal(err)
+	}
+	// The same file by the configured list, too.
+	files, notes := load(t, &Loader{Project: p, Sources: []Source{{Pattern: "AGENTS.md"}, {Pattern: r}}})
+	eq(t, paths(files), []string{link})
+	if len(notes) != 0 {
+		t.Fatal(notes)
+	}
+}
+
+func TestLinkOutOfTheProject(t *testing.T) {
+	p := repo(t)
+	out := write(t, filepath.Join(t.TempDir(), "elsewhere.md"), "secret")
+	if err := os.Symlink(out, filepath.Join(p.Root, "AGENTS.md")); err != nil {
+		t.Fatal(err)
+	}
+	files, notes := load(t, &Loader{Project: p})
+	if len(files) != 0 || len(notes) != 1 || !strings.Contains(notes[0], "outside the project") {
+		t.Fatalf("%v %v", paths(files), notes)
+	}
+	// A global file may be a link.
+	g := filepath.Join(t.TempDir(), "AGENTS.md")
+	if err := os.Symlink(out, g); err != nil {
+		t.Fatal(err)
+	}
+	files, _ = load(t, &Loader{Global: []string{g}, Project: repo(t)})
+	if len(files) != 1 {
+		t.Fatal("global link refused")
+	}
+}
+
+func TestFIFO(t *testing.T) {
+	p := repo(t)
+	if err := mkfifo(filepath.Join(p.Root, "AGENTS.md")); err != nil {
+		t.Skip(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		files, notes := load(t, &Loader{Project: p})
+		if len(files) != 0 || len(notes) != 1 || !strings.Contains(notes[0], "not a regular file") {
+			t.Errorf("%v %v", paths(files), notes)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waited on a FIFO")
+	}
+}
+
+func serve(t *testing.T, h http.HandlerFunc) string {
+	s := httptest.NewServer(h)
+	t.Cleanup(s.Close)
+	return s.URL
+}
+
+func TestURL(t *testing.T) {
+	var gotAuth, gotQuery string
+	ok := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" {
+			gotAuth, gotQuery = r.Header.Get("Authorization"), r.URL.RawQuery
+		}
+		switch r.URL.Path {
+		case "/ok":
+			w.Write([]byte("remote rules"))
+		case "/nul":
+			w.Write([]byte("a\x00b"))
+		case "/big":
+			w.Write([]byte(strings.Repeat("x", 1<<20+1)))
+		case "/slow":
+			time.Sleep(700 * time.Millisecond)
+			w.Write([]byte("late"))
+		case "/loop":
+			http.Redirect(w, r, "/loop", http.StatusFound)
+		case "/ftp":
+			http.Redirect(w, r, "ftp://example.com/x", http.StatusFound)
+		case "/hop":
+			http.Redirect(w, r, "/ok", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	p := repo(t)
+	l := &Loader{Project: p, timeout: 300 * time.Millisecond, Sources: []Source{
+		{Pattern: ok + "/ok?token=secret"}, {Pattern: ok + "/missing?token=secret"}, {Pattern: ok + "/slow"},
+		{Pattern: ok + "/nul"}, {Pattern: ok + "/big"}, {Pattern: ok + "/loop"}, {Pattern: ok + "/ftp"}, {Pattern: ok + "/hop"},
+		{Pattern: "ftp://example.com/x"},
+	}}
+	l.Start(context.Background())
+	files, notes := load(t, l)
+	// /hop redirects to /ok: the text is the same, the path as written.
+	eq(t, paths(files), []string{ok + "/ok", ok + "/hop"})
+	if files[0].Content != "remote rules" || files[1].Content != "remote rules" {
+		t.Fatalf("%+v", files)
+	}
+	all := strings.Join(notes, "\n")
+	for _, want := range []string{"/missing", "404", "/slow", "timed out", "/nul", "/big", "too large", "/loop", "/ftp", "ftp://example.com/x"} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("no %q in\n%s", want, all)
+		}
+	}
+	if strings.Contains(all+Render(files), "secret") || strings.Contains(all, "token") {
+		t.Fatalf("the query is shown:\n%s", all)
+	}
+	if gotAuth != "" || gotQuery == "" {
+		t.Fatalf("auth %q query %q", gotAuth, gotQuery)
+	}
+	// Notes come once.
+	if _, n := load(t, l); len(n) != 0 {
+		t.Fatalf("again: %v", n)
+	}
+}
+
+func TestURLFetchedOnce(t *testing.T) {
+	var n int
+	u := serve(t, func(w http.ResponseWriter, r *http.Request) { n++; w.Write([]byte("x")) })
+	l := &Loader{Project: repo(t), Sources: []Source{{Pattern: u}}}
+	l.Start(context.Background())
+	load(t, l)
+	load(t, l)
+	if n != 1 {
+		t.Fatalf("%d fetches", n)
+	}
+}
+
+func TestURLWaitsBoundedWithoutStart(t *testing.T) {
+	u := serve(t, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("lazy")) })
+	files, _ := load(t, &Loader{Project: repo(t), Sources: []Source{{Pattern: u}}})
+	if len(files) != 1 {
+		t.Fatal("Load fetches when Start was not called")
+	}
+}
+
+func TestWrittenNamesTheNote(t *testing.T) {
+	l := &Loader{Project: repo(t), Sources: []Source{{Pattern: "http://127.0.0.1:1/SECRETVALUE", Written: "{env:URL}"}}}
+	_, notes := load(t, l)
+	if len(notes) != 1 || strings.Contains(notes[0], "SECRETVALUE") || !strings.Contains(notes[0], "{env:URL}") {
+		t.Fatalf("%v", notes)
+	}
+}

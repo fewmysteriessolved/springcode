@@ -21,6 +21,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/instructions"
 	"github.com/fewmysteriessolved/springcode/internal/lmstudio"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
@@ -252,6 +253,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	ag.Provider = ulog.Wrap(provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil), cfg.BaseRef(ref), ag.UsageMeta(kind))
 
+	// Instructions: read at the start of each turn; their notes come once.
+	loader := &instructions.Loader{Global: globalInstructionFiles(spring.ConfigSource), Project: proj, Sources: cfg.Instructions}
+	var instrNotes noteSink
+	ag.Instructions = func(ctx context.Context) []instructions.File {
+		files, notes := loader.Load(ctx)
+		instrNotes.send(notes)
+		return files
+	}
+
 	// Skills: a bad file is skipped with a note, never fatal.
 	allSkills, errs := skills.Discover(skills.DiscoverOptions{
 		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
@@ -288,6 +298,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	if printMode {
 		printNotes(stderr, notes)
+		instrNotes.set(func(n string) { fmt.Fprintln(stderr, oneLine(n)) })
+		loader.Start(context.Background()) // the URLs load while the servers connect
 		ulog.OnError(func(err error) { fmt.Fprintln(stderr, oneLine("usage log: "+err.Error())) })
 		// Scripts must see the tools: wait for every server (each bounded
 		// by the connect timeout, all in parallel) before the request.
@@ -323,6 +335,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Saved:        saved,
 		Notes:        notes,
 		Usage:        ulog,
+
+		StartInstructions: func() { loader.Start(context.Background()) },
 	}
 	// Cell motion is enough: the chat viewport only needs wheel events.
 	uiModel := ui.New(deps)
@@ -331,11 +345,64 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// deferred shutdown can write its usage.
 	defer ui.StopTurn(uiModel)
 	ulog.OnError(func(err error) { prog.Send(ui.NoteMsg(oneLine("usage log: " + err.Error()))) })
+	instrNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
 	if _, err := prog.Run(); err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitRuntime
 	}
 	return exitOK
+}
+
+// globalInstructionFiles are the candidates for the global instruction file,
+// best first: AGENTS.md next to the global springcode config file, then next
+// to the opencode one (each only when the config source reads that kind of
+// file), then ~/.claude/CLAUDE.md, which is always one.
+func globalInstructionFiles(source string) []string {
+	var out []string
+	if p := config.DefaultSpringPath(); p != "" && source != config.SourceOpencode {
+		out = append(out, filepath.Join(filepath.Dir(p), "AGENTS.md"))
+	}
+	if p := config.DefaultGlobalPath(); p != "" && source != config.SourceSpringcode {
+		out = append(out, filepath.Join(filepath.Dir(p), "AGENTS.md"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		out = append(out, filepath.Join(home, ".claude", "CLAUDE.md"))
+	}
+	return out
+}
+
+// noteSink passes notes on to whoever shows them, once that is set; until
+// then they wait.
+type noteSink struct {
+	mu      sync.Mutex
+	show    func(string)
+	waiting []string
+}
+
+func (s *noteSink) set(show func(string)) {
+	s.mu.Lock()
+	s.show = show
+	waiting := s.waiting
+	s.waiting = nil
+	s.mu.Unlock()
+	for _, n := range waiting {
+		show(n)
+	}
+}
+
+func (s *noteSink) send(notes []string) {
+	s.mu.Lock()
+	show := s.show
+	if show == nil {
+		s.waiting = append(s.waiting, notes...)
+	}
+	s.mu.Unlock()
+	if show == nil {
+		return
+	}
+	for _, n := range notes {
+		show(n)
+	}
 }
 
 // parentTools are the main agent's tools: the builtins, the skill tool when

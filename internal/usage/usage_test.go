@@ -187,7 +187,7 @@ func TestEstimatesWithoutUsage(t *testing.T) {
 	if len(es) != 1 {
 		t.Fatalf("entries = %d", len(es))
 	}
-	want := tokens.Measure("be brief", nil, nil, []provider.Message{{Role: provider.User, Content: "a question"}}, 0).Total
+	want := tokens.Measure("be brief", "", nil, nil, []provider.Message{{Role: provider.User, Content: "a question"}}, 0).Total
 	if es[0].Input != want || es[0].Output != 4 || !es[0].Estimated || es[0].Cached != 0 || es[0].Reasoning != 0 {
 		t.Fatalf("entry = %+v, want input %d output 4 estimated", es[0], want)
 	}

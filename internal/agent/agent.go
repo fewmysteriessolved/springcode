@@ -8,8 +8,10 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/fewmysteriessolved/springcode/internal/instructions"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
@@ -116,10 +118,18 @@ type Agent struct {
 	// reports join the history at the start of every request. nil means
 	// none.
 	Runner *Runner
+	// Instructions returns the instruction files (AGENTS.md and the like)
+	// for the system prompt. It is called once at the start of each turn,
+	// and the same text is sent with every request of that turn. nil means
+	// none.
+	Instructions func(ctx context.Context) []instructions.File
 
 	// inbox returns follow-up messages queued for a sub-agent while it
 	// runs; they join the history like Runner's results.
 	inbox func() []provider.Message
+
+	instrMu   sync.Mutex
+	lastInstr string // the instruction text loaded last
 }
 
 // UsageMeta tells the usage log where a request of this agent comes from:
@@ -145,17 +155,45 @@ func SystemPrompt(dir string) string {
 	).Replace(prompts.System())
 }
 
-// SystemText is the system prompt actually sent: Prompt, then in plan mode
-// the plan line, each after a blank line.
-func (a *Agent) SystemText() string {
+// SystemText is the system prompt actually sent, built from its parts in
+// one order, each after a blank line: the system prompt, Prompt, the
+// instructions (the text of instructions.Render) and in plan mode the plan
+// line. With no instructions it is what it was before there were any; "" is
+// also the text that the System row of the context breakdown measures.
+func (a *Agent) SystemText(instructions string) string {
 	s := SystemPrompt(a.Dir)
 	if a.Prompt != "" {
 		s += "\n\n" + a.Prompt
+	}
+	if instructions != "" {
+		s += "\n\n" + instructions
 	}
 	if a.Plan {
 		s += "\n\n" + strings.TrimSpace(prompts.Plan())
 	}
 	return s
+}
+
+// LoadInstructions reads the instruction files now and returns their text
+// as the system prompt has it ("" when there are none). It also becomes
+// what LastInstructions returns.
+func (a *Agent) LoadInstructions(ctx context.Context) string {
+	text := ""
+	if a.Instructions != nil {
+		text = instructions.Render(a.Instructions(ctx))
+	}
+	a.instrMu.Lock()
+	a.lastInstr = text
+	a.instrMu.Unlock()
+	return text
+}
+
+// LastInstructions is the instruction text loaded last: the one the latest
+// turn sent, or the startup load before any turn.
+func (a *Agent) LastInstructions() string {
+	a.instrMu.Lock()
+	defer a.instrMu.Unlock()
+	return a.lastInstr
 }
 
 // Registry is the tools of the next request: Tools plus Extra. On a name
@@ -245,7 +283,8 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 			}
 		}
 	}
-	system := a.SystemText()
+	instr := a.LoadInstructions(ctx)
+	system := a.SystemText(instr)
 	rounds, asked := 0, false
 	for {
 		for _, m := range a.pending() {
@@ -337,7 +376,7 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		if cancelled {
 			return a.saveInterrupted(text.String()), true
 		}
-		b := tokens.Measure(system, defs, reg.Source, chat, prompt)
+		b := tokens.Measure(a.SystemText(""), instr, defs, reg.Source, chat, prompt)
 		ue := UsageEvent{Breakdown: b, CompletionTokens: completion}
 		if completion == 0 && streamed > 0 {
 			ue.CompletionTokens, ue.Estimated = max(streamed/4, 1), true

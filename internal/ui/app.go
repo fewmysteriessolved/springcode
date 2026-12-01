@@ -59,6 +59,9 @@ type Deps struct {
 	// Notes are shown in the chat at startup (skipped agent and skill files,
 	// unreadable saved answers).
 	Notes []string
+	// StartInstructions starts fetching the URLs of the instructions; nil
+	// means none. It runs off the UI loop, after the first frame.
+	StartInstructions func()
 	// Usage is the usage log; nil records nothing. Providers the UI makes
 	// are wrapped with it, and quitting flushes it.
 	Usage *usage.Log
@@ -216,13 +219,33 @@ func (a *app) Init() tea.Cmd {
 		a.deps.MCP.StartAll()
 		cmds = append(cmds, a.waitMCP())
 	}
-	cmds = append(cmds, a.waitSub(), a.waitLoad())
+	cmds = append(cmds, a.waitSub(), a.waitLoad(), a.loadInstructions())
 	if a.deps.Window == 0 && a.deps.Config != nil {
 		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
 			cmds = append(cmds, windowCmd(a.modelRef, m, p))
 		}
 	}
 	return tea.Batch(cmds...)
+}
+
+// instructionsMsg says the instruction files were read at startup.
+type instructionsMsg struct{}
+
+// loadInstructions reads the instruction files off the UI loop, so the
+// sidebar counts them before the first message. It waits for the URLs (at
+// most 5 s); Update never does.
+func (a *app) loadInstructions() tea.Cmd {
+	ag, start := a.deps.Agent, a.deps.StartInstructions
+	if ag == nil || ag.Instructions == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		if start != nil {
+			start()
+		}
+		ag.LoadInstructions(context.Background())
+		return instructionsMsg{}
+	}
 }
 
 // chatWidth is the width available to the chat column.
@@ -341,6 +364,12 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case windowMsg:
 		if m.ref == a.modelRef {
 			a.deps.Window = m.n
+		}
+		return a, nil
+	case instructionsMsg:
+		// Until a turn reports the server's count, the meter is an estimate.
+		if !a.running {
+			a.usage = a.estimateUsage()
 		}
 		return a, nil
 	case trackerMsg:

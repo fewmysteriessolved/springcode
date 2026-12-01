@@ -385,7 +385,7 @@ func TestNoHiddenTokens(t *testing.T) {
 		t.Fatalf("request only %d bytes", len(body))
 	}
 	chat := a.Session.Messages[:3] // the three messages sent in the request
-	est := tokens.Measure(SystemPrompt(a.Dir), a.Tools.Defs(), a.Tools.Source, chat, 0).Total
+	est := tokens.Measure(SystemPrompt(a.Dir), "", a.Tools.Defs(), a.Tools.Source, chat, 0).Total
 	got := len(body) / 4
 	diff := got - est
 	if diff < 0 {
@@ -560,7 +560,7 @@ func TestNoHiddenTokensPlan(t *testing.T) {
 	drain(t, run(context.Background(), a, "and now a follow up"))
 	body := m.Requests()[0]
 	chat := a.Session.Messages[:3]
-	est := tokens.Measure(a.SystemText(), a.ToolDefs(), a.Tools.Source, chat, 0).Total
+	est := tokens.Measure(a.SystemText(""), "", a.ToolDefs(), a.Tools.Source, chat, 0).Total
 	got := len(body) / 4
 	diff := got - est
 	if diff < 0 {
@@ -569,7 +569,7 @@ func TestNoHiddenTokensPlan(t *testing.T) {
 	if float64(diff) > 0.10*float64(got) {
 		t.Fatalf("body/4 = %d, estimate = %d", got, est)
 	}
-	build := tokens.Measure(SystemPrompt(a.Dir), a.Tools.Defs(), a.Tools.Source, chat, 0).Total
+	build := tokens.Measure(SystemPrompt(a.Dir), "", a.Tools.Defs(), a.Tools.Source, chat, 0).Total
 	if est >= build {
 		t.Errorf("plan estimate %d not below build %d", est, build)
 	}

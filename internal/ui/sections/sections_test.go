@@ -274,3 +274,20 @@ func TestModelSectionLast(t *testing.T) {
 		t.Errorf("missing last line:\n%s", out)
 	}
 }
+
+func TestContextInstructionsRow(t *testing.T) {
+	s := panel.State{Window: 32768, Breakdown: tokens.Breakdown{System: 1100, Instructions: 700, Tools: 2300, Chat: 15000, Total: 19100}}
+	rows := strings.Split(view("context", s, 40), "\n")
+	if len(rows) != 6 {
+		t.Fatalf("want 6 rows, got %d:\n%s", len(rows), strings.Join(rows, "\n"))
+	}
+	for i, p := range [][2]string{{"system", "1.1k"}, {"instructions", "700"}, {"tools", "2.3k"}, {"chat", "15.0k"}} {
+		if r := rows[2+i]; !strings.HasPrefix(r, p[0]) || !strings.HasSuffix(r, p[1]) {
+			t.Errorf("row %d %q: want %s ... %s", i, r, p[0], p[1])
+		}
+	}
+	// Hidden at 0 (TestContextSection has five rows), and it fits the sidebar.
+	if n := len(strings.Split(view("context", s, 29), "\n")); n != 6 {
+		t.Errorf("wraps at width 29: %d rows", n)
+	}
+}

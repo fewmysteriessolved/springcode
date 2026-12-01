@@ -53,7 +53,7 @@ func (w *wrapped) Stream(ctx context.Context, req provider.Request) (<-chan prov
 	if len(chat) > 0 && chat[0].Role == provider.System {
 		system, chat = chat[0].Content, chat[1:]
 	}
-	estimate := tokens.Measure(system, req.Tools, nil, chat, 0).Total
+	estimate := tokens.Measure(system, "", req.Tools, nil, chat, 0).Total
 
 	w.l.start()
 	in, err := w.p.Stream(ctx, req)

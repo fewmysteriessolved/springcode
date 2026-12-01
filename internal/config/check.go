@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/tailscale/hujson"
+
+	"github.com/fewmysteriessolved/springcode/internal/instructions"
 )
 
 // uiKeys are the top-level keys that count whatever the config source is.
@@ -43,6 +45,7 @@ func (d *doc) parse() error {
 	d.tree = d.expandTree()
 	d.takeModel()
 	d.takeSkills()
+	d.takeInstructions()
 	resolveMCPPaths(d.tree, filepath.Dir(d.path))
 	return nil
 }
@@ -60,6 +63,11 @@ func (d *doc) check() {
 			if _, ok := v.(map[string]any); !ok {
 				d.skip(d.raw, notAn("an object", v), key)
 			}
+		}
+	}
+	if v, ok := d.raw["instructions"]; ok {
+		if _, ok := v.([]any); !ok {
+			d.skip(d.raw, notAn("an array", v), "instructions")
 		}
 	}
 	for _, key := range []string{"provider", "providers"} {
@@ -238,6 +246,31 @@ func (d *doc) takeSkills() {
 		}
 	default:
 		d.skip(d.tree, notAn("an array or an object", t), "skills")
+	}
+}
+
+// takeInstructions reads the `instructions` entries into d.instructions: the
+// strings of the list, as they are used and, when a {file:} or {env:}
+// reference made them, as written.
+func (d *doc) takeInstructions() {
+	raw, _ := d.raw["instructions"].([]any)
+	used, _ := d.tree["instructions"].([]any)
+	delete(d.tree, "instructions")
+	for i, v := range raw {
+		w, ok := v.(string)
+		if !ok {
+			d.note("skipped instructions[%d]: %s", i, notAn("a string", v))
+			continue
+		}
+		p, _ := used[i].(string)
+		if p == "" {
+			continue
+		}
+		s := instructions.Source{Pattern: p, Dir: filepath.Dir(d.path)}
+		if w != p {
+			s.Written = w
+		}
+		d.instructions = append(d.instructions, s)
 	}
 }
 

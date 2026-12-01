@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/instructions"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
@@ -26,6 +28,9 @@ type Config struct {
 	// in file order, the older `agent` block before `agents` within a file.
 	// internal/agents reads them.
 	AgentBlocks []AgentBlock
+	// Instructions are the entries of the `instructions` lists of the files,
+	// lowest priority first; a pattern given twice is kept once.
+	Instructions []instructions.Source
 	// Notes say what was skipped or is not applied.
 	Notes []string
 	// modelWritten is Model as written when a {file:} or {env:} reference made it.
@@ -127,6 +132,11 @@ func buildConfig(docs []*doc) *Config {
 		// internal/agents merges the definitions of one agent in file order, so
 		// the files are kept apart here.
 		cfg.AgentBlocks = append(cfg.AgentBlocks, d.agentBlocks()...)
+		for _, src := range d.instructions {
+			if !slices.ContainsFunc(cfg.Instructions, func(o instructions.Source) bool { return o.Pattern == src.Pattern }) {
+				cfg.Instructions = append(cfg.Instructions, src)
+			}
+		}
 	}
 	markMCP(cfg, docs)
 	return cfg
