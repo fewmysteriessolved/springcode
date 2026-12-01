@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/frontmatter"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
@@ -211,13 +212,34 @@ func (l *loader) file(path, shown, name string) {
 		l.note("skipped %s: %v", shown, err)
 		return
 	}
-	front, body := splitFrontMatter(string(b))
+	fm := frontmatter.Split(string(b))
+	front, body := fm.Front, fm.Body
+	if fm.Unclosed {
+		if key, line := frontmatter.RuleKey(front); key != "" {
+			l.errs = append(l.errs, &permission.RuleError{File: path, Line: line + 1, Key: key, Msg: "the front matter is not closed with ---"})
+			return
+		}
+		l.note("skipped %s: the front matter is not closed with ---", shown)
+		return
+	}
 	raw, err := frontJSON(front)
+	var fe *frontError
+	if err != nil && !errors.As(err, &fe) {
+		// Other tools accept an unquoted colon in a value; so does opencode.
+		if r2, err2 := frontJSON(frontmatter.Sanitize(front)); err2 == nil {
+			raw, err = r2, nil
+		}
+	}
 	if err != nil {
-		var fe *frontError
-		if errors.As(err, &fe) && slices.Contains([]string{"tools", "permission", "permissions"}, fe.key) {
+		switch {
+		case errors.As(err, &fe) && slices.Contains([]string{"tools", "permission", "permissions"}, fe.key):
 			l.errs = append(l.errs, &permission.RuleError{File: path, Line: fe.line + 1, Key: fe.key, Msg: fe.msg})
 			return
+		case !errors.As(err, &fe):
+			if key, line := frontmatter.RuleKey(front); key != "" {
+				l.errs = append(l.errs, &permission.RuleError{File: path, Line: line + 1, Key: key, Msg: "the front matter is not valid YAML"})
+				return
+			}
 		}
 		l.note("skipped %s: %v", shown, err)
 		return
@@ -340,24 +362,6 @@ func (l *loader) finish() ([]Def, []error) {
 	}
 	sort.Slice(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })
 	return defs, l.errs
-}
-
-// splitFrontMatter separates a leading ---/--- YAML block from the body. A
-// file without one is all body.
-func splitFrontMatter(s string) (front, body string) {
-	s = strings.TrimPrefix(s, "\ufeff")
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	rest, ok := strings.CutPrefix(s, "---\n")
-	if !ok {
-		return "", s
-	}
-	if front, body, ok := strings.Cut(rest, "\n---\n"); ok {
-		return front, body
-	}
-	if front, ok := strings.CutSuffix(rest, "\n---"); ok {
-		return front, ""
-	}
-	return "", s
 }
 
 // source says where a definition comes from.
@@ -490,8 +494,9 @@ func (l *loader) parse(s source, raw []byte) (layer, bool) {
 		case err == nil:
 			ly.prompt = &e
 		case !block:
-			l.note("skipped %s: %v", s.shown, err)
-			return ly, false
+			// The unreadable part is left out; the rest stays.
+			l.note("%s: agent %s: %s: %v", s.file, s.name, k, err)
+			ly.prompt = &e
 		default:
 			l.skip(s, k, err.Error())
 		}
@@ -499,8 +504,7 @@ func (l *loader) parse(s source, raw []byte) (layer, bool) {
 	if s.body != "" {
 		e, err := s.expandText(s.body)
 		if err != nil {
-			l.note("skipped %s: %v", s.shown, err)
-			return ly, false
+			l.note("%s: agent %s: the prompt: %v", s.file, s.name, err)
 		}
 		ly.prompt = &e
 	}

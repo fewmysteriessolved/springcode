@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/fewmysteriessolved/springcode/internal/frontmatter"
 )
 
 // Skill is one discovered skill. Dir is its folder; Source says which root
@@ -181,13 +183,20 @@ func configDir(p string) string {
 // parse reads a SKILL.md: front matter name and description (both
 // required) and the markdown body.
 func parse(text string) (Skill, string, error) {
-	front, body := splitFrontMatter(text)
+	fm := frontmatter.Split(text)
+	front, body := fm.Front, fm.Body
+	if fm.Unclosed {
+		front, body = "", text
+	}
 	var meta struct {
 		Name        string `yaml:"name"`
 		Description string `yaml:"description"`
 	}
 	if err := yaml.Unmarshal([]byte(front), &meta); err != nil {
-		return Skill{}, "", err
+		meta.Name, meta.Description = "", ""
+		if err2 := yaml.Unmarshal([]byte(frontmatter.Sanitize(front)), &meta); err2 != nil {
+			return Skill{}, "", err
+		}
 	}
 	s := Skill{Name: strings.TrimSpace(meta.Name), Description: strings.TrimSpace(meta.Description)}
 	switch {
@@ -199,19 +208,4 @@ func parse(text string) (Skill, string, error) {
 		return s, "", fmt.Errorf("invalid name %q", s.Name)
 	}
 	return s, strings.TrimSpace(body), nil
-}
-
-func splitFrontMatter(s string) (front, body string) {
-	s = strings.ReplaceAll(strings.TrimPrefix(s, "\ufeff"), "\r\n", "\n")
-	rest, ok := strings.CutPrefix(s, "---\n")
-	if !ok {
-		return "", s
-	}
-	if front, body, ok := strings.Cut(rest, "\n---\n"); ok {
-		return front, body
-	}
-	if front, ok := strings.CutSuffix(rest, "\n---"); ok {
-		return front, ""
-	}
-	return "", s
 }

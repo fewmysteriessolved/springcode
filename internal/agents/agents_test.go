@@ -405,8 +405,8 @@ func TestFilePrompt(t *testing.T) {
 	}
 	write(t, filepath.Join(d.oc, "agents", "m.md"), "---\ndescription: d\nprompt: \"{file:./nope.txt}\"\n---\n")
 	defs, errs = Load(d.opts(""))
-	if len(errs) != 1 || find(defs, "m") != nil {
-		t.Fatalf("missing prompt file should skip: %v", errs)
+	if len(errs) != 1 || find(defs, "m") == nil || find(defs, "m").Prompt != "" {
+		t.Fatalf("a missing prompt file keeps the agent: %v", errs)
 	}
 }
 
@@ -597,6 +597,11 @@ func TestYAMLSelfReference(t *testing.T) {
 		case <-done:
 		case <-time.After(2 * time.Second):
 			t.Fatalf("%s: did not finish", name)
+		}
+		if name == "mutual" {
+			// An alias to a later anchor is a YAML error; the colon retry
+			// (as opencode's) reads the two lines as text. It must not hang.
+			continue
 		}
 		if find(defs, "x") != nil || len(errs) != 1 {
 			t.Errorf("%s: %v %+v", name, errs, defs)
@@ -863,5 +868,68 @@ func TestToolsTrueAllowsAfterGlobalDeny(t *testing.T) {
 	}
 	if got := global.With(x.Rules).Decide(req).Effect; got != permission.Allow {
 		t.Errorf("agent with tools write true: %s", got)
+	}
+}
+
+// I1: fences with trailing spaces or tabs still open and close the front
+// matter; an unclosed one is a rule error when it has rules, else a note.
+func TestFrontFencesTrailingSpace(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.sp, "agents", "a.md"), "---  \ndescription: d\npermission:\n  edit: deny\n--- \t\nbody")
+	defs, errs := Load(d.opts(""))
+	a := find(defs, "a")
+	if a == nil || len(errs) != 0 || rules(a.Rules) != "edit|*|deny" || a.Prompt != "body" {
+		t.Fatalf("%+v %v", a, errs)
+	}
+}
+
+func TestFrontUnclosed(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.sp, "agents", "u.md"), "---\ndescription: d\npermission:\n  edit: deny\nbody")
+	_, errs := Load(d.opts(""))
+	re := ruleErr(errs)
+	if re == nil || re.Key != "permission" || re.Line != 3 || !strings.HasSuffix(re.File, "u.md") {
+		t.Fatalf("%v", errs)
+	}
+	d = newDirs(t)
+	write(t, filepath.Join(d.sp, "agents", "v.md"), "---\ndescription: d\nbody")
+	defs, errs := Load(d.opts(""))
+	if find(defs, "v") != nil || len(errs) != 1 || ruleErr(errs) != nil || !strings.Contains(errs[0].Error(), "v.md") {
+		t.Fatalf("%v %v", defs, errs)
+	}
+}
+
+// I2: a colon in a value is retried as opencode does.
+func TestFrontColonValue(t *testing.T) {
+	defs, errs := loadFront(t, "description: Use when: building\nmode: subagent\npermission:\n  edit: deny")
+	x := find(defs, "x")
+	if x == nil || len(errs) != 0 || x.Description != "Use when: building" || rules(x.Rules) != "edit|*|deny" {
+		t.Fatalf("%+v %v", x, errs)
+	}
+	// Still broken, with rules: exit 2; without: skipped with a note.
+	_, errs = loadFront(t, "description: [oops\npermission:\n  edit: deny")
+	if re := ruleErr(errs); re == nil || re.Key != "permission" {
+		t.Fatalf("%v", errs)
+	}
+	defs, errs = loadFront(t, "description: [oops\nmode: all")
+	if find(defs, "x") != nil || len(errs) != 1 || ruleErr(errs) != nil {
+		t.Fatalf("%v %v", defs, errs)
+	}
+}
+
+// A markdown body's unreadable {file:} drops only that part, with a note.
+func TestUnreadableFileKeepsAgent(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.sp, "agents", "m.md"), "---\ndescription: d\npermission:\n  edit: deny\n---\nBefore {file:./nope.txt} after")
+	write(t, filepath.Join(d.sp, "agents", "n.md"), "---\ndescription: d\nprompt: \"{file:./nope.txt}\"\n---\n")
+	defs, errs := Load(d.opts(""))
+	m, n := find(defs, "m"), find(defs, "n")
+	if m == nil || n == nil || rules(m.Rules) != "edit|*|deny" || m.Prompt != "Before  after" || n.Prompt != "" || len(errs) != 2 {
+		t.Fatalf("%+v %+v %v", m, n, errs)
+	}
+	for _, e := range errs {
+		if !strings.Contains(e.Error(), "cannot read ./nope.txt") {
+			t.Errorf("%v", e)
+		}
 	}
 }

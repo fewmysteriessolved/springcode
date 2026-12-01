@@ -267,3 +267,19 @@ func TestParentSkills(t *testing.T) {
 		}
 	}
 }
+
+// Fences with trailing blanks and a colon in a description work as in agents.
+func TestSkillFrontMatterTolerance(t *testing.T) {
+	oc := t.TempDir()
+	mk(t, oc, "skills/fence", "--- \nname: fence\ndescription: d\n---\t\nbody")
+	mk(t, oc, "skills/colon", "---\nname: colon\ndescription: Use when: building\n---\nbody")
+	list, errs := Discover(DiscoverOptions{OpencodeGlobal: oc})
+	if len(list) != 2 || len(errs) != 0 {
+		t.Fatalf("%+v %v", list, errs)
+	}
+	for _, s := range list {
+		if s.Name == "colon" && s.Description != "Use when: building" {
+			t.Errorf("description %q", s.Description)
+		}
+	}
+}
