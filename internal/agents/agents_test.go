@@ -2,10 +2,12 @@ package agents
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
@@ -372,8 +374,15 @@ func TestBadValueSkipsField(t *testing.T) {
 			t.Errorf("value in note: %v", e)
 		}
 	}
-	if !strings.Contains(errs[0].Error(), "agent g: skipped hidden") && !strings.Contains(errs[0].Error(), "agent g") {
-		t.Errorf("%v", errs[0])
+	want := map[string]bool{}
+	for _, k := range []string{"steps: must be a positive whole number, not a string", "temperature: must be a number, not a string",
+		"mode: must be primary, subagent or all", "model: must be a string or an object, not a number", "hidden: must be a boolean, not a string"} {
+		want[filepath.Join(d.oc, "opencode.json")+": agent g: skipped "+k] = true
+	}
+	for _, e := range errs {
+		if !want[e.Error()] && !strings.HasSuffix(e.Error(), "skipped agent n: must be an object, not a number") {
+			t.Errorf("unexpected note %q", e)
+		}
 	}
 }
 
@@ -559,4 +568,221 @@ func TestMarkdownNeverExpandsEnv(t *testing.T) {
 	if b := find(defs, "b"); b.Prompt != "fm {env:SPRINGCODE_SECRET}" {
 		t.Errorf("b = %+v", b)
 	}
+}
+
+// ---- review round 1 ----
+
+func loadFront(t *testing.T, front string) ([]Def, []error) {
+	t.Helper()
+	d := newDirs(t)
+	write(t, filepath.Join(d.proj, ".opencode", "agents", "x.md"), "---\n"+front+"\n---\nbody")
+	return Load(d.opts(""))
+}
+
+// C1: an alias that refers to itself must not crash or hang; the file is
+// skipped with a note.
+func TestYAMLSelfReference(t *testing.T) {
+	for name, front := range map[string]string{
+		"value":    "description: d\na: &a [*a]",
+		"map":      "description: d\na: &a {b: *a}",
+		"key":      "description: d\n? &k [*k]\n: v",
+		"mutual":   "description: d\na: &a {x: *b}\nb: &b {y: *a}",
+		"in rules": "description: d\npermission: &p {bash: *p}",
+	} {
+		done := make(chan struct{})
+		var defs []Def
+		var errs []error
+		go func() { defs, errs = loadFront(t, front); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: did not finish", name)
+		}
+		if find(defs, "x") != nil || len(errs) != 1 {
+			t.Errorf("%s: %v %+v", name, errs, defs)
+		}
+	}
+}
+
+func TestYAMLBillionLaughs(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("description: d\nl0: &l0 [x, x, x, x, x, x, x, x, x, x]\n")
+	for i := 1; i < 12; i++ {
+		fmt.Fprintf(&b, "l%d: &l%d [", i, i)
+		for j := 0; j < 10; j++ {
+			if j > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "*l%d", i-1)
+		}
+		b.WriteString("]\n")
+	}
+	start := time.Now()
+	defs, errs := loadFront(t, b.String())
+	if time.Since(start) > 2*time.Second || find(defs, "x") != nil || len(errs) != 1 {
+		t.Errorf("%v %v %v", time.Since(start), errs, defs)
+	}
+}
+
+// I2: merge keys and alias keys give the rules they name.
+func TestYAMLMergeAndAliasKeys(t *testing.T) {
+	front := `description: d
+base: &base
+  "rm *": deny
+  "ls *": allow
+permission:
+  bash:
+    "*": ask
+    <<: *base
+    "ls *": ask
+`
+	defs, errs := loadFront(t, front)
+	if len(errs) != 0 || rulesOf(defs, "x") != "shell|*|ask shell|rm *|deny shell|ls *|ask" {
+		t.Fatalf("%v %v", errs, rulesOf(defs, "x"))
+	}
+	// A list of maps: the earlier wins; an alias used as a key.
+	defs, errs = loadFront(t, `description: d
+a: &a {"rm *": deny}
+b: &b {"rm *": allow, "cat *": allow}
+k: &k bash
+permission:
+  *k :
+    <<: [*a, *b]
+`)
+	if len(errs) != 0 || rulesOf(defs, "x") != "shell|rm *|deny shell|cat *|allow" {
+		t.Fatalf("%v %v", errs, find(defs, "x"))
+	}
+	// A merge that can't be expanded: a note outside the rules, a RuleError inside.
+	_, errs = loadFront(t, "description: d\nx:\n  <<: 5")
+	if len(errs) != 1 || ruleErr(errs) != nil {
+		t.Errorf("%v", errs)
+	}
+	_, errs = loadFront(t, "description: d\npermission:\n  bash:\n    <<: 5")
+	if re := ruleErr(errs); re == nil || re.Key != "permission" {
+		t.Errorf("%v", errs)
+	}
+}
+
+// I3: a symlinked folder, sub-folder or file is followed, once, with no loop.
+func TestSymlinkedAgentFolders(t *testing.T) {
+	d := newDirs(t)
+	real := t.TempDir()
+	write(t, filepath.Join(real, "a.md"), "---\ndescription: a\n---\n")
+	write(t, filepath.Join(real, "sub", "b.md"), "---\ndescription: b\n---\n")
+	if err := os.MkdirAll(d.oc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := func(target, name string) {
+		t.Helper()
+		if err := os.Symlink(target, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link(real, filepath.Join(d.oc, "agents"))
+	ext := t.TempDir()
+	write(t, filepath.Join(ext, "c.md"), "---\ndescription: c\n---\n")
+	link(ext, filepath.Join(real, "zext"))         // a sub-folder
+	link(real, filepath.Join(real, "sub", "loop")) // a loop
+	other := t.TempDir()
+	write(t, filepath.Join(other, "f.md"), "---\ndescription: f\n---\n")
+	link(filepath.Join(other, "f.md"), filepath.Join(real, "filelink.md")) // a file
+	link(real, filepath.Join(d.oc, "agent"))                               // the same folder again
+	done := make(chan struct{})
+	var defs []Def
+	var errs []error
+	go func() { defs, errs = Load(d.opts("")); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop")
+	}
+	var names []string
+	for _, def := range defs {
+		names = append(names, def.Name)
+	}
+	if got := strings.Join(names, ","); got != "a,filelink,sub/b,zext/c" || len(errs) != 0 {
+		t.Errorf("%s %v", got, errs)
+	}
+}
+
+// I5: a wrong type under tools drops that field or entry with a note.
+func TestWrongTypedTools(t *testing.T) {
+	for _, front := range []string{
+		"tools: Read, Grep", "tools: [read]", "tools:", "tools: {write: no}", "permission:", "permissions:",
+	} {
+		defs, errs := loadFront(t, "description: d\n"+front)
+		if x := find(defs, "x"); x == nil || ruleErr(errs) != nil || len(x.Rules) != 0 {
+			t.Errorf("%q: %v %+v", front, errs, x)
+		}
+	}
+	defs, errs := loadFront(t, "description: d\ntools:\n  write: no\n  grep: false")
+	x := find(defs, "x")
+	if len(errs) != 1 || x == nil || len(x.Tools) != 1 || x.Tools["grep"] {
+		t.Errorf("%v %+v", errs, x)
+	}
+	if want := "agent x: skipped tools.write: must be true or false"; !strings.Contains(errs[0].Error(), want) {
+		t.Errorf("%v", errs[0])
+	}
+	// Other wrong types under permission stay fatal.
+	_, errs = loadFront(t, "description: d\npermission: [a]")
+	if ruleErr(errs) == nil {
+		t.Errorf("%v", errs)
+	}
+	// Blocks: null is unset too.
+	d := newDirs(t)
+	_, errs = Load(d.withConfig(t, `{"agent": {"g": {"tools": null, "permission": null, "permissions": null}, "h": {"tools": "x"}}}`))
+	if len(errs) != 1 || ruleErr(errs) != nil || !strings.Contains(errs[0].Error(), "agent h: skipped tools: must be an object") {
+		t.Errorf("%v", errs)
+	}
+}
+
+func TestDisabledStillChecksRules(t *testing.T) {
+	d := newDirs(t)
+	_, errs := Load(d.withConfig(t, `{"agent": {"g": {"disabled": true, "permission": {"bash": "maybe"}}}}`))
+	if ruleErr(errs) == nil {
+		t.Errorf("%v", errs)
+	}
+}
+
+func TestNonStringName(t *testing.T) {
+	defs, errs := loadFront(t, "description: d\nname: 5")
+	if find(defs, "x") == nil || len(errs) != 1 || !strings.Contains(errs[0].Error(), "skipped name: must be a string, not a number") {
+		t.Errorf("%v %v", errs, defs)
+	}
+}
+
+// Notes never carry a control character from a file.
+func TestNotesHaveNoControlCharacters(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "x.md"), "---\ndescription: d\nprompt: \"{file:./a\\x1b[31mb}\"\n---\n")
+	_, errs := Load(d.opts(""))
+	if len(errs) != 1 || strings.ContainsAny(errs[0].Error(), "\x1b") {
+		t.Errorf("%q", errs)
+	}
+}
+
+// I4: a model made by a reference is named as written, never by its value.
+func TestModelErrorNamesWrittenForm(t *testing.T) {
+	t.Setenv("SPRINGCODE_M", "secret/model")
+	d := newDirs(t)
+	defs, errs := Load(d.withConfig(t, `{"agent": {"g": {"model": "{env:SPRINGCODE_M}", "description": "d"}, "h": {"model": "p/m"}}}`))
+	g, h := find(defs, "g"), find(defs, "h")
+	if len(errs) != 0 || g.Model != "secret/model" || g.ModelWritten != "{env:SPRINGCODE_M}" || h.ModelWritten != "" {
+		t.Fatalf("%v %+v", errs, g)
+	}
+	err := g.ModelError(errors.New(`unknown model "model" for provider "secret"`))
+	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "{env:SPRINGCODE_M}") || !strings.Contains(err.Error(), "g") {
+		t.Errorf("%v", err)
+	}
+	orig := errors.New("unknown provider \"p\"")
+	if h.ModelError(orig) != orig {
+		t.Error("a model written out keeps its error")
+	}
+}
+
+func rulesOf(defs []Def, name string) string {
+	if d := find(defs, name); d != nil {
+		return rules(d.Rules)
+	}
+	return "<missing>"
 }

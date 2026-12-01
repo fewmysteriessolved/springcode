@@ -187,3 +187,23 @@ func TestPrintSubagentIgnoresBuildRules(t *testing.T) {
 		t.Fatalf("the sub-agent's shell call: %v", child)
 	}
 }
+
+// I4: nothing a reference gave is in a startup error.
+func TestStartupErrorsHideReferences(t *testing.T) {
+	bin := build(t)
+	cfg := buildAgentCfg(t, "http://127.0.0.1:1", `{"model": "{env:SPRING_TEST_MODEL}"}`)
+	_, stderr, code := runSpringEnv(t, bin, t.TempDir(), []string{"OPENCODE_CONFIG=" + cfg, "SPRING_TEST_MODEL=secretprov/secretmodel"}, "--print", "hi")
+	if code != 2 || strings.Contains(stderr, "secret") || !strings.Contains(stderr, "{env:SPRING_TEST_MODEL}") || !strings.Contains(stderr, "build") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
+	}
+	// A provider package from a reference.
+	p := filepath.Join(t.TempDir(), "opencode.jsonc")
+	body := `{"model": "mock/m", "provider": {"mock": {"npm": "{env:SPRING_TEST_PKG}", "models": {"m": {}}}}}`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, stderr, code = runSpringEnv(t, bin, t.TempDir(), []string{"OPENCODE_CONFIG=" + p, "SPRING_TEST_PKG=secretpkg"}, "--print", "hi")
+	if code != 2 || strings.Contains(stderr, "secretpkg") || !strings.Contains(stderr, "not supported") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
+	}
+}

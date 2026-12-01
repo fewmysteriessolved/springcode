@@ -2,6 +2,8 @@ package ui
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -9,6 +11,8 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
+	"github.com/fewmysteriessolved/springcode/internal/skills"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
 
 func rule(action, effect string) permission.Rule {
@@ -180,5 +184,151 @@ func TestConfigRowSetByAgent(t *testing.T) {
 	a.cycleRule("edit")
 	if !strings.Contains(a.cfgv.msg, "set by agent build; not changed") || decide(env.ag.Rules, "edit", "x") != permission.Deny {
 		t.Errorf("msg %q", a.cfgv.msg)
+	}
+}
+
+// ---- review round 1 ----
+
+func noteTexts(a *app) string {
+	var out []string
+	for _, it := range a.chat.items {
+		if it.kind == itemNote {
+			out = append(out, it.text)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// R41: PLAN is the plain config plus agents.plan, never agents.build.
+func TestPlanIgnoresBuildAgent(t *testing.T) {
+	defs := []agents.Def{builtinDefs[0]} // build only
+	env := newEnv(t, nil, defs)
+	a, ag := env.a, env.ag
+	press(a, "tab")
+	if a.mode != modePlan || ag.Prompt != "" || ag.Steps != 0 || ag.Temperature != nil ||
+		decide(ag.Rules, "edit", "x") == permission.Deny {
+		t.Fatalf("plan took build's settings: %q %d %v", ag.Prompt, ag.Steps, ag.Temperature)
+	}
+	if _, ok := ag.Tools.Get("grep"); !ok {
+		t.Error("plan took build's tool filter")
+	}
+	press(a, "tab")
+	if ag.Prompt != "build prompt" || decide(ag.Rules, "edit", "x") != permission.Deny {
+		t.Error("build not restored")
+	}
+}
+
+// With neither agent, PLAN shares BUILD's rules and grants, as before.
+func TestPlanSharesBuildWithoutAgents(t *testing.T) {
+	env := newEnv(t, nil, []agents.Def{{Name: "mason", Mode: agents.ModeSubagent, Description: "d"}})
+	a, ag := env.a, env.ag
+	if err := ag.Rules.Always([]permission.Request{{Action: "webfetch"}}); err != nil {
+		t.Fatal(err)
+	}
+	press(a, "tab")
+	if decide(ag.Rules, "webfetch", "x") != permission.Allow {
+		t.Error("the grant did not reach PLAN")
+	}
+	if err := ag.Rules.Always([]permission.Request{{Action: "glob2"}}); err != nil {
+		t.Fatal(err)
+	}
+	press(a, "tab")
+	if decide(ag.Rules, "glob2", "x") != permission.Allow {
+		t.Error("a grant made in PLAN is not BUILD's")
+	}
+}
+
+// ApplyDef filters the MCP tools (Extra) as well as the registry.
+func TestApplyDefFiltersExtra(t *testing.T) {
+	ag := &agent.Agent{Tools: tool.NewRegistry(tool.Builtins()...), Extra: func() []tool.Tool { return tool.Builtins() }, Rules: manualRules(nil)}
+	ApplyDef(ag, agents.Def{Tools: map[string]bool{"grep": false}})
+	for _, tl := range ag.Extra() {
+		if tl.Name() == "grep" {
+			t.Error("grep offered through Extra")
+		}
+	}
+	if _, ok := ag.Tools.Get("grep"); ok {
+		t.Error("grep offered")
+	}
+}
+
+// A /skills change while an agent runs keeps that agent's tool filter, and
+// BUILD's own when it comes back.
+func TestSkillsChangeKeepsAgentFilter(t *testing.T) {
+	dir := t.TempDir()
+	var all []skills.Skill
+	for _, name := range []string{"alpha", "beta"} {
+		d := filepath.Join(dir, name)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "SKILL.md"), []byte("---\nname: "+name+"\ndescription: does "+name+"\n---\nbody"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, skills.Skill{Name: name, Description: "does " + name, Dir: d})
+	}
+	defs := []agents.Def{{Name: "boss", Mode: agents.ModePrimary, Tools: map[string]bool{"shell": false}},
+		{Name: "build", Mode: agents.ModePrimary, Tools: map[string]bool{"grep": false}}}
+	env := newEnv(t, nil, defs)
+	a, ag := env.a, env.ag
+	a.deps.Skills = all
+	plainTools := tool.NewRegistry(append(tool.Builtins(), skills.NewTool(all))...)
+	a.plain.tools = plainTools
+	ag.Tools, _ = a.toolsOf(a.buildDef())
+	press(a, "tab")
+	press(a, "tab") // boss
+	if a.mode != "boss" {
+		t.Fatalf("mode %s", a.mode)
+	}
+	a.deps.Spring.SkillsDisabled = []string{"alpha"}
+	a.applySkills()
+	if _, ok := ag.Tools.Get("shell"); ok {
+		t.Error("boss's filter lost")
+	}
+	if st, ok := ag.Tools.Get("skill"); !ok || strings.Contains(st.Def().Description, "alpha") {
+		t.Error("skill tool not rebuilt")
+	}
+	press(a, "tab") // back to BUILD
+	if _, ok := ag.Tools.Get("grep"); ok {
+		t.Error("build's filter lost")
+	}
+	if st, ok := ag.Tools.Get("skill"); !ok || strings.Contains(st.Def().Description, "alpha") {
+		t.Error("BUILD's skill tool not rebuilt")
+	}
+}
+
+// The Runner follows the plain setup only while it must.
+func TestLeaveAgentSyncsRunnerBase(t *testing.T) {
+	defs := []agents.Def{{Name: "boss", Mode: agents.ModePrimary}}
+	env := newEnv(t, nil, defs) // no build agent: not pinned
+	a := env.a
+	press(a, "tab")
+	press(a, "tab")
+	if a.mode != "boss" || env.runner.Base() == nil {
+		t.Fatalf("%s %v", a.mode, env.runner.Base())
+	}
+	press(a, "tab")
+	if a.mode != modeBuild || env.runner.Base() != nil {
+		t.Errorf("the Runner kept a base: %v", env.runner.Base())
+	}
+	// With build settings the base stays.
+	env = newEnv(t, nil, append(defs, builtinDefs[0]))
+	press(env.a, "tab")
+	press(env.a, "tab")
+	press(env.a, "tab")
+	if env.a.mode != modeBuild || env.runner.Base() == nil {
+		t.Errorf("the Runner lost the plain setup")
+	}
+}
+
+// I4: an error about a model made by a reference never has its value.
+func TestAgentModelNoteHidesReference(t *testing.T) {
+	defs := []agents.Def{{Name: "boss", Mode: agents.ModePrimary, Model: "secretprov/secretmodel", ModelWritten: "{env:BOSS_MODEL}"}}
+	env := newEnv(t, nil, defs)
+	press(env.a, "tab")
+	press(env.a, "tab")
+	got := noteTexts(env.a)
+	if strings.Contains(got, "secret") || !strings.Contains(got, "{env:BOSS_MODEL}") {
+		t.Errorf("notes %q", got)
 	}
 }

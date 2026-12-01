@@ -160,8 +160,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	// The model: -m, then the build agent's, then the config's.
 	ref := cfg.Model
+	fromBuild := false
 	if buildDef != nil && modelRef == "" && buildDef.Model != "" {
-		ref = buildDef.Model
+		ref, fromBuild = buildDef.Model, true
 	}
 	ref = firstNonEmpty(ref, firstSupported(cfg))
 	if ref == "" {
@@ -172,12 +173,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 	prov, model, err := cfg.Resolve(ref)
 	if err != nil {
 		printNotes(stderr, cfg.Notes)
+		if fromBuild {
+			err = buildDef.ModelError(err)
+		}
 		fmt.Fprintln(stderr, err)
 		return exitConfig
 	}
 	if !prov.Supported {
 		printNotes(stderr, cfg.Notes)
-		fmt.Fprintf(stderr, "provider %q (%s) is not supported yet\n", prov.ID, prov.Package)
+		fmt.Fprintf(stderr, "provider %q is not supported yet\n", prov.ID)
 		return exitConfig
 	}
 	cfg.Model = ref // the UI shows the human ref
@@ -337,7 +341,7 @@ func resolver(cfg *config.Config) func(string) (provider.Provider, string, error
 			return nil, "", err
 		}
 		if !p.Supported {
-			return nil, "", fmt.Errorf("provider %q (%s) is not supported yet", p.ID, p.Package)
+			return nil, "", fmt.Errorf("provider %q is not supported yet", p.ID)
 		}
 		return provider.NewOpenAI(p.BaseURL, p.APIKey, nil), m.ModelID, nil
 	}

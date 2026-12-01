@@ -549,7 +549,15 @@ func (a *app) primary(mode string) (agents.Def, bool) {
 // startup, so it has none to enter.
 func (a *app) modeDef(mode string) (agents.Def, bool) {
 	if mode == modePlan {
-		return a.agentDef("plan")
+		if d, ok := a.agentDef("plan"); ok {
+			return d, true
+		}
+		// Without settings of its own, PLAN is the plain config, not what
+		// `build` made of BUILD. With no `build` either, it is BUILD itself.
+		if a.buildDef() != nil {
+			return agents.Def{Name: "plan", Mode: agents.ModePrimary}, true
+		}
+		return agents.Def{}, false
 	}
 	return a.primary(mode)
 }
@@ -582,12 +590,20 @@ func (a *app) capture() baseAgent {
 func ApplyDef(ag *agent.Agent, d agents.Def) {
 	ag.Prompt, ag.Steps, ag.Temperature = d.Prompt, d.Steps, d.Temperature
 	ag.Rules = ag.Rules.With(d.Rules)
-	if ag.Tools != nil {
-		ag.Tools = tool.NewRegistry(agent.FilterTools(ag.Tools.List(), d.Tools)...)
+	ag.Tools, ag.Extra = filterSetup(ag.Tools, ag.Extra, d.Tools)
+}
+
+// filterSetup is a registry and its MCP tools with only the tools that on
+// leaves on.
+func filterSetup(tools *tool.Registry, extra func() []tool.Tool, on map[string]bool) (*tool.Registry, func() []tool.Tool) {
+	if tools != nil {
+		tools = tool.NewRegistry(agent.FilterTools(tools.List(), on)...)
 	}
-	if extra := ag.Extra; extra != nil {
-		ag.Extra = func() []tool.Tool { return agent.FilterTools(extra(), d.Tools) }
+	if extra != nil {
+		all := extra
+		extra = func() []tool.Tool { return agent.FilterTools(all(), on) }
 	}
+	return tools, extra
 }
 
 // plainSetup is the main agent's setup before any agent's settings: what
@@ -623,15 +639,7 @@ func (a *app) toolsOf(d *agents.Def) (*tool.Registry, func() []tool.Tool) {
 	if d == nil {
 		return p.tools, p.extra
 	}
-	tools, extra := p.tools, p.extra
-	if tools != nil {
-		tools = tool.NewRegistry(agent.FilterTools(tools.List(), d.Tools)...)
-	}
-	if extra != nil {
-		plainExtra := extra
-		extra = func() []tool.Tool { return agent.FilterTools(plainExtra(), d.Tools) }
-	}
-	return tools, extra
+	return filterSetup(p.tools, p.extra, d.Tools)
 }
 
 // enterAgent applies d, a primary agent or PLAN's, to the main agent over
@@ -645,6 +653,10 @@ func (a *app) enterAgent(d agents.Def) tea.Cmd {
 	ApplyDef(ag, d)
 	a.syncRunnerBase()
 	if d.Model == "" || a.deps.Config == nil {
+		return nil
+	}
+	if _, _, err := a.deps.Config.Resolve(d.Model); err != nil {
+		a.note("✗ " + d.ModelError(err).Error())
 		return nil
 	}
 	cmd := a.switchModel(d.Model)

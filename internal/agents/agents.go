@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -35,6 +36,9 @@ type Def struct {
 	Name, Description, Mode, Prompt string
 	// Model is provider/model; Variant is the variant that came with it.
 	Model, Variant string
+	// ModelWritten is Model as written when a {file:} or {env:} reference
+	// made it, which messages name instead of the value.
+	ModelWritten string
 	// Tools says which tools the agent is offered; a tool not named is.
 	Tools map[string]bool
 	// Rules are the agent's permission rules, those of the earlier
@@ -45,6 +49,15 @@ type Def struct {
 	Hidden      bool
 	// Source is the file of the last definition.
 	Source string
+}
+
+// ModelError is err, an error about the agent's model, without the value of
+// a reference: the model is named as written.
+func (d Def) ModelError(err error) error {
+	if err == nil || d.ModelWritten == "" {
+		return err
+	}
+	return fmt.Errorf("agent %s: the model %s is not configured or not supported", d.Name, d.ModelWritten)
 }
 
 // IsBuiltin reports whether the agent is BUILD or PLAN (opencode's names for
@@ -102,7 +115,7 @@ func Load(opts LoadOptions) ([]Def, []error) {
 			dirs = append(dirs, filepath.Join(p, ".opencode"))
 		}
 	}
-	l := &loader{agents: map[string]*Def{}}
+	l := &loader{agents: map[string]*Def{}, seen: map[string]bool{}}
 	for _, dir := range dirs {
 		if dir != "" {
 			l.scan(dir)
@@ -127,6 +140,7 @@ func configDir(p string) string {
 // loader is the definitions read so far.
 type loader struct {
 	agents map[string]*Def // by name
+	seen   map[string]bool // the real folders read
 	errs   []error
 }
 
@@ -141,28 +155,44 @@ func (l *loader) note(format string, args ...any) {
 }
 
 // scan reads the agent/ and agents/ folders of base, every folder below.
+// Symbolic links are followed, each real folder once.
 func (l *loader) scan(base string) {
 	for _, sub := range []string{"agent", "agents"} {
 		root := filepath.Join(base, sub)
-		err := filepath.WalkDir(root, func(path string, e fs.DirEntry, err error) error {
-			switch {
-			case err != nil && path == root && errors.Is(err, fs.ErrNotExist):
-				return fs.SkipAll
-			case err != nil:
-				l.note("skipped %s: %v", relTo(base, path), err)
-				if e != nil && e.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
-			case e.IsDir() || !strings.HasSuffix(e.Name(), ".md"):
-				return nil
-			}
+		l.walk(base, root, root)
+	}
+}
+
+// walk reads the agent files of dir, a folder at or below root, and those
+// of the folders in it.
+func (l *loader) walk(base, root, dir string) {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) || dir != root {
+			l.note("skipped %s: %v", relTo(base, dir), err)
+		}
+		return
+	}
+	if l.seen[real] {
+		return
+	}
+	l.seen[real] = true
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		l.note("skipped %s: %v", relTo(base, dir), err)
+		return
+	}
+	for _, e := range entries {
+		path := filepath.Join(dir, e.Name())
+		st, err := os.Stat(path) // through a link
+		switch {
+		case err != nil:
+			l.note("skipped %s: %v", relTo(base, path), err)
+		case st.IsDir():
+			l.walk(base, root, path)
+		case st.Mode().IsRegular() && strings.HasSuffix(e.Name(), ".md"):
 			rel, _ := filepath.Rel(root, path)
 			l.file(path, relTo(base, path), strings.TrimSuffix(filepath.ToSlash(rel), ".md"))
-			return nil
-		})
-		if err != nil {
-			l.note("skipped %s: %v", sub+"/", err)
 		}
 	}
 }
@@ -184,14 +214,22 @@ func (l *loader) file(path, shown, name string) {
 	front, body := splitFrontMatter(string(b))
 	raw, err := frontJSON(front)
 	if err != nil {
+		var fe *frontError
+		if errors.As(err, &fe) && slices.Contains([]string{"tools", "permission", "permissions"}, fe.key) {
+			l.errs = append(l.errs, &permission.RuleError{File: path, Line: fe.line + 1, Key: fe.key, Msg: fe.msg})
+			return
+		}
 		l.note("skipped %s: %v", shown, err)
 		return
 	}
 	var members map[string]json.RawMessage
 	if json.Unmarshal(raw, &members) == nil {
 		var n string
-		if json.Unmarshal(members["name"], &n) == nil && n != "" {
+		switch nm := members["name"]; {
+		case json.Unmarshal(nm, &n) == nil && n != "":
 			name = n
+		case len(nm) > 0 && string(nm) != "null" && kindOf(nm) != "a string":
+			l.note("%s: agent %s: skipped name: must be a string, not %s", path, name, kindOf(nm))
 		}
 	}
 	if name == "" || strings.ContainsFunc(name, unicode.IsSpace) {
@@ -241,7 +279,7 @@ func (l *loader) merge(name string, ly layer) {
 		d.Prompt = *ly.prompt
 	}
 	if ly.model != nil {
-		d.Model, d.Variant = ly.model.ref, ly.model.variant
+		d.Model, d.Variant, d.ModelWritten = ly.model.ref, ly.model.variant, ly.model.written
 	}
 	if ly.steps != nil {
 		d.Steps = *ly.steps
@@ -368,7 +406,8 @@ type layer struct {
 	rules       []permission.Rule
 }
 
-type modelRef struct{ ref, variant string }
+// modelRef is a model; written is how it was written when a reference made it.
+type modelRef struct{ ref, variant, written string }
 
 // parse reads one definition from raw, a JSON object. It reports false for
 // a definition to leave out; a bad value only drops its own field.
@@ -390,13 +429,16 @@ func (l *loader) parse(s source, raw []byte) (layer, bool) {
 	for _, k := range []string{"disable", "disabled"} {
 		if v, ok := value[bool](l, s, m, k, "a boolean", nil); ok && v {
 			ly.disabled = true
-			return ly, true
 		}
 	}
-	rules, tools, err := config.AgentRules(s.file, s.key, s.line, raw, s.literal)
+	// A rule is checked in a disabled definition too.
+	rules, tools, err := config.AgentRules(s.file, s.key, s.line, raw, s.literal, func(key, msg string) { l.skip(s, key, msg) })
 	if err != nil {
 		l.errs = append(l.errs, err)
 		return ly, false
+	}
+	if ly.disabled {
+		return ly, true
 	}
 	ly.rules, ly.tools = rules, tools
 
@@ -436,7 +478,7 @@ func (l *loader) parse(s source, raw []byte) (layer, bool) {
 		case err == nil:
 			ly.prompt = &e
 		case !block:
-			l.errs = append(l.errs, fmt.Errorf("skipped %s: %v", s.shown, err))
+			l.note("skipped %s: %v", s.shown, err)
 			return ly, false
 		default:
 			l.skip(s, k, err.Error())
@@ -445,7 +487,7 @@ func (l *loader) parse(s source, raw []byte) (layer, bool) {
 	if s.body != "" {
 		e, err := s.expandText(s.body)
 		if err != nil {
-			l.errs = append(l.errs, fmt.Errorf("skipped %s: %v", s.shown, err))
+			l.note("skipped %s: %v", s.shown, err)
 			return ly, false
 		}
 		ly.prompt = &e
@@ -508,9 +550,13 @@ func (l *loader) model(s source, raw json.RawMessage, variant string) (modelRef,
 	}
 	switch {
 	case json.Unmarshal(raw, &str) == nil && kindOf(raw) == "a string":
+		written := str
 		str, ok := expand("model", str)
 		if !ok {
 			return r, false
+		}
+		if str != written {
+			r.written, _ = config.ParseModelRef(written)
 		}
 		r.ref, r.variant = config.ParseModelRef(str)
 		if pid, name, ok := strings.Cut(r.ref, "/"); !ok || pid == "" || name == "" {
@@ -520,7 +566,7 @@ func (l *loader) model(s source, raw json.RawMessage, variant string) (modelRef,
 	case kindOf(raw) == "an object":
 		var o map[string]json.RawMessage
 		_ = json.Unmarshal(raw, &o)
-		var parts [3]string
+		var parts, written [3]string
 		for i, k := range []string{"providerID", "model", "variant"} {
 			if v, ok := o[k]; ok {
 				if json.Unmarshal(v, &parts[i]) != nil {
@@ -528,6 +574,7 @@ func (l *loader) model(s source, raw json.RawMessage, variant string) (modelRef,
 					return r, false
 				}
 				var ok bool
+				written[i] = parts[i]
 				if parts[i], ok = expand("model."+k, parts[i]); !ok {
 					return r, false
 				}
@@ -537,7 +584,10 @@ func (l *loader) model(s source, raw json.RawMessage, variant string) (modelRef,
 			l.skip(s, "model", "must have a providerID and a model")
 			return r, false
 		}
-		r = modelRef{parts[0] + "/" + parts[1], parts[2]}
+		r = modelRef{ref: parts[0] + "/" + parts[1], variant: parts[2]}
+		if parts != written {
+			r.written = written[0] + "/" + written[1]
+		}
 	default:
 		l.skip(s, "model", "must be a string or an object, not "+kindOf(raw))
 		return r, false

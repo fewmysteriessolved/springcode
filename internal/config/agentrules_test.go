@@ -44,7 +44,7 @@ func TestAgentRules(t *testing.T) {
 	file := filepath.Join(dir, "opencode.json")
 	put(t, filepath.Join(dir, "act"), "bash\n")
 	rules, tools, err := AgentRules(file, "agent.g", 7, []byte(`{"tools": {"write": false, "{file:act}": true},
-	  "permission": {"{file:act}": {"*": "ask", "rm *": "deny"}}, "prompt": "x"}`), false)
+	  "permission": {"{file:act}": {"*": "ask", "rm *": "deny"}}, "prompt": "x"}`), false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestAgentRules(t *testing.T) {
 		{`{"permission": {"bash": "maybe"}}`, "agent.g.permission.bash", `must be "allow", "ask" or "deny"`, 7, true},
 		{`{"permissions": [{"action": "", "resource": "x", "effect": "deny"}]}`, "agent.g.permissions[0].action", "must not be empty", 7, true},
 	} {
-		_, _, err := AgentRules(file, "agent.g", 7, []byte(c.obj), c.literal)
+		_, _, err := AgentRules(file, "agent.g", 7, []byte(c.obj), c.literal, nil)
 		var re *permission.RuleError
 		if c.msg == "" {
 			if err != nil {
@@ -82,14 +82,14 @@ func TestAgentRules(t *testing.T) {
 		}
 	}
 	// A literal reader leaves references as written.
-	rules, _, err = AgentRules(file, "", 1, []byte(`{"permission": {"read": {"{env:HOME}/x": "deny"}}}`), true)
+	rules, _, err = AgentRules(file, "", 1, []byte(`{"permission": {"read": {"{env:HOME}/x": "deny"}}}`), true, nil)
 	if err != nil || rules[0].Resource != "{env:HOME}/x" {
 		t.Errorf("%v %v", rules, err)
 	}
-	if _, _, err = AgentRules(file, "", 1, []byte(`{"permission": {"read": {"{env:HOME}/x": "deny"}}}`), false); err != nil {
+	if _, _, err = AgentRules(file, "", 1, []byte(`{"permission": {"read": {"{env:HOME}/x": "deny"}}}`), false, nil); err != nil {
 		t.Error(err)
 	}
-	if strings.Contains(errString(AgentRules(file, "g", 1, []byte(`{"permission": {"read": "{file:act}x"}}`), false)), "bash") {
+	if strings.Contains(errString(AgentRules(file, "g", 1, []byte(`{"permission": {"read": "{file:act}x"}}`), false, nil)), "bash") {
 		t.Error("a value leaked into an error")
 	}
 }
@@ -99,4 +99,31 @@ func errString(_ []permission.Rule, _ map[string]bool, err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// With a note function, a wrong type under tools, or a null rule part, is
+// skipped with a note; an expansion failure under tools stays an error.
+func TestAgentRulesSoft(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "opencode.json")
+	var notes []string
+	note := func(key, msg string) { notes = append(notes, key+": "+msg) }
+	for _, obj := range []string{`{"tools": "Read, Grep"}`, `{"tools": ["read"]}`, `{"tools": null}`, `{"permission": null}`, `{"permissions": null}`} {
+		rules, tools, err := AgentRules(file, "agent.g", 1, []byte(obj), false, note)
+		if err != nil || len(rules) != 0 || len(tools) != 0 {
+			t.Errorf("%s: %v %v %v", obj, rules, tools, err)
+		}
+	}
+	if len(notes) != 2 || notes[0] != "tools: must be an object" {
+		t.Errorf("%q", notes)
+	}
+	notes = nil
+	_, tools, err := AgentRules(file, "agent.g", 1, []byte(`{"tools": {"write": "no", "grep": false}}`), false, note)
+	if err != nil || len(tools) != 1 || tools["grep"] || len(notes) != 1 || notes[0] != "tools.write: must be true or false" {
+		t.Errorf("%v %v %q", tools, err, notes)
+	}
+	for _, obj := range []string{`{"tools": {"{env:SPRINGCODE_UNSET_X}": false}}`, `{"permission": ["a"]}`, `{"permission": {"bash": 5}}`} {
+		if _, _, err := AgentRules(file, "agent.g", 1, []byte(obj), false, note); err == nil {
+			t.Errorf("%s: no error", obj)
+		}
+	}
 }

@@ -112,7 +112,8 @@ func buildConfig(docs []*doc) *Config {
 		if d.model != nil {
 			cfg.Model, cfg.Variant, cfg.modelWritten = d.model.ref, d.model.variant, d.model.written
 		}
-		// Agents replace by name, so the files are kept apart rather than merged.
+		// internal/agents merges the definitions of one agent in file order, so
+		// the files are kept apart here.
 		cfg.AgentBlocks = append(cfg.AgentBlocks, d.agentBlocks()...)
 	}
 	markMCP(cfg, docs)

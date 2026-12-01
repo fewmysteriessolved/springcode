@@ -169,7 +169,7 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 		}
 		var err error
 		if prov, model, err = r.opts.Resolve(d.Model); err != nil {
-			return "", fmt.Errorf("agent %s: %w", d.Name, err)
+			return "", d.ModelError(fmt.Errorf("agent %s: %w", d.Name, err))
 		}
 	}
 	parentID := ""
@@ -323,7 +323,7 @@ func (r *Runner) run(ctx context.Context, cancel context.CancelFunc, c *child, t
 	defer cancel()
 	if c.def.Model != "" && r.opts.Ensure != nil {
 		if err := r.opts.Ensure(ctx, c.def.Model); err != nil {
-			r.finish(ctx, c, err)
+			r.finish(ctx, c, c.def.ModelError(err))
 			return
 		}
 		r.mu.Lock()

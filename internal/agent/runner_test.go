@@ -1223,3 +1223,29 @@ func TestTemperatureInRequests(t *testing.T) {
 		t.Errorf("sub-agent temperature %v", got)
 	}
 }
+
+// I4: an error about a model made by a reference names it as written.
+func TestSubagentModelErrorsHideReference(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	def := museDef()
+	def.Model, def.ModelWritten = "secretprov/secretmodel", "{env:MUSE_MODEL}"
+	leak := errors.New(`unknown model "secretmodel" for provider "secretprov"`)
+	r := newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{}, 3, func(context.Context, string) error { return leak })
+	_, err := r.Start(context.Background(), "muse", "d", "p", "", true)
+	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "{env:MUSE_MODEL}") {
+		t.Errorf("Start: %v", err)
+	}
+	// Resolving works, loading fails.
+	r2 := newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{"secretprov/secretmodel": &fakeProv{reply: func(context.Context, int, provider.Request) []provider.Event { return textReply("x") }}}, 3,
+		func(context.Context, string) error { return leak })
+	col := collect(t, r2, nil)
+	id, err := r2.Start(context.Background(), "muse", "d", "p", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.waitDone(t, id)
+	res := r2.TakeResults()
+	if len(res) != 1 || strings.Contains(res[0].Content, "secret") || !strings.Contains(res[0].Content, "{env:MUSE_MODEL}") {
+		t.Errorf("report %+v", res)
+	}
+}

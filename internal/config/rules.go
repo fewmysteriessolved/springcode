@@ -31,8 +31,14 @@ func RulesFrom(file string, obj []byte) ([]permission.Rule, error) {
 // rules. key (like "agent.g") is put before the key of an error, and line is
 // the line of file obj starts at, so that an error names the place in file.
 // With literal, {env:} and {file:} stay as written.
-func AgentRules(file, key string, line int, obj []byte, literal bool) (rules []permission.Rule, tools map[string]bool, err error) {
-	r := ruleReader{file: file, prefix: key, lineOffset: line - 1, literal: literal, toolMap: map[string]bool{}}
+//
+// With note, a tools value of the wrong type, or an entry of it that is not
+// true or false, is left out and reported through note (with its key, like
+// "tools.write"), and a null tools, permission or permissions is not there.
+// An expansion that fails under tools, and any other wrong type, is still an
+// error.
+func AgentRules(file, key string, line int, obj []byte, literal bool, note func(key, msg string)) (rules []permission.Rule, tools map[string]bool, err error) {
+	r := ruleReader{file: file, prefix: key, lineOffset: line - 1, literal: literal, toolMap: map[string]bool{}, soft: note}
 	if err := r.read(obj); err != nil {
 		return nil, nil, err
 	}
@@ -73,6 +79,7 @@ type ruleReader struct {
 	lineOffset int
 	literal    bool
 	toolMap    map[string]bool
+	soft       func(key, msg string)
 	// What takeSwitches needs of the rules read under permission: which are
 	// an action's string or the first entry of its map, where the members
 	// SetSwitch would write start, and where the rules start and end.
@@ -129,6 +136,12 @@ func (r *ruleReader) read(obj []byte) error {
 func (r *ruleReader) tools(v *hujson.Value) error {
 	obj, ok := v.Value.(*hujson.Object)
 	if !ok {
+		if r.soft != nil {
+			if v.Value.Kind() != 'n' {
+				r.soft("tools", "must be an object")
+			}
+			return nil
+		}
 		return r.err(v, "tools", "must be an object")
 	}
 	for i := range obj.Members {
@@ -143,6 +156,10 @@ func (r *ruleReader) tools(v *hujson.Value) error {
 			effect = permission.Allow
 		case 'f':
 		default:
+			if r.soft != nil {
+				r.soft(key, "must be true or false")
+				continue
+			}
 			return r.err(&m.Value, key, "must be true or false")
 		}
 		if r.toolMap != nil {
@@ -156,6 +173,9 @@ func (r *ruleReader) tools(v *hujson.Value) error {
 
 func (r *ruleReader) permission(v *hujson.Value) error {
 	const key = "permission"
+	if r.soft != nil && v.Value.Kind() == 'n' {
+		return nil
+	}
 	if _, ok := stringOf(v); ok {
 		effect, err := r.effect(v, key)
 		if err != nil {
@@ -244,6 +264,9 @@ func mergeAliases(names, effects []string, all bool) {
 }
 
 func (r *ruleReader) permissions(v *hujson.Value) error {
+	if r.soft != nil && v.Value.Kind() == 'n' {
+		return nil
+	}
 	list, ok := v.Value.(*hujson.Array)
 	if !ok {
 		return r.err(v, "permissions", "must be an array")
