@@ -143,7 +143,7 @@ the file name is the agent's name.
 
 ```markdown
 ---
-description: Quick, easy tasks: renames, small edits, simple questions
+description: "Quick, easy tasks: renames, small edits, simple questions"
 mode: subagent
 model: openrouter/qwen/qwen3-coder
 tools:
