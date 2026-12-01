@@ -182,9 +182,11 @@ func (a *Agent) LoadInstructions(ctx context.Context) string {
 	if a.Instructions != nil {
 		text = instructions.Render(a.Instructions(ctx))
 	}
-	a.instrMu.Lock()
-	a.lastInstr = text
-	a.instrMu.Unlock()
+	if ctx.Err() == nil { // a cancelled turn found only what was last known
+		a.instrMu.Lock()
+		a.lastInstr = text
+		a.instrMu.Unlock()
+	}
 	return text
 }
 

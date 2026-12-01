@@ -720,7 +720,8 @@ func (a *app) showSession() {
 }
 
 // estimateUsage measures the system prompt, the instructions loaded last,
-// the tool definitions and history locally, so the meter shows the fixed cost before any request is made.
+// the tool definitions and history locally, so the meter shows the fixed
+// cost before any request is made.
 func (a *app) estimateUsage() tokens.Breakdown {
 	ag := a.deps.Agent
 	if ag == nil || ag.Tools == nil {

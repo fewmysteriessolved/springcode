@@ -155,3 +155,22 @@ func TestMeasureInstructions(t *testing.T) {
 		t.Fatalf("%+v", n)
 	}
 }
+
+func TestScaleNeverNegative(t *testing.T) {
+	for s := 0; s <= 6; s++ {
+		for i := 0; i <= 6; i++ {
+			for tl := 0; tl <= 6; tl++ {
+				for c := 0; c <= 6; c++ {
+					for server := 1; server <= 12; server++ {
+						b := Breakdown{System: s, Instructions: i, Tools: tl, Chat: c, ToolsBy: map[string]int{"builtin": tl}}
+						scale(&b, server)
+						if b.System < 0 || b.Instructions < 0 || b.Tools < 0 || b.Chat < 0 || b.ToolsBy["builtin"] < 0 ||
+							b.System+b.Instructions+b.Tools+b.Chat != server || b.Total != server {
+							t.Fatalf("%d/%d/%d/%d to %d: %+v", s, i, tl, c, server, b)
+						}
+					}
+				}
+			}
+		}
+	}
+}

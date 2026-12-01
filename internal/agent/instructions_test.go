@@ -152,3 +152,16 @@ func TestSubagentGetsInstructions(t *testing.T) {
 		t.Fatalf("second turn: %q", got)
 	}
 }
+
+func TestCancelledLoadKeepsLastText(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	a.Instructions = fixed(instructions.File{Path: "/p/AGENTS.md", Content: "known"})
+	want := a.LoadInstructions(context.Background())
+	a.Instructions = fixed()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	a.LoadInstructions(ctx)
+	if got := a.LastInstructions(); got != want || want == "" {
+		t.Fatalf("last %q want %q", got, want)
+	}
+}

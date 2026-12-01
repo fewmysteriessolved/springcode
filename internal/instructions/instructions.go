@@ -5,10 +5,13 @@ package instructions
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -64,11 +68,24 @@ type Loader struct {
 	Sources []Source
 
 	timeout time.Duration // of a URL; 0 means 5 s
+	limit   time.Duration // of a load; 0 means 10 s
+	hook    func()        // test hook: runs at the start of a load
 
 	mu      sync.Mutex
 	seen    map[string]bool   // notes reported
 	fetches map[string]*fetch // by URL, once started
+	flight  *flight           // the load in progress
+	last    []File            // what the last complete load found
 }
+
+// flight is one load, shared by the turns that ask while it runs.
+type flight struct {
+	done  chan struct{}
+	files []File
+	notes []string
+}
+
+const loadLimit = 10 * time.Second
 
 // fetch is one URL being read.
 type fetch struct {
@@ -108,8 +125,66 @@ func (l *Loader) Start(ctx context.Context) {
 // order, each real file once. It waits for the URLs, which are fetched
 // first if Start has not been called. Notes say what was skipped, each only
 // the first time.
+//
+// A stuck disk does not stop a turn: Load returns the files of the last
+// complete load as soon as ctx is cancelled, and after 10 s in any case, with
+// a note.
 func (l *Loader) Load(ctx context.Context) ([]File, []string) {
 	l.Start(context.WithoutCancel(ctx))
+	limit := l.limit
+	if limit <= 0 {
+		limit = loadLimit
+	}
+	fl := l.join(ctx, limit)
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-fl.done:
+		return fl.files, l.fresh(fl.notes)
+	case <-ctx.Done():
+		return l.lastFiles(), nil
+	case <-timer.C:
+		return l.lastFiles(), l.fresh([]string{"instructions: reading took too long"})
+	}
+}
+
+// join is the load in progress, or a new one.
+func (l *Loader) join(ctx context.Context, limit time.Duration) *flight {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.flight != nil {
+		return l.flight
+	}
+	fl := &flight{done: make(chan struct{})}
+	l.flight = fl
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+	go func() {
+		defer cancel()
+		if l.hook != nil {
+			l.hook()
+		}
+		fl.files, fl.notes = l.read(fctx)
+		l.mu.Lock()
+		if fctx.Err() == nil {
+			l.last = fl.files
+		}
+		if l.flight == fl {
+			l.flight = nil
+		}
+		l.mu.Unlock()
+		close(fl.done)
+	}()
+	return fl
+}
+
+func (l *Loader) lastFiles() []File {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.last
+}
+
+// read does the work of a load.
+func (l *Loader) read(ctx context.Context) ([]File, []string) {
 	r := &run{l: l, once: map[string]bool{}}
 	r.root = realPath(l.Project.Root)
 
@@ -118,7 +193,7 @@ func (l *Loader) Load(ctx context.Context) ([]File, []string) {
 	for _, s := range l.Sources {
 		r.source(ctx, s)
 	}
-	return r.files, l.fresh(r.notes)
+	return r.files, r.notes
 }
 
 // fresh is the notes not yet reported.
@@ -142,9 +217,29 @@ func (l *Loader) fresh(notes []string) []string {
 type run struct {
 	l     *Loader
 	root  string          // the project root, links resolved
-	once  map[string]bool // real files taken
+	once  map[string]bool // real files and URLs taken
+	infos []os.FileInfo   // the files taken, for those with two names
 	files []File
 	notes []string
+}
+
+// taken reports whether the file at path (real: its path with links
+// resolved) was taken already, by whatever name.
+func (r *run) taken(path, real string) bool {
+	if r.once[real] {
+		return true
+	}
+	if st, err := os.Stat(path); err == nil {
+		return slices.ContainsFunc(r.infos, func(o os.FileInfo) bool { return os.SameFile(o, st) })
+	}
+	return false
+}
+
+func (r *run) mark(path, real string) {
+	r.once[real] = true
+	if st, err := os.Stat(path); err == nil {
+		r.infos = append(r.infos, st)
+	}
 }
 
 func (r *run) note(format string, args ...any) {
@@ -157,8 +252,7 @@ func (r *run) global() {
 		if p == "" || !hasEntry(filepath.Dir(p), filepath.Base(p)) {
 			continue
 		}
-		real := realPath(p)
-		r.once[real] = true
+		r.mark(p, realPath(p))
 		if text, st, why := readText(p); st != missing {
 			r.add(p, text, st, why, p)
 			return
@@ -185,7 +279,7 @@ func (r *run) walk() {
 // local takes a file of the project: not one that is a link to outside it.
 func (r *run) local(path, name string) {
 	real := realPath(path)
-	if r.once[real] {
+	if r.taken(path, real) {
 		return
 	}
 	if _, err := os.Stat(path); err == nil && !within(r.root, real) {
@@ -198,14 +292,14 @@ func (r *run) local(path, name string) {
 
 // take reads path, if no file with the real path was taken.
 func (r *run) take(path, name, real string) {
-	if r.once[real] {
+	if r.taken(path, real) {
 		return
 	}
 	text, st, why := readText(path)
 	if st == missing {
 		return
 	}
-	r.once[real] = true
+	r.mark(path, real)
 	r.add(path, text, st, why, name)
 }
 
@@ -232,8 +326,8 @@ func (r *run) source(ctx context.Context, s Source) {
 		if f.note != "" {
 			r.note("%s: %s", s.label(), f.note)
 		}
-		if f.file != nil && !r.once[f.file.Path] {
-			r.once[f.file.Path] = true
+		if f.file != nil && !r.once["url:"+s.Pattern] {
+			r.once["url:"+s.Pattern] = true
 			r.files = append(r.files, *f.file)
 		}
 		return
@@ -242,8 +336,7 @@ func (r *run) source(ctx context.Context, s Source) {
 		r.note("%s: only http and https URLs are supported", s.label())
 		return
 	}
-	w := &walker{}
-	var found []string
+	w := newWalker(ctx)
 	relative := false
 	switch p := s.Pattern; {
 	case p == "":
@@ -254,24 +347,33 @@ func (r *run) source(ctx context.Context, s Source) {
 			r.note("%s: no home folder", s.label())
 			return
 		}
-		found = w.glob(filepath.Join(home, p[1:]))
+		if p != "~" {
+			w.glob(home, p[2:])
+		}
 	case filepath.IsAbs(p):
-		found = w.glob(p)
+		vol := filepath.VolumeName(p)
+		w.glob(vol+string(filepath.Separator), strings.TrimLeft(p[len(vol):], string(filepath.Separator)))
 	default:
 		relative = true
+		w.limit = r.l.Project.Root
 		for _, dir := range r.l.Project.Up() {
-			found = append(found, w.glob(filepath.Join(dir, p))...)
+			w.glob(dir, p)
 			if dir == r.l.Project.Root {
 				break
 			}
 		}
 	}
 	switch {
+	case w.tooMany:
+		r.note("%s: pattern has too many alternatives", s.label())
+	case w.escaped:
+		r.note("%s leaves the project, skipped", s.label())
 	case w.cutFiles:
 		r.note("%s: stopped at %d files", s.label(), maxMatches)
 	case w.cutVisits:
 		r.note("%s: stopped after looking at %d entries", s.label(), maxVisits)
 	}
+	found := w.found
 	slices.Sort(found)
 	found = slices.Compact(found)
 	for _, path := range found {
@@ -279,15 +381,11 @@ func (r *run) source(ctx context.Context, s Source) {
 		if s.Written != "" {
 			name = s.Written // never the value a reference put in
 		}
-		if !relative {
+		if relative {
+			r.local(path, name)
+		} else {
 			r.take(path, name, realPath(path))
-			continue
 		}
-		if !within(r.l.Project.Root, path) {
-			r.note("%s leaves the project, skipped", s.label())
-			continue
-		}
-		r.local(path, name)
 	}
 }
 
@@ -381,7 +479,7 @@ func reason(err error) string {
 // clean is s with invalid UTF-8 replaced, control characters other than
 // newline and tab dropped, and the blank space around it trimmed.
 func clean(s string) string {
-	s = strings.ToValidUTF8(s, "�")
+	s = strings.TrimPrefix(strings.ToValidUTF8(s, "�"), "\uFEFF")
 	s = strings.Map(func(r rune) rune {
 		if r != '\n' && r != '\t' && unicode.IsControl(r) {
 			return -1
@@ -397,7 +495,7 @@ func clean(s string) string {
 func Render(files []File) string {
 	parts := make([]string, len(files))
 	for i, f := range files {
-		parts[i] = "Instructions from: " + f.Path + "\n" + f.Content
+		parts[i] = "Instructions from: " + permission.Clean(f.Path) + "\n" + f.Content
 	}
 	return strings.Join(parts, "\n\n")
 }
@@ -428,6 +526,15 @@ func display(raw string) string {
 	if err != nil {
 		raw, _, _ = strings.Cut(raw, "?")
 		raw, _, _ = strings.Cut(raw, "#")
+		if i := strings.Index(raw, "://"); i >= 0 {
+			auth, path, slash := strings.Cut(raw[i+3:], "/")
+			if at := strings.LastIndex(auth, "@"); at >= 0 {
+				raw = raw[:i+3] + auth[at+1:]
+				if slash {
+					raw += "/" + path
+				}
+			}
+		}
 		return raw
 	}
 	u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment, u.User = "", false, "", "", nil
@@ -444,11 +551,12 @@ func get(ctx context.Context, s Source, timeout time.Duration) (*File, string) {
 	}
 	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) > maxRedirects {
-			return fmt.Errorf("stopped after %d redirects", maxRedirects)
+			return errTooManyRedirects
 		}
 		if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-			return errors.New("redirected to something other than http or https")
+			return errBadRedirect
 		}
+		req.Header.Del("Referer") // it would carry the URL's query
 		return nil
 	}}
 	resp, err := client.Do(req)
@@ -475,14 +583,36 @@ func get(ctx context.Context, s Source, timeout time.Duration) (*File, string) {
 	return &File{Path: display(s.Pattern), Content: text}, ""
 }
 
-// fetchReason says why a request failed, never with the URL's query.
+var (
+	errTooManyRedirects = errors.New("too many redirects")
+	errBadRedirect      = errors.New("bad redirect")
+)
+
+// fetchReason says why a request failed in a few fixed words: what the
+// error says may have the host, an address or a query in it, which a
+// {env:} reference could have put there.
 func fetchReason(ctx context.Context, err error, timeout time.Duration) string {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	var (
+		dns  *net.DNSError
+		cert *tls.CertificateVerificationError
+		unk  x509.UnknownAuthorityError
+		host x509.HostnameError
+		inv  x509.CertificateInvalidError
+		rec  tls.RecordHeaderError
+	)
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return fmt.Sprintf("timed out after %s", timeout)
+	case errors.Is(err, errBadRedirect):
+		return "bad redirect"
+	case errors.Is(err, errTooManyRedirects):
+		return "too many redirects"
+	case errors.As(err, &dns):
+		return "host not found"
+	case errors.As(err, &cert), errors.As(err, &unk), errors.As(err, &host), errors.As(err, &inv), errors.As(err, &rec):
+		return "TLS error"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection refused"
 	}
-	var ue *url.Error
-	if errors.As(err, &ue) {
-		err = ue.Err
-	}
-	return err.Error()
+	return "failed"
 }

@@ -1,6 +1,7 @@
 package instructions
 
 import (
+	"context"
 	"os"
 	"path"
 	"path/filepath"
@@ -9,41 +10,67 @@ import (
 )
 
 const (
-	maxMatches = 200    // files one pattern may give
+	maxMatches = 200    // distinct files one pattern may give
 	maxVisits  = 20_000 // entries one pattern may look at
+	maxAlts    = 256    // alternatives one pattern may expand to
 )
 
-// walker finds the files an absolute pattern names. `**` spans folders but
-// not .git and node_modules, and does not follow links to folders; `{a,b}`
-// is either. It stops at maxMatches files or maxVisits entries.
+// walker finds the files the patterns of one entry name. `**` spans
+// folders but not .git and node_modules, and does not follow links to
+// folders; `{a,b}` is either. It stops at maxMatches files or maxVisits
+// entries, and when its context ends.
 type walker struct {
+	ctx context.Context
+	// limit, when set, is a folder that nothing outside is visited from.
+	limit string
+
 	visits, matches     int
 	cutFiles, cutVisits bool
+	tooMany, escaped    bool
 	found               []string
+	have                map[string]bool // real paths of found
+	scanned             map[string]bool // a folder and what is left to match there
 }
 
-func (w *walker) done() bool { return w.cutFiles || w.cutVisits }
+func newWalker(ctx context.Context) *walker {
+	return &walker{ctx: ctx, have: map[string]bool{}, scanned: map[string]bool{}}
+}
 
-// glob is the files that match pattern, an absolute path with slashes of
-// the system, in no order.
-func (w *walker) glob(pattern string) []string {
-	w.found = nil
-	for _, p := range expandBraces(pattern) {
-		vol := filepath.VolumeName(p)
-		rest := strings.TrimPrefix(p[len(vol):], string(filepath.Separator))
-		w.walk(vol+string(filepath.Separator), strings.Split(filepath.ToSlash(rest), "/"))
+func (w *walker) done() bool { return w.cutFiles || w.cutVisits || w.ctx.Err() != nil }
+
+// glob adds the files below base that match pattern, a relative path with
+// slashes. base is a literal folder: only pattern is a pattern.
+func (w *walker) glob(base, pattern string) {
+	alts, ok := expandBraces(pattern)
+	if !ok {
+		w.tooMany = true
+		return
 	}
-	return w.found
+	for _, p := range alts {
+		w.walk(base, strings.Split(filepath.ToSlash(p), "/"))
+	}
 }
 
 func (w *walker) walk(dir string, segs []string) {
 	if w.done() || len(segs) == 0 {
 		return
 	}
+	key := dir + "\x00" + strings.Join(segs, "/")
+	if w.scanned[key] {
+		return // an ancestor's search got here already
+	}
+	w.scanned[key] = true
 	seg, rest := segs[0], segs[1:]
 	switch {
 	case seg == "" || seg == ".":
 		w.walk(dir, rest)
+	case seg == "..":
+		up := filepath.Dir(dir)
+		if w.limit != "" && !within(w.limit, up) {
+			w.escaped = true
+			return
+		}
+		w.walk(up, rest)
 	case seg == "**":
 		if len(rest) == 0 {
 			rest = []string{"*"}
@@ -55,7 +82,9 @@ func (w *walker) walk(dir string, segs []string) {
 			}
 		}
 	case !strings.ContainsAny(seg, `*?[\`):
-		if w.visit() {
+		// A name is the entry's own: on a disk that ignores case, notes.md
+		// is not Notes.md.
+		if w.visit() && hasEntry(dir, seg) {
 			w.next(filepath.Join(dir, seg), rest)
 		}
 	default:
@@ -77,10 +106,15 @@ func (w *walker) next(p string, rest []string) {
 			w.walk(p, rest)
 		}
 	case st.Mode().IsRegular():
+		real := realPath(p)
+		if w.have[real] {
+			return
+		}
 		if w.matches++; w.matches > maxMatches {
 			w.cutFiles = true
 			return
 		}
+		w.have[real] = true
 		w.found = append(w.found, p)
 	}
 }
@@ -90,7 +124,7 @@ func (w *walker) visit() bool {
 	if w.visits++; w.visits > maxVisits {
 		w.cutVisits = true
 	}
-	return !w.cutVisits
+	return !w.done()
 }
 
 // entries are those of dir, sorted, each counted as visited.
@@ -104,20 +138,35 @@ func (w *walker) entries(dir string) []os.DirEntry {
 	return es
 }
 
-// expandBraces expands {a,b} alternatives, recursively for several groups.
-func expandBraces(p string) []string {
-	i := strings.IndexByte(p, '{')
-	if i < 0 {
-		return []string{p}
+// expandBraces expands {a,b} alternatives. It reports false when there
+// would be more than maxAlts of them.
+func expandBraces(p string) ([]string, bool) {
+	out := []string{p}
+	for {
+		var next []string
+		more := false
+		for _, s := range out {
+			i := strings.IndexByte(s, '{')
+			if i < 0 {
+				next = append(next, s)
+				continue
+			}
+			j := strings.IndexByte(s[i:], '}')
+			if j < 0 {
+				next = append(next, s)
+				continue
+			}
+			j += i
+			more = true
+			for _, alt := range strings.Split(s[i+1:j], ",") {
+				next = append(next, s[:i]+alt+s[j+1:])
+				if len(next) > maxAlts {
+					return nil, false
+				}
+			}
+		}
+		if out = next; !more {
+			return slices.Compact(out), true
+		}
 	}
-	j := strings.IndexByte(p[i:], '}')
-	if j < 0 {
-		return []string{p}
-	}
-	j += i
-	var out []string
-	for _, alt := range strings.Split(p[i+1:j], ",") {
-		out = append(out, expandBraces(p[:i]+alt+p[j+1:])...)
-	}
-	return slices.Compact(out)
 }

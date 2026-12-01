@@ -58,11 +58,23 @@ func scale(b *Breakdown, server int) {
 	}
 	f := float64(server) / float64(sum)
 	round := func(n int) int { return int(float64(n)*f + 0.5) }
-	b.System = round(b.System)
-	b.Instructions = round(b.Instructions)
-	b.Tools = round(b.Tools)
+	parts := []*int{&b.System, &b.Instructions, &b.Tools}
+	for _, p := range parts {
+		*p = round(*p)
+	}
+	// Rounding up may leave the parts above the server's count: the largest
+	// give way, so that none is negative and the chat gets the rest.
+	for over := b.System + b.Instructions + b.Tools - server; over > 0; over-- {
+		big := parts[0]
+		for _, p := range parts[1:] {
+			if *p > *big {
+				big = p
+			}
+		}
+		*big--
+	}
 	for k, v := range b.ToolsBy {
-		b.ToolsBy[k] = round(v)
+		b.ToolsBy[k] = min(round(v), b.Tools)
 	}
 	b.Chat = server - b.System - b.Instructions - b.Tools
 	b.Total = server
