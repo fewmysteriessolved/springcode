@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/compact"
 	"github.com/fewmysteriessolved/springcode/internal/instructions"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
@@ -31,6 +32,9 @@ type Config struct {
 	// Instructions are the entries of the `instructions` lists of the files,
 	// lowest priority first; a pattern given twice is kept once.
 	Instructions []instructions.Source
+	// Compaction is the `compaction` block: automatic summaries of long
+	// conversations.
+	Compaction compact.Settings
 	// Notes say what was skipped or is not applied.
 	Notes []string
 	// modelWritten is Model as written when a {file:} or {env:} reference made it.
@@ -365,9 +369,10 @@ type rawMCP struct {
 func normalize(tree map[string]any) *Config {
 	keybinds, _ := tree["keybinds"].(map[string]any)
 	cfg := &Config{
-		Providers: map[string]Provider{},
-		MCP:       map[string]MCPServer{},
-		Keybinds:  stringValues(keybinds),
+		Providers:  map[string]Provider{},
+		MCP:        map[string]MCPServer{},
+		Keybinds:   stringValues(keybinds),
+		Compaction: compactionSettings(tree),
 	}
 	for _, key := range []string{"provider", "providers"} {
 		all, _ := tree[key].(map[string]any)

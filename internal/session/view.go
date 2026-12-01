@@ -228,6 +228,13 @@ func (s *state) replay(l line) {
 // a result without its call are dropped: the one place that keeps the view
 // valid whatever the markers say.
 func (s *state) view() []provider.Message {
+	out, _ := s.numbered()
+	return out
+}
+
+// numbered is view with the number of each message (0 for the checkpoint
+// message, which has none).
+func (s *state) numbered() ([]provider.Message, []int) {
 	var comp *Compaction
 	for _, e := range s.ents {
 		if e.comp != nil && !s.hidden(e.step) {
@@ -235,27 +242,36 @@ func (s *state) view() []provider.Message {
 		}
 	}
 	var out []provider.Message
+	var nums []int
 	keep := 0
 	if comp != nil {
 		keep = comp.Keep
 		out = append(out, provider.Message{Role: provider.User,
 			Content: "<conversation-checkpoint>\n<summary>\n" + comp.Summary + "\n</summary>\n</conversation-checkpoint>"})
+		nums = append(nums, 0)
 	}
 	for _, e := range s.ents {
 		if e.comp == nil && !s.hidden(e.step) && e.n >= keep {
 			out = append(out, e.msg)
+			nums = append(nums, e.n)
 		}
 	}
 	if s.markers {
-		out = completeGroups(out)
+		out, nums = completeGroups(out, nums)
 	}
-	return out
+	return out, nums
 }
 
 // completeGroups keeps only tool calls whose results all follow them, and
-// results that belong to such a call.
-func completeGroups(ms []provider.Message) []provider.Message {
+// results that belong to such a call. nums, one per message, is filtered
+// alike.
+func completeGroups(ms []provider.Message, nums []int) ([]provider.Message, []int) {
 	out := make([]provider.Message, 0, len(ms))
+	outN := make([]int, 0, len(ms))
+	keep := func(i int) {
+		out = append(out, ms[i])
+		outN = append(outN, nums[i])
+	}
 	for i := 0; i < len(ms); i++ {
 		m := ms[i]
 		switch {
@@ -275,22 +291,22 @@ func completeGroups(ms []provider.Message) []provider.Message {
 				ok = ok && got[c.ID]
 			}
 			if ok {
-				out = append(out, m)
-				for _, r := range ms[i+1 : j] {
-					if want[r.ToolCallID] {
-						out = append(out, r)
+				keep(i)
+				for k := i + 1; k < j; k++ {
+					if want[ms[k].ToolCallID] {
+						keep(k)
 					}
 				}
 			}
 			i = j - 1
 		default:
-			out = append(out, m)
+			keep(i)
 		}
 	}
 	if len(out) == len(ms) {
-		return ms
+		return ms, nums
 	}
-	return out
+	return out, outN
 }
 
 // ---- Session methods ----
@@ -530,4 +546,15 @@ func (x *Session) View() []provider.Message {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return append([]provider.Message(nil), x.Messages...)
+}
+
+// ViewNumbers returns the number of each message of the view, aligned with
+// View: 0 for the checkpoint message of a compaction, which has none. A
+// compaction keeps the messages from a number on (Compaction.Keep). Calls
+// made while a turn writes can disagree with View; use them when it is idle.
+func (x *Session) ViewNumbers() []int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	_, nums := x.st.numbered()
+	return nums
 }

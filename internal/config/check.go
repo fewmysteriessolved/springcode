@@ -46,6 +46,7 @@ func (d *doc) parse() error {
 	d.takeModel()
 	d.takeSkills()
 	d.takeInstructions()
+	d.takeCompaction()
 	resolveMCPPaths(d.tree, filepath.Dir(d.path))
 	return nil
 }
