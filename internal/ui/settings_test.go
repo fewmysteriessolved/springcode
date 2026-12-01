@@ -254,6 +254,36 @@ func TestMcpRemoveOpencodeDefinedRefused(t *testing.T) {
 	}
 }
 
+// {file:path} is relative to the springcode file it is saved in.
+func TestMcpReauthFileRef(t *testing.T) {
+	path := springFile(t, "{}")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "tok"), []byte("s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, f, _ := settingsApp(t, spring(), map[string]config.MCPServer{"remote": {URL: "https://r/mcp"}})
+	a.openMCP()
+	selectMCP(t, a, "remote")
+	a.Update(kp("r"))
+	a.mcpv.input.SetValue("{file:none}")
+	a.Update(kp("enter"))
+	if a.mcpv.msg != "cannot read none" || at(readJSON(t, path), "mcp") != nil {
+		t.Errorf("msg %q, file %v", a.mcpv.msg, readJSON(t, path))
+	}
+	a.Update(kp("r"))
+	a.mcpv.input.SetValue("{file:tok}")
+	a.Update(kp("enter"))
+	if got := at(readJSON(t, path), "mcp", "remote", "headers", "Authorization"); got != "Bearer {file:tok}" {
+		t.Fatalf("saved header = %v", got)
+	}
+	pumpMCP(t, a, "remote", "running")
+	f.mu.Lock()
+	h := f.cfgs["remote"].Headers["Authorization"]
+	f.mu.Unlock()
+	if h != "Bearer s3cret" {
+		t.Errorf("restart dialled with header %q", h)
+	}
+}
+
 func TestMcpReauthWritesHeader(t *testing.T) {
 	t.Setenv("TOK", "s3cret")
 	path := springFile(t, "")
@@ -411,6 +441,38 @@ func TestConfigCyclePermission(t *testing.T) {
 	}
 }
 
+// The same for one of several files, of a folder above.
+func TestConfigRowSetByParent(t *testing.T) {
+	path := springFile(t, "")
+	dir := t.TempDir()
+	near := filepath.Join(dir, "a", "b")
+	if err := os.MkdirAll(near, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for file, text := range map[string]string{
+		filepath.Join(dir, "springcode.json"):  `{"permission": {"bash": "ask"}}`,
+		filepath.Join(near, "opencode.json"):   `{"permission": {"bash": "allow"}}`,
+		filepath.Join(near, "springcode.json"): `{"permission": {"read": "ask"}}`,
+	} {
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, ag := configApp(t)
+	cfg, _, err := config.LoadAll(config.LoadOptions{SpringGlobal: path, ProjectDir: near})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.deps.Config.Permissions = cfg.Permissions
+	ag.Rules = permission.NewRules(nil, cfg.Permissions, nil)
+	if effect, file := a.rule("shell"); effect != permission.Ask || file != "springcode.json" {
+		t.Errorf("%s, %s", effect, file)
+	}
+	if _, file := a.rule("edit"); file != "" {
+		t.Errorf("edit set by %s", file)
+	}
+}
+
 // A row that a project file decides says so and does not change.
 func TestConfigRowSetByProject(t *testing.T) {
 	path := springFile(t, "")
@@ -514,6 +576,7 @@ func TestConfigMinWidthAndBar(t *testing.T) {
 func TestConfigDefaultModel(t *testing.T) {
 	path := springFile(t, "")
 	a, ag := configApp(t)
+	a.deps.Config.Variant = "high"
 	a.openConfig()
 	selectConfig(t, a, "Default model")
 	a.Update(kp("enter"))
@@ -526,7 +589,7 @@ func TestConfigDefaultModel(t *testing.T) {
 		}
 	}
 	a.Update(kp("enter"))
-	if ag.Model != "meta/muse-glimmer" || a.deps.Config.Model != "lmonster/muse-glimmer" {
+	if ag.Model != "meta/muse-glimmer" || a.deps.Config.Model != "lmonster/muse-glimmer" || a.deps.Config.Variant != "" {
 		t.Errorf("model = %q, config %q", ag.Model, a.deps.Config.Model)
 	}
 	if got := at(readJSON(t, path), "model"); got != "lmonster/muse-glimmer" {

@@ -145,7 +145,7 @@ func Load(opts LoadOptions) ([]Def, []error) {
 		}
 		sort.Strings(names)
 		for _, name := range names {
-			d, disabled, err := build(name, blk[name], "", opts.ProjectDir, "config")
+			d, disabled, err := build(name, blk[name], "", "", "config")
 			if err != nil {
 				errs = append(errs, fmt.Errorf("skipped agent %s in config: %v", name, err))
 				continue
@@ -230,7 +230,8 @@ var fileRef = regexp.MustCompile(`\{file:([^}]*)\}`)
 
 // build makes a Def from raw JSON. body, when not empty, is the markdown
 // prompt and beats the prompt key. {file:path} in the prompt is relative to
-// base, and absolute or ~/ paths work too.
+// base, and absolute or ~/ paths work too; without a base it stays, as
+// internal/config has expanded the blocks.
 func build(name string, raw json.RawMessage, body, base, source string) (Def, bool, error) {
 	var r rawAgent
 	if err := json.Unmarshal(raw, &r); err != nil {
@@ -249,7 +250,7 @@ func build(name string, raw json.RawMessage, body, base, source string) (Def, bo
 		d.Mode = ModeAll
 	case ModePrimary, ModeSubagent, ModeAll:
 	default:
-		return Def{}, false, fmt.Errorf("mode must be primary, subagent or all, not %q", d.Mode)
+		return Def{}, false, errors.New("mode must be primary, subagent or all")
 	}
 	if d.Steps <= 0 {
 		d.Steps = r.MaxSteps
@@ -265,6 +266,9 @@ func build(name string, raw json.RawMessage, body, base, source string) (Def, bo
 	}
 	var ferr error
 	d.Prompt = strings.TrimSpace(fileRef.ReplaceAllStringFunc(d.Prompt, func(m string) string {
+		if base == "" {
+			return m
+		}
 		p := fileRef.FindStringSubmatch(m)[1]
 		if strings.HasPrefix(p, "~/") {
 			if home, err := os.UserHomeDir(); err == nil {

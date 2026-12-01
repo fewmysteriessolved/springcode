@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -84,7 +85,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		modelRef, sessionID, prompt, source string
 		cont, showVersion, auto, manual     bool
 	)
-	fs.StringVar(&modelRef, "m", "", "model as provider/model")
+	fs.StringVar(&modelRef, "m", "", "model as provider/model or provider/model#variant")
 	fs.BoolVar(&cont, "c", false, "continue the newest session for this directory")
 	fs.BoolVar(&cont, "continue", false, "continue the newest session for this directory")
 	fs.StringVar(&sessionID, "s", "", "open session by ID")
@@ -125,23 +126,27 @@ func run(args []string, stdout, stderr io.Writer) int {
 		SpringGlobal:   config.DefaultSpringPath(),
 		ProjectDir:     cwd,
 		Source:         source,
+		Model:          modelRef,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitConfig
 	}
 
-	ref := firstNonEmpty(modelRef, cfg.Model, firstSupported(cfg))
+	ref := firstNonEmpty(cfg.Model, firstSupported(cfg))
 	if ref == "" {
+		printNotes(stderr, cfg.Notes)
 		fmt.Fprintln(stderr, "no model configured")
 		return exitConfig
 	}
 	prov, model, err := cfg.Resolve(ref)
 	if err != nil {
+		printNotes(stderr, cfg.Notes)
 		fmt.Fprintln(stderr, err)
 		return exitConfig
 	}
 	if !prov.Supported {
+		printNotes(stderr, cfg.Notes)
 		fmt.Fprintf(stderr, "provider %q (%s) is not supported yet\n", prov.ID, prov.Package)
 		return exitConfig
 	}
@@ -184,7 +189,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	proj := project.Find(cwd)
 	// Trouble with the saved answers never stops the app.
-	var notes []string
+	notes := cfg.Notes
 	saved, err := permission.OpenSaved(data, proj.Root)
 	if err != nil {
 		notes = append(notes, err.Error())
@@ -208,9 +213,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	for _, e := range errs {
 		notes = append(notes, e.Error())
 	}
+	dirs := proj.Up()
+	slices.Reverse(dirs) // farthest first
 	allSkills, errs := skills.Discover(skills.DiscoverOptions{
 		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
-		ProjectDir: cwd, Source: spring.SkillsSource, ExtraPaths: spring.SkillPaths,
+		ProjectDirs: dirs, Source: spring.SkillsSource, ExtraPaths: spring.SkillPaths,
 	})
 	for _, e := range errs {
 		notes = append(notes, e.Error())
@@ -234,6 +241,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ag.Tools = tool.NewRegistry(parentTools(runner, enabledSkills(allSkills, spring.SkillsDisabled))...)
 
 	if printMode {
+		printNotes(stderr, notes)
 		// Scripts must see the tools: wait for every server (each bounded
 		// by the connect timeout, all in parallel) before the request.
 		mgr.StartAll()
@@ -415,6 +423,12 @@ func printTurn(ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
 		}
 	}
 	return exitRuntime
+}
+
+func printNotes(w io.Writer, notes []string) {
+	for _, n := range notes {
+		fmt.Fprintln(w, oneLine(n))
+	}
 }
 
 func oneLine(s string) string {

@@ -51,7 +51,7 @@ func TestDiscoverOrderAndOverride(t *testing.T) {
 	mk(t, proj, ".springcode/skills/a", sk("a", "from springcode project"))
 	mk(t, extra, "x", sk("b", "from extra"))
 	list, errs := Discover(DiscoverOptions{OpencodeGlobal: oc, SpringGlobal: filepath.Join(sp, "springcode.jsonc"),
-		ProjectDir: proj, ExtraPaths: []string{extra}})
+		ProjectDirs: []string{proj}, ExtraPaths: []string{extra}})
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}
@@ -76,7 +76,7 @@ func TestSkillsSource(t *testing.T) {
 	mk(t, sp, "skills/s", sk("s", "springcode global"))
 	mk(t, proj, ".springcode/skills/sp", sk("sp", "springcode project"))
 	names := func(src string) string {
-		l, _ := Discover(DiscoverOptions{OpencodeGlobal: oc, SpringGlobal: sp, ProjectDir: proj, Source: src})
+		l, _ := Discover(DiscoverOptions{OpencodeGlobal: oc, SpringGlobal: sp, ProjectDirs: []string{proj}, Source: src})
 		var n []string
 		for _, s := range l {
 			n = append(n, s.Name)
@@ -96,7 +96,7 @@ func TestClaudeFoldersNeverRead(t *testing.T) {
 	t.Setenv("HOME", home)
 	mk(t, home, ".claude/skills/h", sk("h", "home claude"))
 	mk(t, proj, ".claude/skills/p", sk("p", "project claude"))
-	if l, _ := Discover(DiscoverOptions{ProjectDir: proj}); len(l) != 0 {
+	if l, _ := Discover(DiscoverOptions{ProjectDirs: []string{proj}}); len(l) != 0 {
 		t.Fatalf("read .claude skills: %+v", l)
 	}
 }
@@ -241,5 +241,29 @@ func TestSkillTooLargeAndBadNames(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("errs = %v", errs)
+	}
+}
+
+// Skills of every folder upwards count, the nearest winning within a class.
+func TestParentSkills(t *testing.T) {
+	far, oc := t.TempDir(), t.TempDir()
+	near := filepath.Join(far, "a", "b")
+	mk(t, oc, "skills/x", sk("x", "global"))
+	mk(t, far, ".opencode/skills/x", sk("x", "far opencode"))
+	mk(t, near, ".opencode/skills/x", sk("x", "near opencode"))
+	mk(t, far, ".opencode/skills/up", sk("up", "far"))
+	mk(t, far, ".springcode/skills/y", sk("y", "far springcode"))
+	mk(t, near, ".springcode/skills/y", sk("y", "near springcode"))
+	mk(t, near, ".opencode/skills/z", sk("z", "near opencode"))
+	mk(t, far, ".springcode/skills/z", sk("z", "far springcode"))
+	mk(t, far, ".claude/skills/c", sk("c", "never"))
+	list, errs := Discover(DiscoverOptions{OpencodeGlobal: oc, ProjectDirs: []string{far, filepath.Dir(near), near}})
+	if len(errs) != 0 || len(list) != 4 {
+		t.Fatalf("%+v %v", list, errs)
+	}
+	for name, want := range map[string]string{"x": "near opencode", "up": "far", "y": "near springcode", "z": "far springcode"} {
+		if s, _ := find(list, name); s.Description != want {
+			t.Errorf("%s = %+v, want %s", name, s, want)
+		}
 	}
 }

@@ -1,0 +1,235 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+	"unicode"
+
+	"github.com/fewmysteriessolved/springcode/internal/project"
+)
+
+// doc is one config file that exists.
+type doc struct {
+	path   string
+	spring bool // a springcode file
+	global bool
+	uiOnly bool // only its UI keys count, for the config source
+	data   []byte
+	// Set by parse: the file without its bad values, as written (raw) and
+	// expanded (tree). Models and lists of skills are in neither.
+	raw, tree map[string]any
+	model     *modelValue
+	skills    []string
+	notes     []string
+}
+
+// discover reads the config files that opts selects for src, lowest priority
+// first: the global ones, then those of ProjectDir and every folder above it.
+// The notes are about files above the project that can't be read; any other
+// such file is an error.
+func discover(opts LoadOptions, src string) (docs []*doc, notes []string, err error) {
+	if src != SourceSpringcode {
+		d := &doc{path: opts.OpencodeGlobal, global: true}
+		if docs, err = readGlobal(docs, d); err != nil {
+			return nil, nil, err
+		}
+	}
+	d := &doc{path: opts.SpringGlobal, global: true, spring: true, uiOnly: src == SourceOpencode}
+	if docs, err = readGlobal(docs, d); err != nil {
+		return nil, nil, err
+	}
+	var globals []string
+	for _, d := range docs {
+		globals = append(globals, d.path)
+	}
+
+	proj := project.Find(opts.ProjectDir)
+	up := proj.Up()
+	inside := slices.Index(up, proj.Root) // the folders up to here
+	for _, class := range []struct {
+		name   string
+		spring bool
+	}{{"opencode.json", false}, {".opencode/opencode.json", false}, {"springcode.json", true}} {
+		if !class.spring && src == SourceSpringcode {
+			continue
+		}
+		for i := len(up) - 1; i >= 0; i-- {
+			for _, ext := range []string{"", "c"} {
+				path := filepath.Join(up[i], class.name+ext)
+				d := &doc{path: path, spring: class.spring, uiOnly: class.spring && src == SourceOpencode}
+				found, err := statFile(path)
+				if found && slices.ContainsFunc(globals, func(g string) bool { return sameFile(g, path) }) {
+					continue
+				}
+				if found && err == nil {
+					d.data, err = os.ReadFile(path)
+				}
+				switch {
+				case err == nil && found:
+					docs = append(docs, d)
+				case err == nil || errors.Is(err, fs.ErrNotExist):
+				case i <= inside:
+					return nil, nil, err
+				default:
+					notes = append(notes, readNote(path, found, err))
+				}
+			}
+		}
+	}
+	return docs, uniq(notes), nil
+}
+
+// readGlobal adds the global file d to docs, if it exists.
+func readGlobal(docs []*doc, d *doc) ([]*doc, error) {
+	if d.path == "" {
+		return docs, nil
+	}
+	b, err := os.ReadFile(d.path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return docs, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	d.data = b
+	return append(docs, d), nil
+}
+
+// statFile reports whether there is something at path, and why it can't be
+// read as a file.
+func statFile(path string) (found bool, err error) {
+	st, err := os.Stat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		return false, nil
+	case err != nil:
+		return false, err
+	case !st.Mode().IsRegular():
+		return true, &fs.PathError{Op: "read", Path: path, Err: errors.New("not a file")}
+	}
+	return true, nil
+}
+
+// readNote says that path can't be read, or the folder it is in.
+func readNote(path string, found bool, err error) string {
+	if !found {
+		path = filepath.Dir(path)
+	}
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		err = pe.Err
+	}
+	return fmt.Sprintf("cannot read %s: %v", path, err)
+}
+
+// sameFile reports whether a and b lead to one file. The names differ in
+// case at most: two hard links are two files.
+func sameFile(a, b string) bool {
+	sa, errA := os.Stat(a)
+	sb, errB := os.Stat(b)
+	if errA != nil || errB != nil || !os.SameFile(sa, sb) {
+		return false
+	}
+	ra, errA := realPath(a)
+	rb, errB := realPath(b)
+	return errA == nil && errB == nil && strings.EqualFold(ra, rb)
+}
+
+func realPath(p string) (string, error) {
+	p, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(p)
+}
+
+// uniq keeps the first of each note.
+func uniq(notes []string) []string {
+	var out []string
+	for _, n := range notes {
+		if !slices.Contains(out, n) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// note adds a note about d. Text from the file can't change the terminal.
+func (d *doc) note(format string, args ...any) {
+	s := d.path + ": " + fmt.Sprintf(format, args...)
+	d.notes = append(d.notes, strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '?'
+		}
+		return r
+	}, s))
+}
+
+// A path in {file:path} may have {env:NAME} in it.
+var refs = regexp.MustCompile(`\{env:([^}]*)\}|\{file:((?:\{env:[^}]*\}|[^}])+)\}`)
+
+// expanded is a string after expansion: what could not be put in is left
+// empty, and named as written.
+type expanded struct {
+	text  string
+	files []string // paths that can't be read
+	vars  []string // environment variables that are not set
+}
+
+// expand replaces each {env:NAME} in s with that environment variable and
+// each {file:path} with the trimmed text of that file. A path is relative to
+// file, the config file s is from, or starts with ~/. What is put in is not
+// expanded again.
+func expand(file, s string) expanded {
+	var e expanded
+	e.text = refs.ReplaceAllStringFunc(s, func(ref string) string {
+		m := refs.FindStringSubmatch(ref)
+		if m[2] == "" {
+			v, ok := os.LookupEnv(m[1])
+			if !ok {
+				e.vars = append(e.vars, m[1])
+			}
+			return v
+		}
+		path := expand(file, m[2])
+		e.vars = append(e.vars, path.vars...)
+		p := expandHome(path.text)
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(filepath.Dir(file), p)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			e.files = append(e.files, m[2])
+		}
+		return strings.TrimSpace(string(b))
+	})
+	return e
+}
+
+// Expand expands s as a string of the config file. The error names a file
+// that can't be read.
+func Expand(file, s string) (string, error) {
+	e := expand(file, s)
+	if len(e.files) > 0 {
+		return "", errors.New("cannot read " + e.files[0])
+	}
+	return e.text, nil
+}
+
+// problem says why e can't be part of a rule, or is "".
+func (e expanded) problem() string {
+	switch {
+	case len(e.files) > 0:
+		return "cannot read " + e.files[0]
+	case len(e.vars) > 0:
+		return e.vars[0] + " is not set"
+	}
+	return ""
+}

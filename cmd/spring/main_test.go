@@ -38,7 +38,8 @@ func runSpringEnv(t *testing.T, bin, dir string, env []string, args ...string) (
 	home := t.TempDir()
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
-	cmd.Env = append(append(os.Environ(), env...), "HOME="+home, "XDG_DATA_HOME="+filepath.Join(home, "data"))
+	cmd.Env = append(os.Environ(), "SPRINGCODE_CONFIG="+filepath.Join(home, "springcode.jsonc"))
+	cmd.Env = append(append(cmd.Env, env...), "HOME="+home, "XDG_DATA_HOME="+filepath.Join(home, "data"))
 	var o, e bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &o, &e
 	err := cmd.Run()

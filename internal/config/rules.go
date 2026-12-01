@@ -2,9 +2,7 @@ package config
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"slices"
 	"strings"
@@ -28,31 +26,18 @@ func RulesFrom(file string, obj []byte) ([]permission.Rule, error) {
 	return r.rules, nil
 }
 
-// loadRules reads the rules of paths. The first of oc and of sp, the
-// opencode and springcode files, is the global one.
-func loadRules(paths, oc, sp []string) (permission.Set, error) {
+// loadRules reads the rules of docs.
+func loadRules(docs []*doc) (permission.Set, error) {
 	set := permission.Set{Switches: map[string]permission.Rule{}}
-	for _, p := range paths {
-		if p == "" {
-			continue
-		}
-		b, err := os.ReadFile(p)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return set, err
-		}
-		global := p == oc[0] || len(sp) > 0 && p == sp[0]
-		r := ruleReader{file: p, spring: slices.Contains(sp, p)}
-		r.switches = global && r.spring
-		if err := r.read(b); err != nil {
+	for _, d := range docs {
+		r := ruleReader{file: d.path, spring: d.spring, switches: d.global && d.spring}
+		if err := r.read(d.data); err != nil {
 			return set, err
 		}
 		if r.switches {
 			set.Locked = r.takeSwitches(set.Switches, set.Global)
 		}
-		if global {
+		if d.global {
 			set.Global = append(set.Global, r.rules...)
 		} else {
 			set.Project = append(set.Project, r.rules...)
@@ -129,14 +114,17 @@ func (r *ruleReader) tools(v *hujson.Value) error {
 	}
 	for i := range obj.Members {
 		m := &obj.Members[i]
-		name := nameOf(m)
+		key, name, err := r.nameOf(m, "tools")
+		if err != nil {
+			return err
+		}
 		effect := permission.Deny
 		switch m.Value.Value.Kind() {
 		case 't':
 			effect = permission.Allow
 		case 'f':
 		default:
-			return r.err(&m.Value, "tools."+name, "must be true or false")
+			return r.err(&m.Value, key, "must be true or false")
 		}
 		r.add(permission.NormalizeAction(name), "*", effect)
 	}
@@ -157,23 +145,27 @@ func (r *ruleReader) permission(v *hujson.Value) error {
 	if !ok {
 		return r.err(v, key, "must be a string or an object")
 	}
-	effects := make([]string, len(obj.Members)) // the string values
+	// The names, as written with the keys before and expanded, and the string
+	// values.
+	keys, names, effects := make([]string, len(obj.Members)), make([]string, len(obj.Members)), make([]string, len(obj.Members))
 	for i := range obj.Members {
 		m := &obj.Members[i]
+		var err error
+		if keys[i], names[i], err = r.nameOf(m, key); err != nil {
+			return err
+		}
 		if _, ok := stringOf(&m.Value); ok {
-			effect, err := r.effect(&m.Value, key+"."+nameOf(m))
-			if err != nil {
+			if effects[i], err = r.effect(&m.Value, keys[i]); err != nil {
 				return err
 			}
-			effects[i] = effect
 		}
 	}
 	if r.spring {
-		mergeAliases(obj, effects, r.switches)
+		mergeAliases(names, effects, r.switches)
 	}
 	for i := range obj.Members {
 		m := &obj.Members[i]
-		name := nameOf(m)
+		name := names[i]
 		action := permission.NormalizeAction(name)
 		if raw, _ := stringOf(&m.Name); raw == switchKey(action) {
 			r.places = append(r.places, place{action, len(r.rules)})
@@ -182,18 +174,22 @@ func (r *ruleReader) permission(v *hujson.Value) error {
 		case *hujson.Object:
 			for j := range patterns.Members {
 				p := &patterns.Members[j]
-				effect, err := r.effect(&p.Value, key+"."+name+"."+nameOf(p))
+				pkey, pattern, err := r.nameOf(p, keys[i])
+				if err != nil {
+					return err
+				}
+				effect, err := r.effect(&p.Value, pkey)
 				if err != nil {
 					return err
 				}
 				if j == 0 {
 					r.firsts = append(r.firsts, len(r.rules))
 				}
-				r.add(action, nameOf(p), effect)
+				r.add(action, pattern, effect)
 			}
 		default:
 			if _, ok := stringOf(&m.Value); !ok {
-				return r.err(&m.Value, key+"."+name, "must be a string or an object")
+				return r.err(&m.Value, keys[i], "must be a string or an object")
 			}
 			if effects[i] != "" {
 				r.firsts = append(r.firsts, len(r.rules))
@@ -207,22 +203,20 @@ func (r *ruleReader) permission(v *hujson.Value) error {
 // mergeAliases leaves one effect for the string values of an action's names,
 // when an object has several: the strictest, at the last position. Without
 // all it looks at edit and write only.
-func mergeAliases(obj *hujson.Object, effects []string, all bool) {
+func mergeAliases(names, effects []string, all bool) {
 	last := map[string]int{} // by action
-	names := map[string]string{}
-	for i := range obj.Members {
-		name := nameOf(&obj.Members[i])
+	for i, name := range names {
 		if effects[i] == "" || !all && name != "edit" && name != "write" {
 			continue
 		}
 		action := permission.NormalizeAction(name)
-		if j, ok := last[action]; ok && names[action] != name {
+		if j, ok := last[action]; ok && names[j] != name {
 			if stricter(effects[j], effects[i]) {
 				effects[i] = effects[j]
 			}
 			effects[j] = ""
 		}
-		last[action], names[action] = i, name
+		last[action] = i
 	}
 }
 
@@ -253,7 +247,10 @@ func (r *ruleReader) permissions(v *hujson.Value) error {
 			if !ok {
 				return r.err(f, key+"."+name, "must be a string")
 			}
-			values[j] = ExpandEnv(s)
+			var err error
+			if values[j], err = r.expand(f, key+"."+name, s); err != nil {
+				return err
+			}
 		}
 		f := fields["effect"]
 		if f == nil {
@@ -371,7 +368,11 @@ func (r *ruleReader) add(action, resource, effect string) {
 
 func (r *ruleReader) effect(v *hujson.Value, key string) (string, error) {
 	s, ok := stringOf(v)
-	s = ExpandEnv(s)
+	e := expand(r.file, s)
+	if msg := e.problem(); msg != "" {
+		return "", r.err(v, key, msg)
+	}
+	s = e.text
 	if !ok || s != permission.Allow && s != permission.Ask && s != permission.Deny {
 		return "", r.err(v, key, `must be "allow", "ask" or "deny"`)
 	}
@@ -388,10 +389,25 @@ func stricter(a, b string) bool {
 	return a != b && (a == permission.Deny || b == permission.Allow)
 }
 
-// nameOf is a member's name with {env:NAME} expanded.
-func nameOf(m *hujson.ObjectMember) string {
+// nameOf is a member's key, the one before it included, and its name
+// expanded.
+func (r *ruleReader) nameOf(m *hujson.ObjectMember, parent string) (key, name string, err error) {
 	s, _ := stringOf(&m.Name)
-	return ExpandEnv(s)
+	key = parent + "." + s
+	name, err = r.expand(&m.Name, key, s)
+	return key, name, err
+}
+
+// expand expands s, the action or resource at v.
+func (r *ruleReader) expand(v *hujson.Value, key, s string) (string, error) {
+	e := expand(r.file, s)
+	if msg := e.problem(); msg != "" {
+		return "", r.err(v, key, msg)
+	}
+	if e.text == "" {
+		return "", r.err(v, key, "must not be empty")
+	}
+	return e.text, nil
 }
 
 // stringOf is v's text when it is a JSON string.

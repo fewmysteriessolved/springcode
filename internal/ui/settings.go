@@ -240,6 +240,11 @@ func (a *app) submitAuth() {
 	if !strings.Contains(val, " ") {
 		header = "Bearer " + val
 	}
+	value, err := config.Expand(a.deps.SpringPath, header)
+	if err != nil {
+		v.msg = err.Error()
+		return
+	}
 	m := a.deps.MCP
 	for _, st := range m.Statuses() {
 		if st.Name == name && st.State == mcp.StateOff {
@@ -253,7 +258,7 @@ func (a *app) submitAuth() {
 			headers[k] = x
 		}
 	}
-	headers["Authorization"] = config.ExpandEnv(header)
+	headers["Authorization"] = value
 	cfg.Headers, cfg.AuthRef = headers, header
 	m.SetConfig(name, cfg)
 	a.setMCPConfig(name, cfg)
@@ -466,7 +471,7 @@ func (a *app) pickDefaultModel() tea.Cmd {
 func (a *app) chooseDefault(ref string) {
 	a.pickDefault = false
 	if a.deps.Config != nil {
-		a.deps.Config.Model = ref
+		a.deps.Config.Model, a.deps.Config.Variant = ref, ""
 	}
 	a.openConfig()
 	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, ref, "model") }))

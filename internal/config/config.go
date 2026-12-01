@@ -1,25 +1,22 @@
 // Package config loads opencode-compatible configuration (v1 and v2 shapes)
-// from a global file merged with a project file.
+// from the global files and those of the project and the folders above it.
 package config
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
-	"github.com/tailscale/hujson"
-
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
 type Config struct {
 	Model       string
+	Variant     string // of Model; not sent to the provider yet
 	Providers   map[string]Provider
 	MCP         map[string]MCPServer
 	Permissions permission.Set
@@ -28,6 +25,10 @@ type Config struct {
 	// object), one per config file in file order, the older `agent` block
 	// before `agents` within a file. internal/agents parses them.
 	AgentBlocks []map[string]json.RawMessage
+	// Notes say what was skipped or is not applied.
+	Notes []string
+	// modelWritten is Model as written when a {file:} reference made it.
+	modelWritten string
 }
 
 type Provider struct {
@@ -56,8 +57,7 @@ type MCPServer struct {
 	// FromOpencode is set when an opencode config file defines the server;
 	// springcode then only overrides it and never removes it.
 	FromOpencode bool
-	// AuthRef is the Authorization header as written, before {env:...}
-	// expansion.
+	// AuthRef is the Authorization header as written, before expansion.
 	AuthRef string
 }
 
@@ -89,63 +89,66 @@ func DefaultGlobalPath() string {
 	return filepath.Join(dir, "opencode.jsonc")
 }
 
-// Load reads globalPath and the project's opencode.json(c) in projectDir and
-// merges them; project values win. Missing files are skipped.
+// Load reads globalPath and the project's opencode files.
 func Load(globalPath, projectDir string) (*Config, error) {
-	files := opencodeFiles(globalPath, projectDir)
-	cfg, err := loadFiles(files)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.Permissions, err = loadRules(files, files, nil); err != nil {
-		return nil, err
-	}
-	return cfg, nil
+	cfg, _, err := LoadAll(LoadOptions{OpencodeGlobal: globalPath, ProjectDir: projectDir, Source: SourceOpencode})
+	return cfg, err
 }
 
-func opencodeFiles(global, projectDir string) []string {
-	return []string{global,
-		filepath.Join(projectDir, "opencode.json"),
-		filepath.Join(projectDir, "opencode.jsonc")}
-}
-
-// mergeFiles merges the trees of paths in order; missing files are skipped.
-func mergeFiles(paths []string) (map[string]any, error) {
+// mergeDocs merges the trees of docs in order.
+func mergeDocs(docs []*doc) map[string]any {
 	merged := map[string]any{}
-	for _, p := range paths {
-		if p == "" {
-			continue
-		}
-		tree, err := readTree(p)
-		if err != nil {
-			return nil, err
-		}
-		if tree != nil {
-			merged = mergeMaps(merged, tree)
-		}
+	for _, d := range docs {
+		mergeMaps(merged, d.tree)
 	}
-	return merged, nil
+	return merged
 }
 
-func loadFiles(paths []string) (*Config, error) {
-	merged, err := mergeFiles(paths)
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := normalize(merged)
-	if err != nil {
-		return nil, err
-	}
-	// Agents replace by name, so the files are kept apart rather than merged.
-	cfg.AgentBlocks = nil
-	for _, p := range paths {
-		tree, err := readTree(p)
-		if err != nil {
-			return nil, err
+// buildConfig is the opencode keys of docs.
+func buildConfig(docs []*doc) *Config {
+	cfg := normalize(mergeDocs(docs))
+	for _, d := range docs {
+		if d.model != nil {
+			cfg.Model, cfg.Variant, cfg.modelWritten = d.model.ref, d.model.variant, d.model.written
 		}
-		cfg.AgentBlocks = append(cfg.AgentBlocks, agentBlocks(tree)...)
+		// Agents replace by name, so the files are kept apart rather than merged.
+		cfg.AgentBlocks = append(cfg.AgentBlocks, agentBlocks(d.tree)...)
 	}
-	return cfg, nil
+	markMCP(cfg, docs)
+	return cfg
+}
+
+// splitVariant moves the variant from Model to Variant and notes it.
+func (c *Config) splitVariant() {
+	if c.Variant == "" {
+		c.Model, c.Variant = c.splitRef(c.Model)
+	}
+	switch {
+	case c.Variant == "":
+	case c.modelWritten != "":
+		c.Notes = append(c.Notes, "the model variant is not applied yet")
+	default:
+		c.Notes = append(c.Notes, fmt.Sprintf("model variant %q is not applied yet", c.Variant))
+	}
+}
+
+// ParseModelRef splits the variant off a model reference: "a/b#high" is
+// "a/b" and "high".
+func ParseModelRef(s string) (ref, variant string) {
+	slash, hash := strings.Index(s, "/"), strings.LastIndex(s, "#")
+	if slash < 0 || hash < slash+2 || hash == len(s)-1 {
+		return s, ""
+	}
+	return s[:hash], s[hash+1:]
+}
+
+// splitRef is ParseModelRef, except for a model whose key has a # in it.
+func (c *Config) splitRef(s string) (ref, variant string) {
+	pid, name, _ := strings.Cut(s, "/")
+	if _, ok := c.Providers[pid].Models[name]; ok {
+		return s, ""
+	}
+	return ParseModelRef(s)
 }
 
 var hujsonPos = regexp.MustCompile(`^hujson: line (\d+), column \d+: (.*)$`)
@@ -159,47 +162,6 @@ func syntaxError(path string, err error) *SyntaxError {
 		se.Msg = m[2]
 	}
 	return se
-}
-
-// readTree parses a JSONC file into a generic tree with {env:VAR} expanded
-// and MCP paths resolved. A missing file yields (nil, nil).
-func readTree(path string) (map[string]any, error) {
-	tree, err := readRawTree(path)
-	if tree == nil || err != nil {
-		return nil, err
-	}
-	tree = expandEnv(tree).(map[string]any)
-	resolveMCPPaths(tree, filepath.Dir(path))
-	resolveSkillPaths(tree, filepath.Dir(path))
-	return tree, nil
-}
-
-// readRawTree parses a JSONC file as written. A missing file (or an empty
-// path) yields (nil, nil).
-func readRawTree(path string) (map[string]any, error) {
-	if path == "" {
-		return nil, nil
-	}
-	b, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	std, err := hujson.Standardize(b)
-	if err != nil {
-		return nil, syntaxError(path, err)
-	}
-	var tree map[string]any
-	if err := json.Unmarshal(std, &tree); err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
-	}
-	if tree == nil {
-		tree = map[string]any{}
-	}
-	flattenMCP(tree)
-	return tree, nil
 }
 
 // flattenMCP rewrites one file's MCP servers to the flat shape: entries of
@@ -264,32 +226,20 @@ func mcpServers(tree map[string]any) map[string]map[string]any {
 	return out
 }
 
-// markMCP sets FromOpencode for servers that one of ocFiles defines and
-// AuthRef from the unexpanded Authorization headers in files.
-func markMCP(cfg *Config, files, ocFiles []string) error {
-	for _, p := range ocFiles {
-		tree, err := readRawTree(p)
-		if err != nil {
-			return err
+// markMCP sets FromOpencode for servers that an opencode file defines and
+// AuthRef from the Authorization headers as written.
+func markMCP(cfg *Config, docs []*doc) {
+	raw := map[string]any{}
+	for _, d := range docs {
+		mergeMaps(raw, d.raw)
+		if d.spring {
+			continue
 		}
-		for name := range mcpServers(tree) {
+		for name := range mcpServers(d.raw) {
 			if s, ok := cfg.MCP[name]; ok {
 				s.FromOpencode = true
 				cfg.MCP[name] = s
 			}
-		}
-	}
-	raw := map[string]any{}
-	for _, p := range files {
-		if p == "" {
-			continue
-		}
-		tree, err := readRawTree(p)
-		if err != nil {
-			return err
-		}
-		if tree != nil {
-			raw = mergeMaps(raw, tree)
 		}
 	}
 	for name, e := range mcpServers(raw) {
@@ -301,12 +251,12 @@ func markMCP(cfg *Config, files, ocFiles []string) error {
 			}
 		}
 	}
-	return nil
 }
 
 // resolveMCPPaths fixes the paths of the MCP servers one file defines: a
 // leading ~ in cwd or command[0] becomes the home directory, and a relative
-// cwd is resolved against dir, the directory of that file.
+// cwd is resolved against dir, the directory of that file. So is the path of
+// a command without a cwd; with one, it is relative to that.
 func resolveMCPPaths(tree map[string]any, dir string) {
 	for _, e := range mcpEntries(tree) {
 		if cwd, ok := e["cwd"].(string); ok && cwd != "" {
@@ -318,29 +268,17 @@ func resolveMCPPaths(tree map[string]any, dir string) {
 		}
 		if cmd, ok := e["command"].([]any); ok && len(cmd) > 0 {
 			if c0, ok := cmd[0].(string); ok {
-				cmd[0] = expandHome(c0)
+				c0 = expandHome(c0)
+				if cwd, _ := e["cwd"].(string); cwd == "" && strings.Contains(c0, "/") && !filepath.IsAbs(c0) {
+					c0 = filepath.Join(dir, c0)
+				}
+				cmd[0] = c0
 			}
 		}
 	}
 }
 
 // expandHome replaces a leading "~" or "~/" with the home directory.
-// resolveSkillPaths makes the skills.paths one file defines absolute: ~ is
-// the home directory and a relative path is resolved against dir.
-func resolveSkillPaths(tree map[string]any, dir string) {
-	sk, _ := tree["skills"].(map[string]any)
-	ps, _ := sk["paths"].([]any)
-	for i, v := range ps {
-		if p, ok := v.(string); ok && p != "" {
-			p = expandHome(p)
-			if !filepath.IsAbs(p) {
-				p = filepath.Join(dir, p)
-			}
-			ps[i] = p
-		}
-	}
-}
-
 func expandHome(p string) string {
 	if p != "~" && !strings.HasPrefix(p, "~/") {
 		return p
@@ -352,36 +290,16 @@ func expandHome(p string) string {
 	return filepath.Join(home, p[1:])
 }
 
-var envRef = regexp.MustCompile(`\{env:([^}]*)\}`)
-
-// ExpandEnv replaces each {env:NAME} in s with that environment variable.
-func ExpandEnv(s string) string { return expandEnv(s).(string) }
-
-func expandEnv(v any) any {
-	switch t := v.(type) {
-	case string:
-		return envRef.ReplaceAllStringFunc(t, func(s string) string {
-			return os.Getenv(envRef.FindStringSubmatch(s)[1])
-		})
-	case map[string]any:
-		for k, x := range t {
-			t[k] = expandEnv(x)
-		}
-	case []any:
-		for i, x := range t {
-			t[i] = expandEnv(x)
-		}
-	}
-	return v
-}
-
+// mergeMaps merges over into base, which then shares no maps with it.
 func mergeMaps(base, over map[string]any) map[string]any {
 	for k, v := range over {
 		if om, ok := v.(map[string]any); ok {
-			if bm, ok := base[k].(map[string]any); ok {
-				base[k] = mergeMaps(bm, om)
-				continue
+			bm, ok := base[k].(map[string]any)
+			if !ok {
+				bm = map[string]any{}
 			}
+			base[k] = mergeMaps(bm, om)
+			continue
 		}
 		base[k] = v
 	}
@@ -423,41 +341,27 @@ type rawMCP struct {
 	Enabled     *bool             `json:"enabled"`
 }
 
-type rawConfig struct {
-	Model       string                 `json:"model"`
-	ProvidersV2 map[string]rawProvider `json:"providers"`
-	ProvidersV1 map[string]rawProvider `json:"provider"`
-	Keybinds    map[string]any         `json:"keybinds"`
-}
-
-func normalize(tree map[string]any) (*Config, error) {
-	b, err := json.Marshal(tree)
-	if err != nil {
-		return nil, err
-	}
-	var raw rawConfig
-	if err := json.Unmarshal(b, &raw); err != nil {
-		return nil, fmt.Errorf("config: %w", err)
-	}
+// normalize reads the merged tree, whose entries were checked in each file.
+func normalize(tree map[string]any) *Config {
+	keybinds, _ := tree["keybinds"].(map[string]any)
 	cfg := &Config{
-		Model:     raw.Model,
 		Providers: map[string]Provider{},
 		MCP:       map[string]MCPServer{},
-		Keybinds:  stringValues(raw.Keybinds),
+		Keybinds:  stringValues(keybinds),
 	}
-	for _, src := range []map[string]rawProvider{raw.ProvidersV1, raw.ProvidersV2} {
-		for id, rp := range src {
-			cfg.Providers[id] = buildProvider(id, rp)
+	for _, key := range []string{"provider", "providers"} {
+		all, _ := tree[key].(map[string]any)
+		for id, v := range all {
+			var rp rawProvider
+			if decode(v, &rp) == nil {
+				cfg.Providers[id] = buildProvider(id, rp)
+			}
 		}
 	}
 	for name, entry := range mcpServers(tree) {
-		b, err := json.Marshal(entry)
-		if err != nil {
-			return nil, err
-		}
 		var s rawMCP
-		if err := json.Unmarshal(b, &s); err != nil {
-			return nil, fmt.Errorf("config: mcp %q: %w", name, err)
+		if decode(entry, &s) != nil {
+			continue
 		}
 		if s.Type == "" && len(s.Command) == 0 && s.URL == "" {
 			continue // an override (say {"enabled": false}) of nothing
@@ -469,7 +373,7 @@ func normalize(tree map[string]any) (*Config, error) {
 		cfg.MCP[name] = MCPServer{Type: s.Type, Command: s.Command, Cwd: s.Cwd, URL: s.URL,
 			Environment: s.Environment, Headers: s.Headers, Disabled: disabled}
 	}
-	return cfg, nil
+	return cfg
 }
 
 // agentBlocks returns the `agent` and `agents` blocks of one file's tree,
@@ -534,8 +438,18 @@ func stringValues(m map[string]any) map[string]string {
 	return out
 }
 
-// Resolve splits "provider/model" on the first slash and looks both up.
+// Resolve splits "provider/model" on the first slash and looks both up. A
+// variant is left out.
 func (c *Config) Resolve(ref string) (Provider, Model, error) {
+	p, m, err := c.resolve(ref)
+	if err != nil && c.modelWritten != "" && ref == c.Model {
+		err = fmt.Errorf("the model %s names is not configured", c.modelWritten)
+	}
+	return p, m, err
+}
+
+func (c *Config) resolve(ref string) (Provider, Model, error) {
+	ref, _ = c.splitRef(ref)
 	pid, name, ok := strings.Cut(ref, "/")
 	if !ok || pid == "" || name == "" {
 		return Provider{}, Model{}, fmt.Errorf("invalid model reference %q: want provider/model", ref)

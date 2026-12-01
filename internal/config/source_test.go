@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -211,16 +210,6 @@ func TestSkillsSettings(t *testing.T) {
 	_, d, _ := LoadAll(LoadOptions{ProjectDir: t.TempDir()})
 	if d.SkillsSource != "both" {
 		t.Fatalf("skills.source should default to both, got %q", d.SkillsSource)
-	}
-}
-
-func TestBadSkillsSource(t *testing.T) {
-	dir := t.TempDir()
-	sp := filepath.Join(dir, "springcode.jsonc")
-	writeFile(t, sp, `{"skills": {"source": "claude"}}`)
-	_, _, err := LoadAll(LoadOptions{SpringGlobal: sp, ProjectDir: t.TempDir()})
-	if err == nil || !strings.Contains(err.Error(), "skills.source must be both, opencode or springcode") {
-		t.Fatalf("want a skills.source error, got %v", err)
 	}
 }
 

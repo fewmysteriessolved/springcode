@@ -180,10 +180,9 @@ func TestFilePrompt(t *testing.T) {
 	write(t, filepath.Join(d.oc, "agents", "p.txt"), "from file\n")
 	write(t, filepath.Join(d.oc, "agents", "f.md"),
 		"---\ndescription: d\nprompt: \"{file:./p.txt}\"\n---\n")
-	write(t, filepath.Join(d.proj, "q.txt"), "block file\n")
 	opts := d.opts("")
 	opts.Blocks = []map[string]json.RawMessage{
-		block(t, `{"g": {"description": "d", "prompt": "{file:./q.txt}"}}`)}
+		block(t, `{"g": {"description": "d", "prompt": "says {file:./q.txt}"}}`)}
 	defs, errs := Load(opts)
 	if len(errs) != 0 {
 		t.Fatal(errs)
@@ -191,8 +190,8 @@ func TestFilePrompt(t *testing.T) {
 	if p := find(defs, "f").Prompt; p != "from file" {
 		t.Fatalf("f prompt = %q", p)
 	}
-	if p := find(defs, "g").Prompt; p != "block file" {
-		t.Fatalf("g prompt = %q (blocks resolve against the project dir)", p)
+	if p := find(defs, "g").Prompt; p != "says {file:./q.txt}" {
+		t.Fatalf("g prompt = %q (the config loader has expanded blocks)", p)
 	}
 	write(t, filepath.Join(d.oc, "agents", "m.md"), "---\ndescription: d\nprompt: \"{file:./nope.txt}\"\n---\n")
 	defs, errs = Load(d.opts(""))

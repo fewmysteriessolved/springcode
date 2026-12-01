@@ -22,11 +22,12 @@ type Skill struct {
 
 // DiscoverOptions selects what Discover reads. OpencodeGlobal and
 // SpringGlobal are the global config directories (a path to a config file
-// inside one is accepted too). Source is the resolved config source; empty
-// means both. Claude turns the .claude folders on. Home is where
-// ~/.claude/skills lives; empty skips it. Disabled lists skill names to drop.
+// inside one is accepted too). Disabled lists skill names to drop.
 type DiscoverOptions struct {
-	OpencodeGlobal, SpringGlobal, ProjectDir string
+	OpencodeGlobal, SpringGlobal string
+	// ProjectDirs are the folders whose .opencode and .springcode count,
+	// farthest first.
+	ProjectDirs []string
 	// Source is skills.source: "both" (or ""), "opencode" or "springcode".
 	Source     string
 	ExtraPaths []string
@@ -35,7 +36,8 @@ type DiscoverOptions struct {
 
 // Discover reads skills in precedence order, later winning by name:
 // opencode global, opencode project (.opencode/skills), springcode global,
-// springcode project (.springcode/skills), then the extra paths. Source
+// springcode project (.springcode/skills), then the extra paths; of the
+// project's folders the nearest wins. Source
 // picks the opencode folders, the springcode folders or both; other tools'
 // folders (such as .claude) are never read. The result is sorted by name. A
 // bad skill gives one error and never stops the rest.
@@ -53,16 +55,16 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 		if opts.OpencodeGlobal != "" {
 			add(filepath.Join(configDir(opts.OpencodeGlobal), "skills"), "opencode")
 		}
-		if opts.ProjectDir != "" {
-			add(filepath.Join(opts.ProjectDir, ".opencode", "skills"), "opencode-project")
+		for _, dir := range opts.ProjectDirs {
+			add(filepath.Join(dir, ".opencode", "skills"), "opencode-project")
 		}
 	}
 	if useSpring {
 		if opts.SpringGlobal != "" {
 			add(filepath.Join(configDir(opts.SpringGlobal), "skills"), "springcode")
 		}
-		if opts.ProjectDir != "" {
-			add(filepath.Join(opts.ProjectDir, ".springcode", "skills"), "springcode-project")
+		for _, dir := range opts.ProjectDirs {
+			add(filepath.Join(dir, ".springcode", "skills"), "springcode-project")
 		}
 	}
 	for _, p := range opts.ExtraPaths {
