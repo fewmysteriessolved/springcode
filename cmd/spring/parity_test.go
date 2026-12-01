@@ -77,6 +77,16 @@ func (s *psrv) requests() []string {
 	return append([]string(nil), s.bodies...)
 }
 
+// first is the body of the first request; the test stops if there was none.
+func (s *psrv) first(t *testing.T) string {
+	t.Helper()
+	reqs := s.requests()
+	if len(reqs) == 0 {
+		t.Fatal("no request reached the server")
+	}
+	return reqs[0]
+}
+
 // toolMessages are the contents of the tool messages in a request body.
 func toolMessages(t *testing.T, body string) []string {
 	t.Helper()
@@ -188,7 +198,7 @@ func TestParityConfig(t *testing.T) {
 		put(t, filepath.Join(dir, "extra", "s", "SKILL.md"), "---\nname: listed-skill\ndescription: from a list\n---\nx\n")
 		put(t, filepath.Join(dir, "opencode.jsonc"), `{"skills": ["extra", "https://example.com/skills"]}`)
 		stderr := parityRun(t, bin, dir, parityCfg(t, srv.URL, "k", ""))
-		if !strings.Contains(srv.requests()[0], "listed-skill") {
+		if !strings.Contains(srv.first(t), "listed-skill") {
 			t.Error("the listed skill is not in the request")
 		}
 		if !strings.Contains(stderr, "skills[1]: URLs are not supported") {
@@ -202,7 +212,7 @@ func TestParityConfig(t *testing.T) {
 		put(t, filepath.Join(dir, "opencode.jsonc"), `{"model": `+model+`}`)
 		stderr = parityRun(t, bin, dir, parityCfg(t, srv.URL, "k", ""))
 		var r struct{ Model string }
-		if err := json.Unmarshal([]byte(srv.requests()[0]), &r); err != nil {
+		if err := json.Unmarshal([]byte(srv.first(t)), &r); err != nil {
 			t.Fatal(err)
 		}
 		return r.Model, stderr
@@ -241,8 +251,8 @@ func TestParityConfig(t *testing.T) {
 		put(t, filepath.Join(dir, "x"), "")
 		put(t, filepath.Join(root, "opencode.jsonc"), `{"model": "mock/m2"}`)
 		parityRun(t, bin, dir, parityCfg(t, srv.URL, "k", ""))
-		if !strings.Contains(srv.requests()[0], `"model":"m2"`) {
-			t.Errorf("request %.200s", srv.requests()[0])
+		if !strings.Contains(srv.first(t), `"model":"m2"`) {
+			t.Errorf("request %.200s", srv.first(t))
 		}
 	})
 
@@ -331,12 +341,12 @@ func TestParityReadmeClaims(t *testing.T) {
 		dir := t.TempDir()
 		put(t, filepath.Join(dir, "opencode.jsonc"), `{"permission": {"bash": {"rm *": "nope"}}}`)
 		_, stderr, code := runSpring(t, bin, dir, parityCfg(t, "http://127.0.0.1:0", "k", ""), "--print", "go")
-		if code != 2 || !strings.Contains(stderr, "permission.bash.rm *") {
+		if code != 2 || !strings.Contains(stderr, filepath.Join(dir, "opencode.jsonc")) || !strings.Contains(stderr, "permission.bash.rm *") {
 			t.Errorf("exit %d, stderr %q", code, stderr)
 		}
 	})
 
-	// The two limits the README states, so that they stay true.
+	// The limits the README states, so that they stay true.
 	t.Run("limits", func(t *testing.T) {
 		srv := seqServer(t, call{"grep", `{"pattern":"TOPSECRET","path":"."}`}, call{"read", `{"path":"link.txt"}`}, call{"read", `{"path":"secrets/a.txt"}`}, call{"shell", `{"command":"cat secrets/a.txt"}`})
 		dir := t.TempDir()
@@ -358,6 +368,78 @@ func TestParityReadmeClaims(t *testing.T) {
 		}
 		if len(got) == 4 && got[2] != "denied by config" {
 			t.Errorf("read of the denied path itself: %q", got[2])
+		}
+	})
+
+	// Rules of an agent defined in two files add up: the earlier deny stays
+	// unless the later file has a matching allow.
+	t.Run("agent rules add up", func(t *testing.T) {
+		run := func(later string) (msg string, removed bool) {
+			var child []string
+			srv := newPsrv(t, func(_ int, body string) []string {
+				if strings.Contains(body, `"model":"m2"`) {
+					child = append(child, body)
+					if len(child) == 1 {
+						return []string{toolCallSSE(call{"shell", `{"command":"rm x"}`})}
+					}
+					return []string{sseDone, sseStop}
+				}
+				if !strings.Contains(body, `"role":"tool"`) {
+					return []string{toolCallSSE(call{"subagent", `{"agent":"muse","description":"d","prompt":"go"}`})}
+				}
+				return []string{sseDone, sseStop}
+			})
+			dir := t.TempDir()
+			put(t, filepath.Join(dir, "x"), "keep")
+			put(t, filepath.Join(dir, "opencode.jsonc"), `{"agents": {"muse": `+later+`}}`)
+			cfg := parityCfg(t, srv.URL, "k", `"agents": {"muse": {"description": "d", "mode": "subagent", "model": "mock/m2",
+  "permissions": [{"action": "shell", "resource": "rm *", "effect": "deny"}]}}`)
+			parityRun(t, bin, dir, cfg)
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			if len(child) != 2 {
+				t.Fatalf("%d requests from the agent", len(child))
+			}
+			got := toolMessages(t, child[1])
+			_, err := os.Stat(filepath.Join(dir, "x"))
+			return got[0], err != nil
+		}
+		if msg, removed := run(`{"model": "mock/m2"}`); removed || msg != "denied by config" {
+			t.Errorf("without rules in the later file: removed %v, %q", removed, msg)
+		}
+		if msg, removed := run(`{"permissions": [{"action": "shell", "resource": "rm *", "effect": "allow"}]}`); !removed {
+			t.Errorf("with a matching allow: removed %v, %q", removed, msg)
+		}
+	})
+
+	// A specific allow beats a "*" deny that is above it in priority or in
+	// the same file, as the /config limit in the README says.
+	t.Run("allow pattern under a deny row", func(t *testing.T) {
+		const allow = `{"permission": {"bash": {"echo *": "allow"}}}`
+		const denyRow = `{"permission": {"bash": "deny"}}`
+		run := func(global, project, spring string) string {
+			srv := seqServer(t, call{"shell", `{"command":"echo hi"}`})
+			dir := t.TempDir()
+			if project != "" {
+				put(t, filepath.Join(dir, "opencode.jsonc"), project)
+			}
+			sp := filepath.Join(t.TempDir(), "springcode.jsonc")
+			put(t, sp, spring)
+			cfg := parityCfg(t, srv.URL, "k", global)
+			_, stderr, code := runSpringEnv(t, bin, dir, []string{"OPENCODE_CONFIG=" + cfg, "SPRINGCODE_CONFIG=" + sp}, "--print", "go")
+			if code != 0 {
+				t.Fatalf("exit %d, stderr %q", code, stderr)
+			}
+			return srv.lastTools(t)[0]
+		}
+		if got := run("", allow, denyRow); got == "denied by config" {
+			t.Errorf("project opencode.jsonc allow under a springcode deny row: %q", got)
+		}
+		if got := run(allow[1:len(allow)-1], "", denyRow); got != "denied by config" {
+			t.Errorf("global opencode.jsonc allow under a springcode deny row: %q", got)
+		}
+		if got := run("", "", `{"permission": {"bash": {"*": "deny", "echo *": "allow"}}}`); got == "denied by config" {
+			t.Errorf("allow pattern in springcode.jsonc itself: %q", got)
 		}
 	})
 }

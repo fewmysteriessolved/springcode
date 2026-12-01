@@ -1,9 +1,9 @@
 # springcode
 
 A terminal coding agent. You type a task, and the model reads your code, edits
-files and runs commands, running on its own or asking first, as you choose. The sidebar shows
-how many tokens the system prompt, the tools and the chat use. A Go rewrite of
-[opencode](https://github.com/sst/opencode) with a [Charm](https://charm.land)
+files and runs commands, running on its own or asking first, as you choose. The
+sidebar shows how many tokens the system prompt, the tools and the chat use. A
+Go rewrite of [opencode](https://github.com/sst/opencode) with a [Charm](https://charm.land)
 interface. It reads opencode's config files too.
 
 ![springcode fixing a failing test](docs/demo.gif)
@@ -97,8 +97,9 @@ commands unattended, in manual it refuses them.
 
 When asked, answer `y` (yes), `a` (always) or `n` (no). For a shell command,
 `a` saves its prefix (such as `git commit *`) for this project, across
-restarts; the prompt shows what will be saved. Other answers last for the
-session. `/permissions` lists and removes saved ones. An "always" only settles
+restarts; the prompt shows what will be saved (not offered for commands that
+set variables, write to a file, or can't be analysed). Other answers last for
+the session. `/permissions` lists and removes saved ones. An "always" only settles
 an ask; it never overrides a `deny`.
 
 ## Rules
@@ -108,7 +109,7 @@ of opencode or its `permissions` list. The last matching rule wins:
 
 ```jsonc
 "permission": {
-  "bash": { "git push *": "ask", "rm *": "deny" },
+  "bash": { "*": "ask", "git *": "allow", "rm *": "deny" },
   "read": { "*.pem": "deny" }
 }
 ```
@@ -117,16 +118,19 @@ of opencode or its `permissions` list. The last matching rule wins:
 - When you have a `shell` deny rule, a command springcode can't analyse
   (`eval`, a variable as the command name) is refused, and the model is told to
   rewrite it.
-- A `/config` row decided by a file shows `(set by <file>)` and can't be changed
-  there; change it in that file. A row you switch to deny does not cancel a more
-  specific `allow` pattern (`"git *": "allow"`) in `opencode.jsonc`; edit the
-  file for that too.
+- A `/config` row decided by a project file, an agent or a locked rule shows
+  `(set by <file>)` and can't be changed there; change it in that file. A row
+  you switch to deny does not cancel a more specific `allow` (`"git *": "allow"`)
+  in a project file, or, after a restart, in `springcode.jsonc` itself. If the
+  global `opencode.jsonc` has such a pattern, the row becomes locked after the
+  switch.
 - Config files are also found in parent folders, and `{file:path}` works where
   `{env:NAME}` does.
 
 Rules guard against mistakes; they are not a sandbox. Limits to know: `grep`
-over a folder can print lines from a denied file inside it; a `read` rule
-doesn't stop a shell command such as `cat` from reading the file; and paths are
+over a folder can print lines from a denied file inside it; a `read` or
+`edit` rule doesn't stop a shell command (`cat`, `>`) from reading or writing
+the file; and paths are
 compared as written, so a symlink to a denied file is not denied.
 
 ## Create an agent
@@ -153,9 +157,10 @@ agents by `description`). With `mode: primary`, `tab` switches the main chat to
 it.
 
 Definitions of one agent in several files are merged, later files winning;
-their rules add up, so a later file can't drop an earlier `deny`. `agents.build`
+their rules add up: an earlier `deny` stays unless a later file has a matching
+`allow`. `agents.build`
 and `agents.plan` in the config set the model, prompt and rules of BUILD and
-PLAN (PLAN's own limits stay on top). `disabled: true` removes an agent.
+PLAN (PLAN's own limits stay on top). `disabled: true` removes an agent (not build or plan).
 
 ## Create a skill
 
