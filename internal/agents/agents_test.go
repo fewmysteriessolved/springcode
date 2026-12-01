@@ -1230,3 +1230,33 @@ func TestLinksJudgedPerFolder(t *testing.T) {
 		}
 	}
 }
+
+// Residual 6: opencode reads agent/agents, then mode/modes, so the same name
+// in a mode folder wins; a mode folder that is the same real folder as an
+// agents folder is read once, as agents.
+func TestFolderOrderAndSameFolder(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "x.md"), "---\ndescription: from agents\nmode: subagent\n---\nA")
+	write(t, filepath.Join(d.oc, "modes", "x.md"), "---\ndescription: from modes\n---\nM")
+	write(t, filepath.Join(d.oc, "agent", "y.md"), "---\ndescription: y agent\n---\nY")
+	write(t, filepath.Join(d.oc, "mode", "y.md"), "---\ndescription: y mode\n---\nYM")
+	defs, errs := Load(d.opts("opencode"))
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if x := find(defs, "x"); x == nil || x.Description != "from modes" || x.Mode != ModePrimary {
+		t.Errorf("x: %+v", x)
+	}
+	if y := find(defs, "y"); y == nil || y.Description != "y mode" {
+		t.Errorf("y: %+v", y)
+	}
+	d = newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "z.md"), "---\ndescription: z\nmode: subagent\n---\nZ")
+	if err := os.Symlink(filepath.Join(d.oc, "agents"), filepath.Join(d.oc, "modes")); err != nil {
+		t.Fatal(err)
+	}
+	defs, errs = Load(d.opts("opencode"))
+	if z := find(defs, "z"); len(errs) != 0 || z == nil || z.Mode != ModeSubagent {
+		t.Errorf("z: %+v %v", z, errs)
+	}
+}

@@ -197,14 +197,16 @@ func (l *loader) note(format string, args ...any) {
 
 // scan reads the agent/ and agents/ folders of base, every folder below,
 // and the mode/ and modes/ folders, only their own files, whose agents are
-// primary. The order is agent, mode, modes, agents, as for the config keys.
-// Symbolic links are followed, each real folder once.
+// primary. The order is agent, agents, mode, modes, as opencode reads them:
+// a mode wins over an agent of the same name. Symbolic links are followed,
+// each real folder once, so a mode folder that is an agents folder is read as
+// agents.
 func (l *loader) scan(base string) {
 	if l.linkOutside(base) {
 		l.note("skipped %s: a link to outside %s", filepath.Base(base), l.limit)
 		return
 	}
-	for _, sub := range []string{"agent", "mode", "modes", "agents"} {
+	for _, sub := range []string{"agent", "agents", "mode", "modes"} {
 		root := filepath.Join(base, sub)
 		l.entries = 0
 		l.walk(base, root, root, sub == "mode" || sub == "modes", 0)
