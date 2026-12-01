@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -194,16 +195,91 @@ func TestEstimatesWithoutUsage(t *testing.T) {
 
 func TestWrapKeepsEvents(t *testing.T) {
 	script := []string{text("a"), `{"choices":[{"delta":{"reasoning_content":"th"}}]}`, stop,
-		`{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}`, "[DONE]"}
+		`{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}}`, "[DONE]"}
 	a := testutil.NewMock(t, script)
 	b := testutil.NewMock(t, script)
 	ca, _ := provider.NewOpenAI(a.URL, "", nil).Stream(context.Background(), req("x"))
 	l := Open(t.TempDir())
 	cb, _ := l.Wrap(provider.NewOpenAI(b.URL, "", nil), "m/m", meta("main")).Stream(context.Background(), req("x"))
-	ka, kb := drain(t, ca), drain(t, cb)
-	if fmt.Sprint(ka) != fmt.Sprint(kb) || len(ka) < 4 {
-		t.Fatalf("events differ: %v vs %v", ka, kb)
+	collect := func(ch <-chan provider.Event) []provider.Event {
+		var evs []provider.Event
+		for ev := range ch {
+			evs = append(evs, ev)
+		}
+		return evs
 	}
+	ea, eb := collect(ca), collect(cb)
+	if len(ea) < 4 || !reflect.DeepEqual(ea, eb) {
+		t.Fatalf("events differ:\n%+v\n%+v", ea, eb)
+	}
+}
+
+func TestPartialUsageIsFilledPerField(t *testing.T) {
+	cases := []struct {
+		name  string
+		usage provider.Event
+		want  Entry
+	}{
+		{"prompt only", provider.Event{Kind: provider.Usage, PromptTokens: 50}, Entry{Input: 50, Output: 10, Estimated: true}},
+		{"completion only", provider.Event{Kind: provider.Usage, CompletionTokens: 7}, Entry{Input: -1, Output: 7, Estimated: true}},
+		{"both", provider.Event{Kind: provider.Usage, PromptTokens: 5, CompletionTokens: 6}, Entry{Input: 5, Output: 6}},
+	}
+	for _, c := range cases {
+		in := make(chan provider.Event, 4)
+		in <- provider.Event{Kind: provider.TextDelta, Text: strings.Repeat("x", 40)}
+		in <- c.usage
+		close(in)
+		l := Open(t.TempDir())
+		p := providerFunc(func(context.Context, provider.Request) (<-chan provider.Event, error) { return in, nil })
+		ch, _ := l.Wrap(p, "m/m", meta("main")).Stream(context.Background(), req("x"))
+		drain(t, ch)
+		es := readAll(t, l)
+		if len(es) != 1 {
+			t.Fatalf("%s: %+v", c.name, es)
+		}
+		e := es[0]
+		if c.want.Input == -1 {
+			if e.Input <= 0 {
+				t.Fatalf("%s: input %d not estimated", c.name, e.Input)
+			}
+			c.want.Input = e.Input
+		}
+		if e.Input != c.want.Input || e.Output != c.want.Output || e.Estimated != c.want.Estimated {
+			t.Fatalf("%s: got %+v want %+v", c.name, e, c.want)
+		}
+	}
+	// Nothing streamed and completion 0 is exact.
+	in := make(chan provider.Event, 1)
+	in <- provider.Event{Kind: provider.Usage, PromptTokens: 9}
+	close(in)
+	l := Open(t.TempDir())
+	p := providerFunc(func(context.Context, provider.Request) (<-chan provider.Event, error) { return in, nil })
+	ch, _ := l.Wrap(p, "m/m", meta("main")).Stream(context.Background(), req("x"))
+	drain(t, ch)
+	if e := readAll(t, l)[0]; e.Input != 9 || e.Output != 0 || e.Estimated {
+		t.Fatalf("nothing streamed: %+v", e)
+	}
+}
+
+func TestFlushBudgetIsSpentOnce(t *testing.T) {
+	in := make(chan provider.Event)
+	p := providerFunc(func(context.Context, provider.Request) (<-chan provider.Event, error) { return in, nil })
+	l := Open(t.TempDir())
+	if _, err := l.Wrap(p, "m/m", meta("main")).Stream(context.Background(), req("x")); err != nil {
+		t.Fatal(err)
+	}
+	if l.Flush(30 * time.Millisecond) {
+		t.Fatal("flush succeeded with a running request")
+	}
+	start := time.Now()
+	if l.Flush(2 * time.Second) {
+		t.Fatal("second flush succeeded")
+	}
+	if time.Since(start) > 100*time.Millisecond {
+		t.Fatalf("second flush waited %v", time.Since(start))
+	}
+	close(in)
+	settle(t, l)
 }
 
 // hang serves one chunk and then waits for the client to go away.
@@ -271,6 +347,7 @@ func TestCancelEndsReadWhileInnerStalls(t *testing.T) {
 	}
 	in <- provider.Event{Kind: provider.Usage, PromptTokens: 9, CompletionTokens: 4}
 	close(in)
+	settle(t, l)
 	close(release)
 	es := readAll(t, l)
 	if len(es) != 1 || es[0].Input != 9 || es[0].Output != 4 || es[0].Estimated {
@@ -453,4 +530,16 @@ func TestNilLogIsInert(t *testing.T) {
 	if l.Wrap(p, "a/b", meta("main")) == nil || !l.Flush(time.Millisecond) {
 		t.Fatal("nil log must pass through")
 	}
+}
+
+// settle waits until the recorders have ended, also after a Flush gave up.
+func settle(t *testing.T, l *Log) {
+	t.Helper()
+	for i := 0; i < 1000; i++ {
+		if l.Flush(time.Second) {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("recorders did not end")
 }

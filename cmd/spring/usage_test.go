@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -71,9 +73,9 @@ func TestPrintUsageFailureNoteOnce(t *testing.T) {
 	}
 }
 
-// TestQuitFlushes: when the process ends, the last request's entry is on
-// disk, also when the server's final events come right before the exit.
-func TestQuitFlushes(t *testing.T) {
+// TestPrintExitKeepsEveryEntry: when --print ends, the last request's entry
+// is on disk, also when the server's final events come right before the exit.
+func TestPrintExitKeepsEveryEntry(t *testing.T) {
 	bin := build(t)
 	dir, data := t.TempDir(), t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -158,5 +160,63 @@ func TestPrintSubagentUsage(t *testing.T) {
 	want := map[string]int{"print mock/m1": 3, "sub mock/m2": 1}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("entries = %v, want %v", got, want)
+	}
+}
+
+// TestSignalMidStreamRecords: the server answers 200 and streams a delta; the
+// process gets a signal. The entry is on disk and the exit code says which.
+func TestSignalMidStreamRecords(t *testing.T) {
+	bin := build(t)
+	for _, c := range []struct {
+		sig  syscall.Signal
+		code int
+	}{{syscall.SIGINT, 130}, {syscall.SIGTERM, 143}} {
+		dir, data := t.TempDir(), t.TempDir()
+		started := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"12345678\"}}]}\n\n")
+			w.(http.Flusher).Flush()
+			started <- struct{}{}
+			<-r.Context().Done()
+		}))
+		home := t.TempDir()
+		cmd := exec.Command(bin, "--print", "hi")
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "OPENCODE_CONFIG="+writeCfg(t, srv.URL), "HOME="+home,
+			"SPRINGCODE_CONFIG="+filepath.Join(home, "springcode.jsonc"), "XDG_DATA_HOME="+data)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-started:
+		case <-time.After(10 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatal("request never started")
+		}
+		time.Sleep(50 * time.Millisecond) // the delta reaches the agent
+		_ = cmd.Process.Signal(c.sig)
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(10 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatalf("%v: process did not exit", c.sig)
+		}
+		srv.Close()
+		code := 0
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		}
+		if code != c.code {
+			t.Errorf("%v: exit %d, want %d", c.sig, code, c.code)
+		}
+		es := readUsage(t, data)
+		if len(es) != 1 || es[0].Kind != "print" || es[0].Output != 2 || !es[0].Estimated {
+			t.Errorf("%v: entries = %+v", c.sig, es)
+		}
 	}
 }

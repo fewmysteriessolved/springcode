@@ -102,14 +102,16 @@ func (w *wrapped) Stream(ctx context.Context, req provider.Request) (<-chan prov
 				see(ev)
 			}
 		}
-		if got != nil && (got.PromptTokens > 0 || got.CompletionTokens > 0) {
+		// Each count the server sent is used; the missing ones are estimated.
+		if got != nil {
 			e.Input, e.Output = max(got.PromptTokens, 0), max(got.CompletionTokens, 0)
 			e.Cached, e.Reasoning = max(got.CachedTokens, 0), max(got.ReasoningTokens, 0)
-		} else {
-			e.Input, e.Output, e.Estimated = estimate, streamed/4, true
-			if streamed > 0 && e.Output == 0 {
-				e.Output = 1
-			}
+		}
+		if e.Input == 0 {
+			e.Input, e.Estimated = estimate, true
+		}
+		if e.Output == 0 && streamed > 0 {
+			e.Output, e.Estimated = max(streamed/4, 1), true
 		}
 		if err := w.l.Append(e); err != nil {
 			w.l.fail(err)

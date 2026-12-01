@@ -92,3 +92,28 @@ type providerFunc func(context.Context, provider.Request) (<-chan provider.Event
 func (f providerFunc) Stream(ctx context.Context, r provider.Request) (<-chan provider.Event, error) {
 	return f(ctx, r)
 }
+
+func TestStopTurnCancelsTheRunningTurn(t *testing.T) {
+	got := make(chan context.Context, 1)
+	a := New(Deps{Spring: spring(), Run: func(ctx context.Context, _ string, _ chan<- agent.Event) {
+		got <- ctx
+		<-ctx.Done()
+	}}).(*app)
+	a.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	a.input.SetValue("go")
+	_, cmd := a.submit()
+	_ = cmd
+	var ctx context.Context
+	select {
+	case ctx = <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn did not start")
+	}
+	StopTurn(a)
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("turn still running after StopTurn")
+	}
+	StopTurn(New(Deps{Spring: spring()})) // idle: nothing to do
+}

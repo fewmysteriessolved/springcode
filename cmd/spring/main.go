@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -292,7 +294,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 		mgr.StartAll()
 		mgr.Wait()
 		go drainPrint(runner)
-		return runPrint(ag, runner, prompt, stdout, stderr)
+		// A signal ends the turn like esc does and the process exits with
+		// 128+signal after the deferred shutdown (sub-agents, usage log). A
+		// second signal kills at once.
+		ctx, sig := interruptible()
+		code := runPrint(ctx, ag, runner, prompt, stdout, stderr)
+		if s := sig(); s != 0 {
+			return 128 + int(s)
+		}
+		return code
 	}
 
 	// Snapshot and window lookup run inside the UI, after the first frame.
@@ -315,7 +325,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Usage:        ulog,
 	}
 	// Cell motion is enough: the chat viewport only needs wheel events.
-	prog := tea.NewProgram(ui.New(deps), tea.WithAltScreen(), tea.WithMouseCellMotion())
+	uiModel := ui.New(deps)
+	prog := tea.NewProgram(uiModel, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	// Whatever ended the program, a turn still running is cancelled so the
+	// deferred shutdown can write its usage.
+	defer ui.StopTurn(uiModel)
 	ulog.OnError(func(err error) { prog.Send(ui.NoteMsg(oneLine("usage log: " + err.Error()))) })
 	if _, err := prog.Run(); err != nil {
 		fmt.Fprintln(stderr, err)
@@ -426,16 +440,21 @@ func drainPrint(r *agent.Runner) {
 // stderr, and every permission request denied. When the turn started
 // sub-agents, it waits for them and answers their reports in further
 // turns, so the exit follows the last of them.
-func runPrint(ag *agent.Agent, r *agent.Runner, prompt string, stdout, stderr io.Writer) int {
+func runPrint(ctx context.Context, ag *agent.Agent, r *agent.Runner, prompt string, stdout, stderr io.Writer) int {
 	for text := prompt; ; text = "" {
-		if code := printTurn(ag, text, stdout, stderr); code != exitOK {
+		if code := printTurn(ctx, ag, text, stdout, stderr); code != exitOK {
 			return code
+		}
+		if ctx.Err() != nil {
+			return exitRuntime
 		}
 		if r == nil {
 			return exitOK
 		}
-		if err := r.Wait(context.Background()); err != nil {
-			fmt.Fprintln(stderr, err)
+		if err := r.Wait(ctx); err != nil {
+			if ctx.Err() == nil {
+				fmt.Fprintln(stderr, err)
+			}
 			return exitRuntime
 		}
 		if r.Pending() == 0 {
@@ -444,9 +463,33 @@ func runPrint(ag *agent.Agent, r *agent.Runner, prompt string, stdout, stderr io
 	}
 }
 
-func printTurn(ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
+// interruptible returns a context cancelled by the first SIGINT or SIGTERM
+// and a function giving that signal (0 if none came). After the first signal
+// the default action is restored, so a second one ends the process.
+func interruptible() (context.Context, func() syscall.Signal) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	var mu sync.Mutex
+	var got syscall.Signal
+	go func() {
+		s := <-ch
+		signal.Stop(ch)
+		mu.Lock()
+		got, _ = s.(syscall.Signal)
+		mu.Unlock()
+		cancel()
+	}()
+	return ctx, func() syscall.Signal {
+		mu.Lock()
+		defer mu.Unlock()
+		return got
+	}
+}
+
+func printTurn(ctx context.Context, ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
 	out := make(chan agent.Event)
-	go ag.Run(context.Background(), prompt, out)
+	go ag.Run(ctx, prompt, out)
 	names := map[string]string{}
 	for ev := range out {
 		switch e := ev.(type) {

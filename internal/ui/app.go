@@ -64,6 +64,15 @@ type Deps struct {
 	Usage *usage.Log
 }
 
+// StopTurn cancels the turn m is running, if any. main calls it when the
+// program ended without a quit (a signal), so the request's usage is
+// still written by the deferred flush.
+func StopTurn(m tea.Model) {
+	if a, ok := m.(*app); ok && a.cancel != nil {
+		a.cancel()
+	}
+}
+
 // NoteMsg shows its text as a note in the chat. Other goroutines send it
 // with Program.Send.
 type NoteMsg string

@@ -45,6 +45,7 @@ type Log struct {
 	idle    chan struct{} // closed when running drops to 0
 	onErr   func(error)
 	failed  bool
+	gaveUp  bool // a Flush timed out: later ones do not wait again
 }
 
 // Open returns the log at <dataDir>/usage.jsonl. The file and folder are
@@ -123,7 +124,7 @@ func (l *Log) Append(e Entry) error {
 
 func (e Entry) valid() bool {
 	for _, n := range []int{e.Input, e.Cached, e.Output, e.Reasoning} {
-		if n < 0 || n > maxCount {
+		if n < 0 || int64(n) > maxCount {
 			return false
 		}
 	}
@@ -185,12 +186,15 @@ func (l *Log) finish() {
 	l.running--
 	if l.running == 0 {
 		close(l.idle)
+		l.gaveUp = false
 	}
 	l.mu.Unlock()
 }
 
 // Flush waits for the running recorders, at most d, and reports whether
-// they all finished.
+// they all finished. Once one Flush has timed out, later ones return at
+// once while the same recorders still run: quitting spends one budget in
+// total.
 func (l *Log) Flush(d time.Duration) bool {
 	if l == nil {
 		return true
@@ -199,14 +203,20 @@ func (l *Log) Flush(d time.Duration) bool {
 	defer t.Stop()
 	for {
 		l.mu.Lock()
-		n, idle := l.running, l.idle
+		n, idle, gaveUp := l.running, l.idle, l.gaveUp
 		l.mu.Unlock()
 		if n == 0 {
 			return true
 		}
+		if gaveUp {
+			return false
+		}
 		select {
 		case <-idle:
 		case <-t.C:
+			l.mu.Lock()
+			l.gaveUp = true
+			l.mu.Unlock()
 			return false
 		}
 	}
