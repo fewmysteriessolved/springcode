@@ -415,6 +415,9 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case a.menu != nil:
 		return a.onMenuKey(m)
 	}
+	if key == "shift+tab" {
+		return a, a.setManual(!a.manual())
+	}
 	if cmds, open := a.slashCmds(); open {
 		if cmd, handled := a.onSlashKey(m, cmds); handled {
 			return a, cmd

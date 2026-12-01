@@ -38,7 +38,11 @@ func init() {
 			if s.Mode == modePlan {
 				bg = colSienna
 			}
-			return lipgloss.NewStyle().Background(bg).Foreground(colInk).Bold(true).Render(s.Mode)
+			approval := styleDim.Render("AUTO")
+			if s.Manual {
+				approval = lipgloss.NewStyle().Foreground(colHighlight).Bold(true).Render("MANUAL")
+			}
+			return lipgloss.NewStyle().Background(bg).Foreground(colInk).Bold(true).Render(s.Mode) + " " + approval
 		}},
 		{"model", func(s panel.State) string { return styleDim.Render(s.ModelName) }},
 		{"ctx", func(s panel.State) string {

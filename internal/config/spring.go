@@ -21,6 +21,12 @@ const (
 	SourceSpringcode = "springcode"
 )
 
+// Approval modes: the permission defaults.
+const (
+	ApprovalAuto   = "auto"
+	ApprovalManual = "manual"
+)
+
 // Spring holds springcode-only settings.
 type Spring struct {
 	SidebarSections []string
@@ -29,6 +35,7 @@ type Spring struct {
 	StatusbarHidden bool
 	StatusbarItems  []string // statusbar.items: which items show, left to right
 	ConfigSource    string
+	Approval        string   // approval: auto or manual
 	MaxParallel     int      // subagents.maxParallel: sub-agents running at once
 	SkillPaths      []string // skills.paths: extra skill folders
 	SkillsSource    string   // skills.source: both, opencode or springcode
@@ -55,6 +62,7 @@ func defaultSpring() Spring {
 		SidebarMinWidth: 100,
 		StatusbarItems:  []string{"mode", "model", "ctx", "speed", "files", "agents", "mcp"},
 		ConfigSource:    SourceBoth,
+		Approval:        ApprovalAuto,
 		MaxParallel:     3,
 		SkillsSource:    SourceBoth,
 	}
@@ -66,7 +74,12 @@ func LoadSpring(path string) (Spring, error) {
 	if err != nil {
 		return defaultSpring(), err
 	}
-	return springFromTree(tree)
+	s, err := springFromTree(tree)
+	if err != nil {
+		return s, err
+	}
+	s.Approval, err = loadApproval([]string{path})
+	return s, err
 }
 
 // LoadOptions selects the files LoadAll reads. Source is empty unless the
@@ -123,6 +136,9 @@ func LoadAll(opts LoadOptions) (*Config, Spring, error) {
 	if err != nil {
 		return nil, spring, err
 	}
+	if spring.Approval, err = loadApproval(sp); err != nil {
+		return nil, spring, err
+	}
 	spring.ConfigSource = src
 	return cfg, spring, nil
 }
@@ -163,6 +179,46 @@ func configSource(opts LoadOptions) (string, error) {
 			Msg: "configSource must be both, opencode or springcode"}
 	}
 	return val, nil
+}
+
+// loadApproval reads the approval mode of the springcode files paths, the
+// last one winning. Any other value than a mode is an error, also where a
+// later one replaces it. opencode files have no such key.
+func loadApproval(paths []string) (string, error) {
+	mode := ApprovalAuto
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		b, err := os.ReadFile(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return mode, err
+		}
+		v, err := hujson.Parse(b)
+		if err != nil {
+			return mode, syntaxError(p, err)
+		}
+		top, ok := v.Value.(*hujson.Object)
+		if !ok {
+			continue // null: an empty file
+		}
+		for i := range top.Members {
+			m := &top.Members[i]
+			if s, _ := stringOf(&m.Name); s != "approval" {
+				continue
+			}
+			s, _ := stringOf(&m.Value)
+			if s = ExpandEnv(s); s != ApprovalAuto && s != ApprovalManual {
+				return mode, &SyntaxError{File: p, Line: 1 + bytes.Count(b[:m.Value.StartOffset], []byte("\n")),
+					Msg: "approval must be auto or manual"}
+			}
+			mode = s
+		}
+	}
+	return mode, nil
 }
 
 // topLevelString finds a top-level key in standardized JSON and returns its

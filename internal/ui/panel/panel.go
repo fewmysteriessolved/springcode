@@ -49,6 +49,7 @@ type State struct {
 	FilesErr                error
 	FilesPending            bool // the snapshot baseline is still being taken
 	Mode                    string
+	Manual                  bool // manual approval mode; else auto
 	Busy                    bool
 	SessionTitle            string // empty until the first message
 	Dir                     string // working directory

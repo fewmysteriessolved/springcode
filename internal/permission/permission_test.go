@@ -488,3 +488,16 @@ func TestAlias(t *testing.T) {
 		}
 	}
 }
+
+// The alias is a DenyOnly request's; any other is decided on its resources.
+func TestAliasDenyOnly(t *testing.T) {
+	for _, effect := range []string{Allow, Deny} {
+		q := Request{Action: "read", Resources: []string{"/p/s/a"}, Alias: "s/a"}
+		r := NewRules(nil, Set{Global: []Rule{
+			{Action: "read", Resource: "/p/*", Effect: Ask}, {Action: "read", Resource: "s/*", Effect: effect},
+		}}, nil)
+		if got := r.Decide(q).Effect; got != Ask {
+			t.Errorf("%s for the alias: %s, want ask", effect, got)
+		}
+	}
+}

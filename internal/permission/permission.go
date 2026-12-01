@@ -17,8 +17,8 @@ type Request struct {
 	Save      []string // what "always" persists; nil: session only
 	Inner     bool     // only a non-universal configured rule counts, when it is the last match; else allow
 	DenyOnly  bool     // only a deny counts
-	// Alias is another name of the one resource: a rule for either matches.
-	// It only counts for matching and is never saved or shown.
+	// Alias is another name of a DenyOnly request's one resource: a rule for
+	// either matches. It only counts for matching and is never saved or shown.
 	Alias    string
 	NoAlways bool // "always" answers, given or saved, do not settle it
 }
@@ -233,7 +233,7 @@ func (d decider) resource(q Request, resource string) Rule {
 		return by
 	}
 	names := []string{resource}
-	if q.Alias != "" {
+	if q.DenyOnly && q.Alias != "" {
 		names = append(names, q.Alias)
 	}
 	by := d.rule(q.Action, names...)

@@ -52,6 +52,10 @@ func commandList() []command {
 			Run: func(a *app) tea.Cmd { return a.setMode(modePlan) }},
 		{Name: "build", Desc: "build mode: full tools",
 			Run: func(a *app) tea.Cmd { return a.setMode(modeBuild) }},
+		{Name: "auto", Desc: "only your ask rules and .env files ask", Key: "shift+tab",
+			Run: func(a *app) tea.Cmd { return a.setManual(false) }},
+		{Name: "manual", Desc: "ask before edits, commands and MCP tools", Key: "shift+tab",
+			Run: func(a *app) tea.Cmd { return a.setManual(true) }},
 		{Name: "sidebar", Desc: "toggle the sidebar",
 			Run: func(a *app) tea.Cmd { a.sidebarHidden = !a.sidebarHidden; a.layout(); return nil }},
 		{Name: "statusbar", Desc: "toggle the status bar",
@@ -128,7 +132,7 @@ func (a *app) runSlashArgs(text string) (tea.Cmd, bool) {
 
 func helpText() string {
 	var b strings.Builder
-	b.WriteString("keys: enter send · alt+enter newline · tab mode · esc stop turn · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\nagents: tab cycles build, plan and primary agents · @name <task> runs a sub-agent · esc when idle stops the ones the model started\ncommands:")
+	b.WriteString("keys: enter send · alt+enter newline · tab mode · esc stop turn · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\nagents: tab cycles build, plan and primary agents · @name <task> runs a sub-agent · esc when idle stops the ones the model started\napproval: shift+tab auto/manual, also while a turn runs\ncommands:")
 	for _, c := range commandList() {
 		b.WriteString("\n  /" + c.Name + "  " + c.Desc)
 	}

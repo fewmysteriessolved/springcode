@@ -82,7 +82,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	var (
 		modelRef, sessionID, prompt, source string
-		cont, showVersion                   bool
+		cont, showVersion, auto, manual     bool
 	)
 	fs.StringVar(&modelRef, "m", "", "model as provider/model")
 	fs.BoolVar(&cont, "c", false, "continue the newest session for this directory")
@@ -91,6 +91,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&sessionID, "session", "", "open session by ID")
 	fs.StringVar(&source, "config-source", "", "config files to use: both, opencode or springcode")
 	fs.StringVar(&prompt, "print", "", "run one turn without the TUI and print the answer")
+	fs.BoolVar(&auto, "auto", false, "run tools without asking, except what your rules ask for")
+	fs.BoolVar(&manual, "manual", false, "ask before edits, commands and MCP tools")
 	fs.BoolVar(&showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -101,6 +103,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if showVersion {
 		fmt.Fprintln(stdout, "spring", version)
 		return exitOK
+	}
+	if auto && manual {
+		fmt.Fprintln(stderr, "use --auto or --manual, not both")
+		return exitConfig
 	}
 	printMode := false
 	fs.Visit(func(f *flag.Flag) {
@@ -171,11 +177,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 	mgr := mcp.New(cfg.MCP, mcp.Options{LogDir: filepath.Join(data, "mcp")})
 	defer mgr.Close()
 
+	// One mode for the main agent and, through With, every sub-agent. The
+	// flag beats the config.
+	mode := new(permission.Mode)
+	mode.SetManual(manual || !auto && spring.Approval == config.ApprovalManual)
+
 	ag := &agent.Agent{
 		Provider: provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil),
 		Model:    model.ModelID,
 		Extra:    mgr.Tools,
-		Rules:    permission.NewRules(new(permission.Mode), cfg.Permissions, nil),
+		Rules:    permission.NewRules(mode, cfg.Permissions, nil),
 		Session:  sess,
 		Dir:      cwd,
 		Project:  project.Find(cwd),
