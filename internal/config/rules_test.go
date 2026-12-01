@@ -948,3 +948,25 @@ func TestFileRefSpecialFiles(t *testing.T) {
 		t.Errorf("a link to a file: %v %v", rs, err)
 	}
 }
+
+// Residual 2: an unreadable config path with a control character in its
+// name gives an error without it, for a global file and a project file.
+func TestReadErrorsCleanControlCharacters(t *testing.T) {
+	dir := t.TempDir()
+	bad := filepath.Join(dir, "a\x1b[2Jb.json")
+	if err := os.Mkdir(bad, 0o755); err != nil { // reading a folder fails
+		t.Fatal(err)
+	}
+	_, _, err := LoadAll(LoadOptions{OpencodeGlobal: bad, SpringGlobal: filepath.Join(dir, "sp.json"), ProjectDir: dir})
+	if err == nil || strings.ContainsFunc(err.Error(), unicode.IsControl) {
+		t.Errorf("global: %q", err)
+	}
+	proj := filepath.Join(dir, "p\x1b[2Jx")
+	if err := os.MkdirAll(filepath.Join(proj, "opencode.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = LoadAll(LoadOptions{OpencodeGlobal: filepath.Join(dir, "o.json"), SpringGlobal: filepath.Join(dir, "sp.json"), ProjectDir: proj})
+	if err == nil || strings.ContainsFunc(err.Error(), unicode.IsControl) {
+		t.Errorf("project: %q", err)
+	}
+}

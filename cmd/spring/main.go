@@ -467,7 +467,7 @@ func printNotes(w io.Writer, notes []string) {
 }
 
 func oneLine(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+	return strings.Join(strings.Fields(permission.Clean(s)), " ")
 }
 
 func firstNonEmpty(ss ...string) string {

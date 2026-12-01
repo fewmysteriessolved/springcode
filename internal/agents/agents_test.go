@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
@@ -1150,5 +1151,22 @@ func TestGuardsHoldAfterRetry(t *testing.T) {
 	defs, errs = loadFront(t, "description: Use when: x\npermission: &p {bash: *p}")
 	if ruleErr(errs) == nil || find(defs, "x") != nil {
 		t.Errorf("self reference: %v %v", errs, defs)
+	}
+}
+
+func TestModelErrorCleansControlCharacters(t *testing.T) {
+	d := Def{Name: "a\x1b[2Jb", ModelWritten: "{env:X\x1b[31m}"}
+	err := d.ModelError(errors.New("x"))
+	if err == nil || strings.ContainsFunc(err.Error(), unicode.IsControl) {
+		t.Errorf("%q", err)
+	}
+}
+
+func TestNameWithControlCharacterSkipped(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.sp, "agents", "ok.md"), "---\nname: \"a\\e[2Jb\"\ndescription: d\n---\n")
+	defs, errs := Load(d.opts(""))
+	if len(defs) != 0 || len(errs) != 1 || strings.ContainsFunc(errs[0].Error(), unicode.IsControl) {
+		t.Errorf("%+v %q", defs, errs)
 	}
 }

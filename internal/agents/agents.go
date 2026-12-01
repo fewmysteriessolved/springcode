@@ -58,7 +58,7 @@ func (d Def) ModelError(err error) error {
 	if err == nil || d.ModelWritten == "" {
 		return err
 	}
-	return fmt.Errorf("agent %s: the model %s is not configured or not supported", d.Name, d.ModelWritten)
+	return fmt.Errorf("agent %s: the model %s is not configured or not supported", permission.Clean(d.Name), permission.Clean(d.ModelWritten))
 }
 
 // IsBuiltin reports whether the agent is BUILD or PLAN (opencode's names for
@@ -321,7 +321,7 @@ func (l *loader) file(path, shown, name string, primary bool) {
 			l.note("%s: agent %s: skipped name: must be a string, not %s", path, name, kindOf(nm))
 		}
 	}
-	if name == "" || strings.ContainsFunc(name, unicode.IsSpace) {
+	if name == "" || strings.ContainsFunc(name, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		l.note("skipped %s: the name %q can't be typed after @ (no spaces)", shown, name)
 		return
 	}
@@ -334,7 +334,7 @@ func (l *loader) file(path, shown, name string, primary bool) {
 
 // block reads one agent of a config block.
 func (l *loader) block(b config.AgentBlock, e config.AgentEntry) {
-	if strings.ContainsFunc(e.Name, unicode.IsSpace) || e.Name == "" {
+	if strings.ContainsFunc(e.Name, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) || e.Name == "" {
 		l.note("%s: skipped agent %q: the name can't be typed after @ (no spaces)", b.File, e.Name)
 		return
 	}

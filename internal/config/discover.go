@@ -81,7 +81,7 @@ func discover(opts LoadOptions, src string) (docs []*doc, notes []string, err er
 					docs = append(docs, d)
 				case err == nil || errors.Is(err, fs.ErrNotExist):
 				case i <= inside:
-					return nil, nil, err
+					return nil, nil, cleanError{err}
 				default:
 					notes = append(notes, readNote(path, found, err))
 				}
@@ -113,7 +113,7 @@ func readGlobal(docs []*doc, d *doc) ([]*doc, error) {
 		return docs, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, cleanError{err}
 	}
 	d.data = b
 	return append(docs, d), nil
@@ -182,6 +182,13 @@ func uniq(notes []string) []string {
 func (d *doc) note(format string, args ...any) {
 	d.notes = append(d.notes, cleanText(d.path+": "+fmt.Sprintf(format, args...)))
 }
+
+// cleanError is an error whose text has no control characters: it names
+// files by paths that may have them.
+type cleanError struct{ err error }
+
+func (e cleanError) Error() string { return cleanText(e.err.Error()) }
+func (e cleanError) Unwrap() error { return e.err }
 
 // cleanText is s with its control characters replaced.
 func cleanText(s string) string { return permission.Clean(s) }
