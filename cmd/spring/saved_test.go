@@ -27,7 +27,7 @@ func TestPrintSavedAnswers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Add([]permission.Rule{{Action: "shell", Resource: "echo *", Effect: permission.Allow}}); err != nil {
+			if err := s.Add([]permission.Rule{{Action: "shell", Resource: "touch *", Effect: permission.Allow}}); err != nil {
 				t.Fatal(err)
 			}
 		}, true},
@@ -43,7 +43,7 @@ func TestPrintSavedAnswers(t *testing.T) {
 	} {
 		call, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{
 			"tool_calls": []any{map[string]any{"index": 0, "id": "c1", "type": "function",
-				"function": map[string]any{"name": "shell", "arguments": `{"command":"echo ran > out"}`}}}}}}})
+				"function": map[string]any{"name": "shell", "arguments": `{"command":"touch out"}`}}}}}}})
 		mock := testutil.NewMock(t,
 			[]string{string(call), `{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`, "[DONE]"},
 			[]string{`{"choices":[{"delta":{"content":"done"}}]}`, `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, "[DONE]"},

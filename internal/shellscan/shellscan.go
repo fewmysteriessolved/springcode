@@ -21,10 +21,14 @@ type Command struct {
 }
 
 // Result is what a shell command would run, in order, and the paths it names.
+// Assigns tells that it sets or declares variables somewhere, and Writes that
+// it redirects output to a file: either does more than its commands say.
 // Opaque is the reason it can't be analysed, and then the rest is empty.
 type Result struct {
 	Commands []Command
 	Paths    []string
+	Assigns  bool
+	Writes   bool
 	Opaque   string
 }
 
@@ -213,6 +217,9 @@ func save(ws []word) string {
 }
 
 func (s *scanner) redirect(src string, r *syntax.Redirect) {
+	if r.N != nil && strings.HasPrefix(r.N.Value, "{") {
+		s.result.Assigns = true // {name}> sets name to the descriptor
+	}
 	switch r.Op {
 	case syntax.Hdoc, syntax.DashHdoc, syntax.WordHdoc:
 		return
@@ -221,6 +228,13 @@ func (s *scanner) redirect(src string, r *syntax.Redirect) {
 	if r.Op == syntax.DplIn || r.Op == syntax.DplOut {
 		if strings.Trim(w.src, "0123456789-") == "" {
 			return // a file descriptor
+		}
+	}
+	switch r.Op {
+	case syntax.RdrIn, syntax.DplIn:
+	default:
+		if !w.literal || !slices.Contains([]string{"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"}, w.text) {
+			s.result.Writes = true
 		}
 	}
 	s.target(w)
@@ -275,6 +289,12 @@ func (s *scanner) evaluation(n syntax.Node) {
 		s.opaque("an extended glob")
 	case *syntax.ArithmExp, *syntax.ArithmCmd, *syntax.LetClause, *syntax.CStyleLoop:
 		s.evaluates = true
+	case *syntax.DeclClause:
+		s.result.Assigns = true
+	case *syntax.BinaryArithm:
+		s.result.Assigns = s.result.Assigns || n.Op == syntax.Assgn || n.Op >= syntax.AddAssgn && n.Op <= syntax.PowAssgn
+	case *syntax.UnaryArithm:
+		s.result.Assigns = s.result.Assigns || n.Op == syntax.Inc || n.Op == syntax.Dec
 	case *syntax.ParamExp:
 		if n.Exp != nil && n.Exp.Op == syntax.OtherParamOps && n.Exp.Word != nil && n.Exp.Word.Lit() == "P" {
 			s.opaque("a value expanded as a prompt")
@@ -298,6 +318,7 @@ func (s *scanner) quoted(text string) {
 }
 
 func (s *scanner) assign(a *syntax.Assign) {
+	s.result.Assigns = true
 	s.evaluates = s.evaluates || a.Index != nil || a.Naked && a.Name == nil
 	if a.Name == nil {
 		return

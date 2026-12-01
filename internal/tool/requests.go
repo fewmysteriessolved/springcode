@@ -150,6 +150,10 @@ func shellRequests(c Context, command, workdir string) ([]permission.Request, er
 		shell.Resources = []string{command}
 	}
 	shell.Save = unique(shell.Save)
+	// A saved prefix says nothing of what a variable makes a command do, nor of
+	// a file that is written.
+	shell.NoAlways = scan.Assigns || scan.Writes
+	inner.NoAlways = shell.NoAlways
 	reqs := external(folders, shell)
 	if len(inner.Resources) > 0 {
 		reqs = append(reqs, inner)

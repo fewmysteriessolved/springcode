@@ -517,3 +517,55 @@ func FuzzScan(f *testing.F) {
 		}
 	})
 }
+
+func TestAssigns(t *testing.T) {
+	for _, command := range []string{
+		`PATH=. ls`, `LD_PRELOAD=./e.so ls`, `GIT_PAGER='rm -rf x' git log`, `export PATH=.`, `PATH=.:$PATH; ls`,
+		`ls && export PATH=.`, `sh -c 'A=1 ls'`, `ls $(A=1 cmd)`, "ls `A=1 cmd`", `ls <(A=1 cmd)`, `(A=1)`, `A+=1`, `path=(.)`, `a[1]=x`,
+		`export A`, `export`, `declare A=1`, `typeset A`, `local A=1`, `readonly A`, `nameref a=b`, `time A=1 ls`, `! A=1 ls`,
+		`f() { A=1; }`, `ls | A=1 wc`, "cat <<X\n$(A=1 ls)\nX", `trap 'A=1' EXIT`, `find . -exec sh -c 'A=1 ls' ';'`,
+		`builtin export A=1`, `command export A=1`, `'export' A=1`, `\declare A=1`, `integer A=1`, `float A=1`, `let A=1`, `\let A=1`,
+		`((PATH=1))`, `ls $((A+=1))`, `((A++))`, `{PATH}>/dev/null`, `{PATH}>&1 ls`,
+		`set -k; ls A=1`, `set -ek`, `set -o keyword`, `set -A path .`, `set +A path .`, `set $x`, `shopt -so keyword`, `shopt -so $x`,
+	} {
+		if !analysed(t, command).Assigns {
+			t.Errorf("%q: no assignment", command)
+		}
+	}
+	for _, command := range []string{
+		`ls -la | wc -l`, `echo A=1`, `git log --format=x`, `echo "A=1"`, `((1 + 2))`, `[[ a = b ]]`, `[ a = b ]`,
+		`set -euo pipefail; ls`, `shopt -s nullglob`, `echo $A`, `ls > f`, `cat < f`, `for f in a; do ls; done`,
+	} {
+		if analysed(t, command).Assigns {
+			t.Errorf("%q: an assignment", command)
+		}
+	}
+	if r := Scan(`A=1 eval x`); r.Opaque == "" || r.Assigns {
+		t.Errorf("%+v", r)
+	}
+}
+
+func TestWrites(t *testing.T) {
+	for _, command := range []string{
+		`echo x > f`, `echo x >f`, `echo x >> f`, `echo x >| f`, `echo x &> f`, `echo x &>> f`, `echo x <> f`, `echo x >& f`,
+		`echo x 1> f`, `echo x 2>> f`, `echo x 2>| f`, `echo x 3<> f`, `> f`, `echo x > $f`, `echo x > "$f"`, `echo x >& $f`,
+		`echo x > $(echo /dev/null)`, `echo x > /dev/nul?`, `echo x > /dev/{null,f}`, `echo x > >(cat)`, `echo x >! f`,
+		`echo x > /dev/null > f`, `echo x > f 2>&1`, `(echo x) > f`, `{ echo x; } > f`, `f() { ls; } > f`, `sh -c 'echo x > f'`,
+		`ls $(echo x > f)`, "ls `echo x > f`", `ls | cat > f`, `tee >(cat > f)`, "cat <<X > f\nx\nX", "cat <<X\n$(ls > f)\nX",
+		`find . -exec sh -c 'echo x > f' ';'`, `if a; then b > f; fi`, `echo x > ./dev/null`, `echo x > /dev/sda`,
+		`[[ a ]] > f`, `A=1 > f`, `export A > f`,
+	} {
+		if !analysed(t, command).Writes {
+			t.Errorf("%q: no write", command)
+		}
+	}
+	for _, command := range []string{
+		`ls`, `ls -la | wc -l`, `ls |& wc`, `ls > /dev/null`, `ls >/dev/null 2>&1`, `ls &> /dev/null`, `ls &>> /dev/null`, `ls >> '/dev/null'`,
+		`ls >| /dev/null`, `ls > /dev/stdout`, `ls 2> /dev/stderr`, `ls > /dev/tty`, `ls >& /dev/null`, `ls <> /dev/tty`,
+		`ls 2>&1`, `ls >&2`, `ls 3>&-`, `ls 2>&1-`, `ls < f`, `ls <&3`, `cat <<< x`, "cat <<X\nx > f\nX", `echo "> f"`, `ls <(wc)`,
+	} {
+		if analysed(t, command).Writes {
+			t.Errorf("%q: a write", command)
+		}
+	}
+}

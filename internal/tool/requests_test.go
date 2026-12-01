@@ -238,6 +238,10 @@ func TestShellRequests(t *testing.T) {
 	shell := func(texts, save []string) permission.Request {
 		return permission.Request{Action: "shell", Resources: texts, Save: save}
 	}
+	never := func(q permission.Request) permission.Request {
+		q.NoAlways = true
+		return q
+	}
 	for _, tc := range []struct {
 		command, workdir string
 		want             []permission.Request
@@ -247,15 +251,18 @@ func TestShellRequests(t *testing.T) {
 		{"sudo rm x", "", []permission.Request{
 			shell([]string{"sudo rm x"}, []string{}),
 			{Action: "shell", Resources: []string{"rm x", "x"}, Inner: true}}},
-		{"A=1", "", []permission.Request{shell([]string{"A=1"}, []string{})}},
-		{"export A=1", "", []permission.Request{shell([]string{"export A=1"}, []string{})}},
+		{"A=1", "", []permission.Request{never(shell([]string{"A=1"}, []string{}))}},
+		{"export A=1", "", []permission.Request{never(shell([]string{"export A=1"}, []string{}))}},
+		{"A=1 sudo rm x", "", []permission.Request{
+			never(shell([]string{"sudo rm x"}, []string{})),
+			never(permission.Request{Action: "shell", Resources: []string{"rm x", "x"}, Inner: true})}},
 		{"[[ a ]]", "", []permission.Request{shell([]string{"[[ a ]]"}, []string{})}},
 		{"cat ~/o/f ../o/f " + o, "", []permission.Request{
 			req("external_directory", o+"/*"),
 			shell([]string{"cat ~/o/f ../o/f " + o}, []string{"cat *"})}},
 		{"cat $HOME/o/f /nosuch/f ~bob/f > out", "", []permission.Request{
 			req("external_directory", o+"/*", "/nosuch/*", "~bob/f"),
-			shell([]string{"cat $HOME/o/f /nosuch/f ~bob/f"}, []string{"cat *"})}},
+			never(shell([]string{"cat $HOME/o/f /nosuch/f ~bob/f"}, []string{"cat *"}))}},
 		// Paths start from the workdir.
 		{"cat ../p/a", "../o", []permission.Request{
 			req("external_directory", o+"/*"),
@@ -321,4 +328,63 @@ func TestRequestsBadArguments(t *testing.T) {
 		}
 	}
 	same(t, "glob", requests(t, c, "glob", m{}), req("glob", "*"))
+}
+
+// Saved prefixes don't settle a line that sets variables or writes files.
+func TestSavedPrefixAndSideEffects(t *testing.T) {
+	c, _ := inProject(t)
+	saved, err := permission.OpenSaved(t.TempDir(), c.Project.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"ls *", "git log *", "echo *", "cat *", "wc *"} {
+		if err := saved.Add([]permission.Rule{{Action: "shell", Resource: p, Effect: permission.Allow}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mode := new(permission.Mode)
+	mode.SetManual(true)
+	decide := func(command string, global ...permission.Rule) permission.Decision {
+		t.Helper()
+		r := permission.NewRules(mode, permission.Set{Global: global}, saved)
+		return r.Decide(requests(t, c, "shell", m{"command": command})...)
+	}
+	for _, command := range []string{
+		`PATH=. ls`, `LD_PRELOAD=./e.so ls`, `GIT_PAGER='rm -rf x' git log`, `export PATH=.; ls`, `PATH=.:$PATH; ls`, `ls && export PATH=.`,
+		`sh -c 'A=1 ls'`, `ls $(A=1 cmd)`,
+		`echo x > .git/hooks/pre-commit`, `echo x >> f`, `echo x >| f`, `echo x &> f`, `echo x &>> f`, `echo x <> f`, `echo x 2> f`,
+		`echo x > "$f"`, `ls $(echo x > f)`, `sh -c 'echo x > f'`,
+	} {
+		d := decide(command)
+		if d.Effect != permission.Ask {
+			t.Errorf("%s: %s", command, d.Effect)
+		}
+		for _, q := range d.Asks {
+			if q.Action == "shell" && (!q.NoAlways || q.CanAlways()) {
+				t.Errorf("%s: always is offered", command)
+			}
+		}
+	}
+	for _, command := range []string{`ls`, `ls -la | wc -l`, `ls > /dev/null`, `ls 2>&1`, `echo x >/dev/null 2>&1`, `ls &> /dev/null`, `cat < f`} {
+		if d := decide(command); d.Effect != permission.Allow {
+			t.Errorf("%s: %+v", command, d)
+		}
+	}
+	// Not saved yet: always is offered.
+	for _, command := range []string{`pwd > /dev/null`, `pwd 2>&1`, `pwd | head`} {
+		if d := decide(command); len(d.Asks) != 1 || !d.Asks[0].CanAlways() {
+			t.Errorf("%s: %+v", command, d)
+		}
+	}
+	rule := func(resource, effect string) permission.Rule {
+		return permission.Rule{Action: "shell", Resource: resource, Effect: effect}
+	}
+	if d := decide(`FOO=1 rm x`, rule("rm *", permission.Deny)); d.Effect != permission.Deny {
+		t.Errorf("deny: %+v", d)
+	}
+	for _, command := range []string{`A=1 ls`, `ls > f`} {
+		if d := decide(command, rule("ls *", permission.Allow)); d.Effect != permission.Allow {
+			t.Errorf("allow %s: %+v", command, d)
+		}
+	}
 }

@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/project"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
 
 // savedApp is a dialog app in manual mode whose shell answers are saved under
@@ -396,5 +399,34 @@ func TestPermissionsWithoutSaved(t *testing.T) {
 	press(a, "a")
 	if !<-reply || !strings.Contains(lastNote(a), "allowed once") {
 		t.Errorf("note %q", lastNote(a))
+	}
+}
+
+// What the shell tool asks for a line that sets a variable or writes a file is
+// for this call alone.
+func TestNoAlwaysForSideEffects(t *testing.T) {
+	sh, _ := tool.NewRegistry(tool.Builtins()...).Get("shell")
+	for command, offered := range map[string]bool{
+		`GIT_PAGER='rm -rf x' git log`: false, `echo x > f`: false, `export A=1; ls`: false,
+		`git log`: true, `git log > /dev/null 2>&1`: true,
+	} {
+		args, _ := json.Marshal(map[string]string{"command": command})
+		reqs, err := sh.Requests(tool.Context{Dir: "/proj", Project: project.Project{Dir: "/proj", Root: "/proj"}}, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, ag, data := savedApp(t)
+		d := ag.Rules.Decide(reqs...)
+		if d.Effect != permission.Ask {
+			t.Fatalf("%s: %s", command, d.Effect)
+		}
+		reply := ask(a, d.Asks...)
+		if v := plain(a.View()); strings.Contains(v, "[a]") != offered {
+			t.Errorf("%s:\n%s", command, v)
+		}
+		press(a, "a")
+		if (len(reply) == 1) != offered || (savedIn(t, data) != "") != offered {
+			t.Errorf("%s: a answered %d, saved %q", command, len(reply), savedIn(t, data))
+		}
 	}
 }

@@ -362,6 +362,11 @@ func (c *call) builtin(b string, args []word) {
 		c.cd(b, args)
 	case "let", "read", "unset", "getopts", "wait", "integer", "float", "declare", "typeset", "local", "export", "readonly":
 		s.evaluates = true
+		s.result.Assigns = s.result.Assigns || declares(b)
+	case "nameref", "private":
+		s.result.Assigns = true
+	case "set", "shopt":
+		s.result.Assigns = s.result.Assigns || slices.ContainsFunc(args, func(w word) bool { return setsVariables(b, w) })
 	case "printf", "print":
 		s.evaluates = s.evaluates || hasFlag("v")
 	case "test", "[":
@@ -372,6 +377,23 @@ func (c *call) builtin(b string, args []word) {
 			}
 		}
 	}
+}
+
+func declares(b string) bool {
+	switch b {
+	case "let", "integer", "float", "declare", "typeset", "local", "export", "readonly":
+		return true
+	}
+	return false
+}
+
+// setsVariables reports whether an argument of set or shopt may be the option
+// that takes any name=value argument as a variable, or zsh's set -A.
+func setsVariables(b string, w word) bool {
+	if !w.literal || w.text == "keyword" {
+		return true
+	}
+	return b == "set" && (strings.HasPrefix(w.text, "-") || strings.HasPrefix(w.text, "+")) && strings.ContainsAny(w.text, "kA")
 }
 
 func (c *call) trap(args []word) {
