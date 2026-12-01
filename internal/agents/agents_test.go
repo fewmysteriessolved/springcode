@@ -1006,3 +1006,73 @@ func TestFilePromptFifo(t *testing.T) {
 		t.Errorf("%+v %v", f, errs)
 	}
 }
+
+// M3: in a project folder a link is followed only to a target inside the
+// project root; elsewhere, and in global folders, anywhere.
+func TestProjectLinksStayInside(t *testing.T) {
+	d := newDirs(t)
+	outside := t.TempDir()
+	write(t, filepath.Join(outside, "o.md"), "---\ndescription: o\n---\n")
+	write(t, filepath.Join(outside, "dir", "od.md"), "---\ndescription: od\n---\n")
+	inside := filepath.Join(d.proj, "shared")
+	write(t, filepath.Join(inside, "i.md"), "---\ndescription: i\n---\n")
+	ag := filepath.Join(d.proj, ".opencode", "agents")
+	write(t, filepath.Join(ag, "plain.md"), "---\ndescription: p\n---\n")
+	for name, target := range map[string]string{
+		"outfile.md": filepath.Join(outside, "o.md"), "outdir": filepath.Join(outside, "dir"),
+		"infile.md": filepath.Join(inside, "i.md"), "indir": inside,
+	} {
+		if err := os.Symlink(target, filepath.Join(ag, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The same links in a global folder are followed.
+	if err := os.MkdirAll(filepath.Join(d.sp, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "o.md"), filepath.Join(d.sp, "agents", "gl.md")); err != nil {
+		t.Fatal(err)
+	}
+	o := d.opts("")
+	o.ProjectRoot = d.proj
+	defs, errs := Load(o)
+	var names []string
+	for _, def := range defs {
+		names = append(names, def.Name)
+	}
+	if got := strings.Join(names, ","); got != "gl,indir/i,infile,plain" {
+		t.Errorf("agents %s", got)
+	}
+	notes := 0
+	for _, e := range errs {
+		if strings.Contains(e.Error(), "outside the project") {
+			notes++
+		}
+	}
+	if notes != 2 {
+		t.Errorf("notes %v", errs)
+	}
+}
+
+// M3: at most depth 8 and 2000 entries per root, with a note.
+func TestAgentWalkCaps(t *testing.T) {
+	d := newDirs(t)
+	deep := filepath.Join(d.sp, "agents")
+	for i := 0; i < 8; i++ {
+		deep = filepath.Join(deep, fmt.Sprintf("d%d", i))
+	}
+	write(t, filepath.Join(deep, "ok.md"), "---\ndescription: d\n---\n")
+	write(t, filepath.Join(deep, "d8", "toodeep.md"), "---\ndescription: d\n---\n")
+	defs, errs := Load(d.opts(""))
+	if len(defs) != 1 || !strings.HasSuffix(defs[0].Name, "d7/ok") || len(errs) != 1 || !strings.Contains(errs[0].Error(), "deeper than 8") {
+		t.Errorf("%v %v", defs, errs)
+	}
+	d = newDirs(t)
+	for i := 0; i < 2100; i++ {
+		write(t, filepath.Join(d.sp, "agents", fmt.Sprintf("a%04d.md", i)), "---\ndescription: d\n---\n")
+	}
+	defs, errs = Load(d.opts(""))
+	if len(defs) != 2000 || len(errs) != 1 || !strings.Contains(errs[0].Error(), "2000 entries") {
+		t.Errorf("%d %v", len(defs), errs)
+	}
+}

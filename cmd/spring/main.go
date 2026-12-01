@@ -140,7 +140,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	slices.Reverse(projDirs) // farthest first
 	defs, errs := agents.Load(agents.LoadOptions{
 		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
-		ProjectDirs: projDirs, Source: spring.ConfigSource, Blocks: cfg.AgentBlocks,
+		ProjectDirs: projDirs, ProjectRoot: proj.Root, Source: spring.ConfigSource, Blocks: cfg.AgentBlocks,
 	})
 	var agentNotes []string
 	for _, e := range errs {

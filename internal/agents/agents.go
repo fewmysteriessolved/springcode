@@ -91,7 +91,11 @@ func (d Def) IsSub() bool {
 type LoadOptions struct {
 	OpencodeGlobal, SpringGlobal, Source string
 	ProjectDirs                          []string
-	Blocks                               []config.AgentBlock
+	// ProjectRoot is the project's root: links in the project's folders are
+	// followed only to targets inside it. Empty means the nearest of
+	// ProjectDirs.
+	ProjectRoot string
+	Blocks      []config.AgentBlock
 }
 
 // Load reads the agents in order: the opencode global folder, the
@@ -117,10 +121,22 @@ func Load(opts LoadOptions) ([]Def, []error) {
 		}
 	}
 	l := &loader{agents: map[string]*Def{}, seen: map[string]bool{}}
-	for _, dir := range dirs {
-		if dir != "" {
-			l.scan(dir)
+	root := opts.ProjectRoot
+	if root == "" && len(opts.ProjectDirs) > 0 {
+		root = opts.ProjectDirs[len(opts.ProjectDirs)-1]
+	}
+	if root != "" {
+		if real, err := filepath.EvalSymlinks(root); err == nil {
+			root = real
 		}
+		l.root = root
+	}
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		l.project = !slices.Contains([]string{configDir(opts.OpencodeGlobal), configDir(opts.SpringGlobal)}, dir)
+		l.scan(dir)
 	}
 	for _, b := range opts.Blocks {
 		for _, e := range b.Agents {
@@ -143,6 +159,11 @@ type loader struct {
 	agents map[string]*Def // by name
 	seen   map[string]bool // the real folders read
 	errs   []error
+	// root is the real project root; project says the folder being read is
+	// one of the project's. entries counts what the current root has read.
+	root    string
+	project bool
+	entries int
 }
 
 // note adds a note. Text from a file can't change the terminal.
@@ -162,13 +183,41 @@ func (l *loader) note(format string, args ...any) {
 func (l *loader) scan(base string) {
 	for _, sub := range []string{"agent", "mode", "modes", "agents"} {
 		root := filepath.Join(base, sub)
-		l.walk(base, root, root, sub == "mode" || sub == "modes")
+		l.entries = 0
+		l.walk(base, root, root, sub == "mode" || sub == "modes", 0)
 	}
 }
 
+const (
+	maxDepth   = 8
+	maxEntries = 2000
+)
+
+// linkOutside reports whether path is a link in a project folder whose
+// target is not inside the project root.
+func (l *loader) linkOutside(path string) bool {
+	if !l.project || l.root == "" {
+		return false
+	}
+	if st, err := os.Lstat(path); err != nil || st.Mode()&fs.ModeSymlink == 0 {
+		return false
+	}
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false // walk reports it
+	}
+	rel, err := filepath.Rel(l.root, real)
+	return err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 // walk reads the agent files of dir, a folder at or below root, and those
-// of the folders in it.
-func (l *loader) walk(base, root, dir string, modes bool) {
+// of the folders in it, down to depth maxDepth and maxEntries entries per
+// root.
+func (l *loader) walk(base, root, dir string, modes bool, depth int) {
+	if l.linkOutside(dir) {
+		l.note("skipped %s: a link to outside the project", relTo(base, dir))
+		return
+	}
 	real, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) || dir != root {
@@ -186,14 +235,28 @@ func (l *loader) walk(base, root, dir string, modes bool) {
 		return
 	}
 	for _, e := range entries {
+		if l.entries++; l.entries > maxEntries {
+			if l.entries == maxEntries+1 {
+				l.note("skipped the rest of %s: more than %d entries", relTo(base, root), maxEntries)
+			}
+			return
+		}
 		path := filepath.Join(dir, e.Name())
+		if l.linkOutside(path) {
+			l.note("skipped %s: a link to outside the project", relTo(base, path))
+			continue
+		}
 		st, err := os.Stat(path) // through a link
 		switch {
 		case err != nil:
 			l.note("skipped %s: %v", relTo(base, path), err)
 		case st.IsDir():
-			if !modes {
-				l.walk(base, root, path, false)
+			switch {
+			case modes:
+			case depth >= maxDepth:
+				l.note("skipped %s: deeper than %d folders", relTo(base, path), maxDepth)
+			default:
+				l.walk(base, root, path, false, depth+1)
 			}
 		case st.Mode().IsRegular() && strings.HasSuffix(e.Name(), ".md"):
 			rel, _ := filepath.Rel(root, path)
