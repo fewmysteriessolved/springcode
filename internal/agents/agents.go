@@ -92,8 +92,8 @@ type LoadOptions struct {
 	OpencodeGlobal, SpringGlobal, Source string
 	ProjectDirs                          []string
 	// ProjectRoot is the project's root: links in the project's folders are
-	// followed only to targets inside it. Empty means the nearest of
-	// ProjectDirs.
+	// followed only to targets inside it; for a folder above it, only to
+	// targets inside that folder. Empty means the nearest of ProjectDirs.
 	ProjectRoot string
 	Blocks      []config.AgentBlock
 }
@@ -108,17 +108,13 @@ type LoadOptions struct {
 // Each skipped file or field gives one error. A *permission.RuleError is
 // meant to stop startup; the others are notes.
 func Load(opts LoadOptions) ([]Def, []error) {
-	var dirs []string
+	type folder struct{ dir, limit string }
+	var dirs []folder
 	if opts.Source != "springcode" {
-		dirs = append(dirs, configDir(opts.OpencodeGlobal))
+		dirs = append(dirs, folder{dir: configDir(opts.OpencodeGlobal)})
 	}
 	if opts.Source != "opencode" {
-		dirs = append(dirs, configDir(opts.SpringGlobal))
-	}
-	if opts.Source != "springcode" {
-		for _, p := range opts.ProjectDirs {
-			dirs = append(dirs, filepath.Join(p, ".opencode"))
-		}
+		dirs = append(dirs, folder{dir: configDir(opts.SpringGlobal)})
 	}
 	l := &loader{agents: map[string]*Def{}, seen: map[string]bool{}}
 	root := opts.ProjectRoot
@@ -129,14 +125,24 @@ func Load(opts LoadOptions) ([]Def, []error) {
 		if real, err := filepath.EvalSymlinks(root); err == nil {
 			root = real
 		}
-		l.root = root
 	}
-	for _, dir := range dirs {
-		if dir == "" {
+	if opts.Source != "springcode" {
+		for _, p := range opts.ProjectDirs {
+			// Links in the project's folders stay in the project; in a
+			// folder above it they stay in that folder.
+			limit := realPath(p)
+			if root != "" && within(root, limit) {
+				limit = root
+			}
+			dirs = append(dirs, folder{dir: filepath.Join(p, ".opencode"), limit: limit})
+		}
+	}
+	for _, f := range dirs {
+		if f.dir == "" {
 			continue
 		}
-		l.project = !slices.Contains([]string{configDir(opts.OpencodeGlobal), configDir(opts.SpringGlobal)}, dir)
-		l.scan(dir)
+		l.limit = f.limit
+		l.scan(f.dir)
 	}
 	for _, b := range opts.Blocks {
 		for _, e := range b.Agents {
@@ -144,6 +150,20 @@ func Load(opts LoadOptions) ([]Def, []error) {
 		}
 	}
 	return l.finish()
+}
+
+// realPath is p with its links resolved, p itself when that fails.
+func realPath(p string) string {
+	if real, err := filepath.EvalSymlinks(p); err == nil {
+		return real
+	}
+	return p
+}
+
+// within reports whether path is dir or below it.
+func within(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // configDir turns a config file path into its directory.
@@ -159,10 +179,9 @@ type loader struct {
 	agents map[string]*Def // by name
 	seen   map[string]bool // the real folders read
 	errs   []error
-	// root is the real project root; project says the folder being read is
-	// one of the project's. entries counts what the current root has read.
-	root    string
-	project bool
+	// limit is the real folder links must stay in, for a project's folder;
+	// "" for a global one. entries counts what the current root has read.
+	limit   string
 	entries int
 }
 
@@ -181,6 +200,10 @@ func (l *loader) note(format string, args ...any) {
 // primary. The order is agent, mode, modes, agents, as for the config keys.
 // Symbolic links are followed, each real folder once.
 func (l *loader) scan(base string) {
+	if l.linkOutside(base) {
+		l.note("skipped %s: a link to outside %s", filepath.Base(base), l.limit)
+		return
+	}
 	for _, sub := range []string{"agent", "mode", "modes", "agents"} {
 		root := filepath.Join(base, sub)
 		l.entries = 0
@@ -194,9 +217,9 @@ const (
 )
 
 // linkOutside reports whether path is a link in a project folder whose
-// target is not inside the project root.
+// target is not inside the folder links must stay in.
 func (l *loader) linkOutside(path string) bool {
-	if !l.project || l.root == "" {
+	if l.limit == "" {
 		return false
 	}
 	if st, err := os.Lstat(path); err != nil || st.Mode()&fs.ModeSymlink == 0 {
@@ -206,8 +229,7 @@ func (l *loader) linkOutside(path string) bool {
 	if err != nil {
 		return false // walk reports it
 	}
-	rel, err := filepath.Rel(l.root, real)
-	return err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return !within(l.limit, real)
 }
 
 // walk reads the agent files of dir, a folder at or below root, and those
@@ -215,7 +237,7 @@ func (l *loader) linkOutside(path string) bool {
 // root.
 func (l *loader) walk(base, root, dir string, modes bool, depth int) {
 	if l.linkOutside(dir) {
-		l.note("skipped %s: a link to outside the project", relTo(base, dir))
+		l.note("skipped %s: a link to outside %s", relTo(base, dir), l.limit)
 		return
 	}
 	real, err := filepath.EvalSymlinks(dir)
@@ -243,7 +265,7 @@ func (l *loader) walk(base, root, dir string, modes bool, depth int) {
 		}
 		path := filepath.Join(dir, e.Name())
 		if l.linkOutside(path) {
-			l.note("skipped %s: a link to outside the project", relTo(base, path))
+			l.note("skipped %s: a link to outside %s", relTo(base, path), l.limit)
 			continue
 		}
 		st, err := os.Stat(path) // through a link

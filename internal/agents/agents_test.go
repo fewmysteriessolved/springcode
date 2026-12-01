@@ -1046,7 +1046,7 @@ func TestProjectLinksStayInside(t *testing.T) {
 	}
 	notes := 0
 	for _, e := range errs {
-		if strings.Contains(e.Error(), "outside the project") {
+		if strings.Contains(e.Error(), "a link to outside ") {
 			notes++
 		}
 	}
@@ -1168,5 +1168,65 @@ func TestNameWithControlCharacterSkipped(t *testing.T) {
 	defs, errs := Load(d.opts(""))
 	if len(defs) != 0 || len(errs) != 1 || strings.ContainsFunc(errs[0].Error(), unicode.IsControl) {
 		t.Errorf("%+v %q", defs, errs)
+	}
+}
+
+// Residual 3: a project's .opencode that is a link out of the project is not
+// followed; above the project, links are judged against the folder that holds
+// the .opencode; the note names that folder.
+func TestLinksJudgedPerFolder(t *testing.T) {
+	d := newDirs(t)
+	real := func(p string) string {
+		r, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	outside := t.TempDir()
+	write(t, filepath.Join(outside, "oc", "agents", "evil.md"), "---\ndescription: e\n---\n")
+	// (a) the project's .opencode itself.
+	if err := os.Symlink(filepath.Join(outside, "oc"), filepath.Join(d.proj, ".opencode")); err != nil {
+		t.Fatal(err)
+	}
+	// (b) a folder above the project.
+	above := filepath.Dir(d.proj)
+	write(t, filepath.Join(above, "dotfiles", "agents", "dot.md"), "---\ndescription: dot\n---\n")
+	write(t, filepath.Join(outside, "far.md"), "---\ndescription: far\n---\n")
+	if err := os.MkdirAll(filepath.Join(above, ".opencode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(above, "dotfiles", "agents"), filepath.Join(above, ".opencode", "agents")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(above, "dotfiles", "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "far.md"), filepath.Join(above, "dotfiles", "agents", "far.md")); err != nil {
+		t.Fatal(err)
+	}
+	o := d.opts("opencode")
+	o.ProjectDirs = []string{above, d.proj}
+	o.ProjectRoot = d.proj
+	defs, errs := Load(o)
+	var names []string
+	for _, def := range defs {
+		names = append(names, def.Name)
+	}
+	if got := strings.Join(names, ","); got != "dot" {
+		t.Errorf("agents %s", got)
+	}
+	var all []string
+	for _, e := range errs {
+		all = append(all, e.Error())
+	}
+	text := strings.Join(all, "\n")
+	for _, want := range []string{
+		"skipped .opencode: a link to outside " + real(d.proj),
+		"skipped agents/far.md: a link to outside " + real(above),
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("no %q in\n%s", want, text)
+		}
 	}
 }
