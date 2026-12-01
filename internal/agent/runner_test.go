@@ -478,12 +478,12 @@ func TestNoNestedSubagentTool(t *testing.T) {
 	}
 	req := muse.requests()[0]
 	names := reqToolNames(req)
-	for _, bad := range []string{"subagent", "write", "srv_do"} {
+	for _, bad := range []string{"subagent", "write", "edit", "srv_do"} {
 		if contains(names, bad) {
 			t.Errorf("child offered %q: %v", bad, names)
 		}
 	}
-	for _, good := range []string{"read", "edit", "other_do"} {
+	for _, good := range []string{"read", "grep", "other_do"} {
 		if !contains(names, good) {
 			t.Errorf("child lacks %q: %v", good, names)
 		}

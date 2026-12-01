@@ -137,7 +137,7 @@ body`)
 	}
 	a, b := find(defs, "a"), find(defs, "b")
 	if a.Steps != 7 || a.Temperature == nil || *a.Temperature != 0.2 || !a.Hidden ||
-		a.Tools["edit"] || !a.Tools["grep"] || rules(a.Rules) != "shell|*|ask edit|*|deny" {
+		a.Tools["edit"] || !a.Tools["grep"] || rules(a.Rules) != "edit|*|deny grep|*|allow shell|*|ask edit|*|deny" {
 		t.Fatalf("a = %+v", a)
 	}
 	if a.IsPrimary() || !a.IsSub() {
@@ -499,7 +499,7 @@ func TestV1AgentBlock(t *testing.T) {
 		t.Fatal(errs)
 	}
 	r := find(defs, "review")
-	if r == nil || r.Steps != 4 || r.Tools["write"] || rules(r.Rules) != "edit|*|deny" ||
+	if r == nil || r.Steps != 4 || r.Tools["write"] || rules(r.Rules) != "edit|*|deny edit|*|deny" ||
 		r.Temperature == nil || *r.Temperature != 0 || r.Model != "p/m" || r.IsPrimary() {
 		t.Fatalf("review = %+v", r)
 	}
@@ -785,4 +785,64 @@ func rulesOf(defs []Def, name string) string {
 		return rules(d.Rules)
 	}
 	return "<missing>"
+}
+
+// C1: each definition's tools map also adds rules, before its own
+// permission rules; opencode's tool names are kept in the map for the filter.
+func TestToolsMapAddsRules(t *testing.T) {
+	defs, errs := loadFront(t, "description: d\ntools:\n  bash: false\n  write: false\n  edit: false\n  patch: false\n  task: false\n  webfetch: false\n  gh_*: false\n  read: true\npermission:\n  bash: allow")
+	x := find(defs, "x")
+	if x == nil || len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	want := "shell|*|deny edit|*|deny edit|*|deny edit|*|deny subagent|*|deny webfetch|*|deny gh_*|*|deny read|*|allow shell|*|allow"
+	if got := rules(x.Rules); got != want {
+		t.Errorf("rules\ngot  %s\nwant %s", got, want)
+	}
+	for _, k := range []string{"bash", "write", "edit", "patch", "task", "webfetch", "gh_*"} {
+		if on, ok := x.Tools[k]; !ok || on {
+			t.Errorf("tools[%s] = %v %v", k, on, ok)
+		}
+	}
+}
+
+// Blocks, BUILD, PLAN and merged definitions keep the tools rules too.
+func TestToolsMapRulesInBlocksAndMerge(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "m.md"), "---\ndescription: d\ntools:\n  bash: false\n---\n")
+	opts := d.withConfig(t, `{"agent": {"m": {"tools": {"bash": true, "write": false}},
+	  "build": {"tools": {"bash": false, "write": false}}, "plan": {"tools": {"task": false}}}}`)
+	defs, errs := Load(opts)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	if got := rules(find(defs, "m").Rules); got != "shell|*|deny shell|*|allow edit|*|deny" {
+		t.Errorf("m: %s", got)
+	}
+	if m := find(defs, "m"); m.Tools["bash"] != true || m.Tools["write"] {
+		t.Errorf("m tools %v", m.Tools)
+	}
+	if b := find(defs, "build"); rules(b.Rules) != "shell|*|deny edit|*|deny" || b.Tools["bash"] || b.Tools["write"] {
+		t.Errorf("build %+v", b)
+	}
+	if p := find(defs, "plan"); rules(p.Rules) != "subagent|*|deny" || p.Tools["task"] {
+		t.Errorf("plan %+v", p)
+	}
+}
+
+// A later definition's spelling replaces the earlier one's: bash then shell.
+func TestToolsMergeSpellings(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "m.md"), "---\ndescription: d\ntools:\n  bash: false\n  write: false\n---\n")
+	write(t, filepath.Join(d.proj, ".opencode", "agents", "m.md"), "---\ntools:\n  shell: true\n  edit: true\n---\n")
+	defs, errs := Load(d.opts(""))
+	m := find(defs, "m")
+	if m == nil || len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	for k, on := range m.Tools {
+		if !on {
+			t.Errorf("%s still off: %v", k, m.Tools)
+		}
+	}
 }

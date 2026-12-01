@@ -27,8 +27,8 @@ func RulesFrom(file string, obj []byte) ([]permission.Rule, error) {
 }
 
 // AgentRules reads the rules of one agent's object, as RulesFrom does, except
-// that tools come back as a map of the tools the agent is offered, not as
-// rules. key (like "agent.g") is put before the key of an error, and line is
+// that tools also come back as a map of the tools the agent is offered (the
+// rules of tools are in rules too, before its permission rules). key (like "agent.g") is put before the key of an error, and line is
 // the line of file obj starts at, so that an error names the place in file.
 // With literal, {env:} and {file:} stay as written.
 //
@@ -164,7 +164,6 @@ func (r *ruleReader) tools(v *hujson.Value) error {
 		}
 		if r.toolMap != nil {
 			r.toolMap[name] = effect == permission.Allow
-			continue
 		}
 		r.add(permission.NormalizeAction(name), "*", effect)
 	}

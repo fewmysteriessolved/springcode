@@ -596,10 +596,26 @@ func FilterTools(ts []tool.Tool, tools map[string]bool) []tool.Tool {
 }
 
 // toolsMap applies an agent's tools map: an exact name wins, then the
-// longest matching glob ("mcp_*"); tools not named stay on.
+// longest matching glob ("mcp_*"); tools not named stay on. Names are
+// opencode's: bash is shell, write, edit, patch and apply_patch are the
+// edit tools (edit and write), task is subagent. Several spellings of one
+// tool in the map leave it off if any of them does.
 func toolsMap(tools map[string]bool) func(string) bool {
-	pats := make([]string, 0, len(tools))
-	for p := range tools {
+	exact := map[string]bool{}
+	globs := map[string]bool{}
+	for p, on := range tools {
+		if strings.ContainsAny(p, "*?[") {
+			globs[p] = on
+			continue
+		}
+		p = permission.NormalizeAction(p)
+		if had, ok := exact[p]; ok && !had {
+			continue
+		}
+		exact[p] = on
+	}
+	pats := make([]string, 0, len(globs))
+	for p := range globs {
 		pats = append(pats, p)
 	}
 	sort.Slice(pats, func(i, j int) bool {
@@ -609,12 +625,12 @@ func toolsMap(tools map[string]bool) func(string) bool {
 		return pats[i] < pats[j]
 	})
 	return func(name string) bool {
-		if on, ok := tools[name]; ok {
+		if on, ok := exact[permission.NormalizeAction(name)]; ok {
 			return on
 		}
 		for _, p := range pats {
 			if ok, _ := path.Match(p, name); ok {
-				return tools[p]
+				return globs[p]
 			}
 		}
 		return true

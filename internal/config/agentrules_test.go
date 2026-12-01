@@ -51,7 +51,7 @@ func TestAgentRules(t *testing.T) {
 	if len(tools) != 2 || tools["write"] || !tools["bash"] {
 		t.Errorf("tools %v", tools)
 	}
-	wantLines(t, lines(rules), "shell | * | ask", "shell | rm * | deny")
+	wantLines(t, lines(rules), "edit | * | deny", "shell | * | allow", "shell | * | ask", "shell | rm * | deny")
 	if rules[0].Source != file {
 		t.Errorf("source %q", rules[0].Source)
 	}

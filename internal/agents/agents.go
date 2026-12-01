@@ -290,6 +290,18 @@ func (l *loader) merge(name string, ly layer) {
 	if ly.hidden != nil {
 		d.Hidden = *ly.hidden
 	}
+	// A later spelling of a tool (shell for bash) replaces the earlier one.
+	for k := range d.Tools {
+		if _, same := ly.tools[k]; same || strings.ContainsAny(k, "*?[") {
+			continue
+		}
+		for lk := range ly.tools {
+			if !strings.ContainsAny(lk, "*?[") && permission.NormalizeAction(lk) == permission.NormalizeAction(k) {
+				delete(d.Tools, k)
+				break
+			}
+		}
+	}
 	for k, on := range ly.tools {
 		if d.Tools == nil {
 			d.Tools = map[string]bool{}
