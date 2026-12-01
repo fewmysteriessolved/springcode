@@ -220,6 +220,9 @@ func (c *call) candidates(b string, p part, extra int) bool {
 		if w.flag() {
 			// command and builtin have no flags with a value, nor has --.
 			afterFlag = b != "command" && b != "builtin" && w.text != "--"
+			if b == "xargs" || b == "gxargs" {
+				afterFlag = xargsTakesNext(w)
+			}
 			continue
 		}
 		if w.assignment(b) {
@@ -257,6 +260,37 @@ func takesReplaceValue(w word) bool {
 	}
 	at := strings.IndexAny(w.text, "IJ")
 	return at > 0 && at == len(w.text)-1
+}
+
+// xargsTakesNext reports whether the word after the xargs flag w may be its
+// value: not for flags without one, nor for a value attached (-P4, --max-procs=4).
+// What isn't known counts as taking one.
+func xargsTakesNext(w word) bool {
+	if !w.literal || !w.flag() {
+		return true
+	}
+	if strings.HasPrefix(w.text, "--") {
+		switch name, _, attached := strings.Cut(w.text, "="); {
+		case attached:
+			return false
+		case slices.Contains([]string{"--null", "--verbose", "--no-run-if-empty", "--interactive", "--exit", "--open-tty",
+			"--show-limits", "--help", "--version", "--replace"}, name):
+			return false
+		}
+		return true
+	}
+	for i := 1; i < len(w.text); i++ {
+		switch w.text[i] {
+		case '0', 'p', 'r', 't', 'x', 'o':
+		case 'i', 'e', 'l': // an optional value is attached
+			return false
+		case 'I', 'J', 'P', 'n', 'L', 's', 'a', 'd', 'E':
+			return i == len(w.text)-1 // else attached
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // replaces reports whether an xargs word is a complete replace flag.
@@ -611,32 +645,43 @@ func (c *call) splitString(args []word, replaced []string) {
 func (c *call) find(b string, p part) {
 	isFd := strings.HasPrefix(b, "fd")
 	flags := []string{"-exec", "-execdir", "-ok", "-okdir"}
-	if isFd {
-		flags = []string{"-x", "-X", "--exec", "--exec-batch"}
-	}
 	for i := p.start + 1; i < p.end; i++ {
 		if !c.s.spend(1) {
 			return
 		}
 		w := c.words[i]
 		first := i + 1 // where the command starts
+		bare := false  // the flag has no command attached
 		if isFd {
-			switch {
-			case fdCluster(w):
-			case strings.HasPrefix(w.src, "--exec=") || strings.HasPrefix(w.src, "--exec-batch="):
-				// The command's first word is attached to the flag: it
-				// takes the flag's place, and is checked as a name would be.
+			exec, n := fdExec(w.prefix)
+			if exec {
 				v := w
-				_, v.src, _ = strings.Cut(w.src, "=")
-				_, v.text, _ = strings.Cut(w.text, "=")
-				_, v.prefix, _ = strings.Cut(w.prefix, "=")
-				v.literal = w.literal && v.text != ""
-				c.words[i] = v
-				first = i
+				switch {
+				case w.plain && len(w.text) > n:
+					v.text, v.src, v.prefix = w.text[n:], w.text[n:], w.prefix[n:]
+				case !w.plain && len(w.src) > n && strings.HasPrefix(w.src, w.prefix[:n]):
+					// What is attached is not known.
+					v.text, v.src, v.prefix, v.literal = w.src[n:], w.src[n:], w.prefix[n:], false
+				case !w.plain && len(w.src) > n:
+					c.s.opaque("a command text that isn't literal")
+					return
+				case strings.HasSuffix(w.prefix[:n], "="):
+					// --exec= with nothing after it
+					v.text, v.src, v.prefix, v.literal = "", "", "", false
+				default:
+					bare = true
+				}
+				if !bare {
+					// The command's first word is attached to the flag: it
+					// takes the flag's place, and is checked as a name would be.
+					v.literal = v.literal && v.text != ""
+					c.words[i] = v
+					first = i
+				}
 			}
 		}
 		switch {
-		case first == i || slices.Contains(flags, w.text) && i+1 < p.end || isFd && fdCluster(w) && i+1 < p.end:
+		case first == i || bare && i+1 < p.end || !isFd && slices.Contains(flags, w.text) && i+1 < p.end:
 			end := first
 			if first == i {
 				end = i + 1
@@ -656,18 +701,41 @@ func (c *call) find(b string, p part) {
 	}
 }
 
-// fdCluster reports whether w is fd's short flags ending in x or X, like -Hx.
-func fdCluster(w word) bool {
-	t := w.text
-	if !w.literal || len(t) < 2 || t[0] != '-' || t[1] == '-' {
-		return false
+// fdExec reports whether the word with this prefix is an fd flag that runs a
+// command (-x, -X, --exec, --exec-batch, alone or last in a cluster like -Hx),
+// and how many bytes of the prefix are the flag, with an = after it. A short
+// flag that takes a value (-t, -e, ...) takes the rest of its cluster.
+func fdExec(prefix string) (exec bool, n int) {
+	if strings.HasPrefix(prefix, "--") {
+		for _, name := range []string{"--exec", "--exec-batch"} {
+			if prefix == name {
+				return true, len(name)
+			}
+			if strings.HasPrefix(prefix, name+"=") {
+				return true, len(name) + 1
+			}
+		}
+		return false, 0
 	}
-	for _, r := range t[1:] {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
-			return false
+	if len(prefix) < 2 || prefix[0] != '-' {
+		return false, 0
+	}
+	for i := 1; i < len(prefix); i++ {
+		switch ch := prefix[i]; {
+		case ch == 'x' || ch == 'X':
+			n = i + 1
+			if n < len(prefix) && prefix[n] == '=' {
+				n++
+			}
+			return true, n
+		case strings.IndexByte("dteEcjSo", ch) >= 0:
+			return false, 0 // the rest is its value
+		case ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9':
+		default:
+			return false, 0
 		}
 	}
-	return t[len(t)-1] == 'x' || t[len(t)-1] == 'X'
+	return false, 0
 }
 
 // deletes is what find -delete does, as rm.

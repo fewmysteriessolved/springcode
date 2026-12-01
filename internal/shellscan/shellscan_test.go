@@ -622,3 +622,68 @@ func TestFdExecForms(t *testing.T) {
 		t.Error("a command that is not literal stays opaque")
 	}
 }
+
+func innerOf(t *testing.T, command string) []string {
+	t.Helper()
+	var out []string
+	for _, cm := range analysed(t, command).Commands {
+		out = append(out, cm.Inner...)
+	}
+	return out
+}
+
+func contains(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+// Residual 5: flags of xargs after -I that take no further word, or have
+// their value attached, don't hide the command.
+func TestXargsFlagsAfterReplace(t *testing.T) {
+	for _, command := range []string{
+		`xargs -IX -P4 rm X`, `xargs -I X -0 -t -r -P4 -n1 rm X`, `xargs -I{} -0 rm {}`, `xargs -I% -P4 rm %`,
+		`xargs -IX -n1 rm X`, `xargs -I X -P4 rm X`, `xargs -P4 -IX rm X`, `xargs -IX -n 1 rm X`, `xargs -0tr -IX rm X`,
+		`xargs -IX --max-procs=4 rm X`, `xargs -IX --null rm X`,
+	} {
+		r := Scan(command)
+		if r.Opaque != "" {
+			t.Errorf("%q is opaque: %s", command, r.Opaque)
+			continue
+		}
+		found := false
+		for _, cm := range r.Commands {
+			found = found || hasInner(cm, "rm X") || hasInner(cm, "rm {}") || hasInner(cm, "rm %")
+		}
+		if !found {
+			t.Errorf("%q: %+v", command, r.Commands)
+		}
+	}
+	// A value in its own word is still a value.
+	if got := innerOf(t, `xargs -P 4 rm x`); !contains(got, "rm x") {
+		t.Errorf("-P 4: %v", got)
+	}
+}
+
+// Residual 5: fd's -t and -e take a value; -x and -X may have the command
+// attached.
+func TestFdFlagValues(t *testing.T) {
+	for _, command := range []string{`fd -tx foo`, `fd -ex foo`, `fd -e x foo`, `fd -Hex foo`, `fd -E x foo`} {
+		for _, in := range innerOf(t, command) {
+			if in == "foo" || in == "x" || in == "x foo" {
+				t.Errorf("%q: %q taken as a command (%v)", command, in, innerOf(t, command))
+			}
+		}
+	}
+	for _, command := range []string{`fd -xrm`, `fd -x=rm`, `fd '--exec=rm'`, `fd "--exec=rm"`, `fd -Hxrm`, `fd -Xrm`, `fd '--exec-batch=rm'`, `fd -x rm`, `fd -e x -x rm`} {
+		if got := innerOf(t, command); !contains(got, "rm") {
+			t.Errorf("%q: %v", command, got)
+		}
+	}
+	if Scan(`fd -x$x`).Opaque == "" || Scan(`fd --exec=$x`).Opaque == "" {
+		t.Error("a command that is not literal stays opaque")
+	}
+}
