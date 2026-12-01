@@ -122,7 +122,11 @@ var (
 	ErrNoSummary = errors.New("compact: the model did not write a summary")
 )
 
-// Request is one summary to write.
+// Request is one summary to write. The caller passes the conversation as the
+// agent sends it: System is the full system text (instructions included),
+// Tools are the ones of the turn, and ctx carries usage.WithKind(ctx,
+// "compact"), so that the request is counted. Split decides Messages; when
+// it says ok is false there is nothing to summarize and the caller stops.
 type Request struct {
 	Provider provider.Provider
 	Model    string
@@ -161,7 +165,19 @@ func Summarize(ctx context.Context, r Request) (summary string, requestTokens in
 	}
 	nudge := prompts.CompactNudge()
 	fixed := measure(r.System, r.Tools, nil) + estimate(prompt)
-	msgs, err := fit(r.Messages, fixed, r.Budget)
+	// The nudge request must fit too: room is kept for the nudge and for the
+	// reply it repeats. When even that cannot be had, the first request is
+	// made to fit alone and a failed answer ends in ErrNoSummary.
+	var msgs []provider.Message
+	if r.Budget > 0 {
+		reserve := msgCost(provider.Message{Role: provider.User, Content: nudge}) + replyReserve
+		msgs, err = fit(r.Messages, fixed, max(r.Budget-reserve, 1))
+		if err == ErrTooLarge {
+			msgs, err = fit(r.Messages, fixed, r.Budget)
+		}
+	} else {
+		msgs, err = fit(r.Messages, fixed, 0)
+	}
 	if err != nil {
 		return "", 0, err
 	}
@@ -180,10 +196,11 @@ func Summarize(ctx context.Context, r Request) (summary string, requestTokens in
 		return s, requestTokens, nil
 	}
 	// One nudge: the same request, the reply if there was one, and the ask.
-	again := append(append([]provider.Message(nil), base...), reply(r, base, text, nudge)...)
-	if again == nil {
+	extra := reply(r, base, text, nudge)
+	if extra == nil {
 		return "", requestTokens, ErrNoSummary
 	}
+	again := append(append([]provider.Message(nil), base...), extra...)
 	text, n, err = send(ctx, r, again)
 	requestTokens += n
 	if err != nil {
@@ -195,35 +212,27 @@ func Summarize(ctx context.Context, r Request) (summary string, requestTokens in
 	return "", requestTokens, ErrNoSummary
 }
 
-// reply is what follows base in the nudge request: the model's reply (cut,
-// or left out, when it does not fit the budget) and the nudge. It is nil
-// when not even the nudge fits.
+// replyReserve is the most tokens a reply cut to 2000 characters takes.
+const replyReserve = 2010
+
+// reply is what follows base in the nudge request: the model's reply, cut
+// to 2000 characters, and the nudge. It is nil when they do not fit the
+// budget.
 func reply(r Request, base []provider.Message, text, nudge string) []provider.Message {
-	n := provider.Message{Role: provider.User, Content: nudge}
-	used := measure("", r.Tools, base) // base holds the system message
-	room := func(extra int) bool { return r.Budget <= 0 || used+extra <= r.Budget }
-	nc := msgCost(n)
-	if strings.TrimSpace(text) == "" {
-		if room(nc) {
-			return []provider.Message{n}
-		}
+	out := []provider.Message{{Role: provider.User, Content: nudge}}
+	if strings.TrimSpace(text) != "" {
+		out = append([]provider.Message{{Role: provider.Assistant, Content: cutText(text)}}, out...)
+	}
+	if r.Budget > 0 && measure("", r.Tools, base)+groupCost(out) > r.Budget {
 		return nil
 	}
-	for _, t := range []string{text, cutText(text)} {
-		a := provider.Message{Role: provider.Assistant, Content: t}
-		if room(msgCost(a) + nc) {
-			return []provider.Message{a, n}
-		}
-	}
-	if room(nc) {
-		return []provider.Message{n}
-	}
-	return nil
+	return out
 }
 
 // send makes one request, sending it again while the failure may pass, and
-// returns the text of the answer and its tokens. Reasoning and tool calls
-// are not part of the answer.
+// returns the text of the answer and the tokens of every attempt, the failed
+// ones that reported usage or streamed text included. Reasoning and tool
+// calls are not part of the answer.
 func send(ctx context.Context, r Request, msgs []provider.Message) (string, int, error) {
 	req := provider.Request{Model: r.Model, Messages: msgs, Tools: r.Tools}
 	var bo provider.Backoff
@@ -231,20 +240,25 @@ func send(ctx context.Context, r Request, msgs []provider.Message) (string, int,
 	if jitter == nil {
 		jitter = rand.Float64
 	}
+	spent := 0
 	for {
 		text, tokens, err := once(ctx, r.Provider, req)
+		spent += tokens
 		if err == nil {
-			return text, tokens, nil
+			return text, spent, nil
 		}
 		if ctx.Err() != nil {
-			return "", 0, ctx.Err()
+			return "", spent, ctx.Err()
 		}
 		d, ok := bo.Next(err, time.Now(), jitter)
 		if !ok {
-			return "", 0, err
+			return "", spent, err
 		}
 		if err := r.sleep(ctx, d); err != nil {
-			return "", 0, ctx.Err()
+			if ctx.Err() != nil {
+				return "", spent, ctx.Err()
+			}
+			return "", spent, err
 		}
 	}
 }
@@ -263,21 +277,34 @@ func (r Request) sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// once sends req and reads the whole answer.
+// once sends req and reads the whole answer. The tokens are returned with an
+// error too: what the server reported, or an estimate when text came.
 func once(ctx context.Context, p provider.Provider, req provider.Request) (string, int, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	ch, err := p.Stream(ctx, req)
 	if err != nil {
 		return "", 0, err
 	}
 	var text strings.Builder
 	prompt, completion := 0, 0
+	failed := func(err error) (string, int, error) {
+		if prompt+completion == 0 && text.Len() == 0 {
+			return "", 0, err
+		}
+		return "", tokensOf(req, text.String(), prompt, completion), err
+	}
 	for {
 		select {
 		case <-ctx.Done():
-			return "", 0, ctx.Err()
+			return failed(ctx.Err())
 		case ev, ok := <-ch:
 			if !ok {
-				return text.String(), tokensOf(req, text.String(), prompt, completion), ctx.Err()
+				if ctx.Err() != nil {
+					return failed(ctx.Err())
+				}
+				return text.String(), tokensOf(req, text.String(), prompt, completion), nil
 			}
 			switch ev.Kind {
 			case provider.TextDelta:
@@ -286,7 +313,7 @@ func once(ctx context.Context, p provider.Provider, req provider.Request) (strin
 				prompt, completion = ev.PromptTokens, ev.CompletionTokens
 			case provider.Done:
 				if ev.Err != nil {
-					return "", 0, ev.Err
+					return failed(ev.Err)
 				}
 				return text.String(), tokensOf(req, text.String(), prompt, completion), nil
 			}
@@ -307,45 +334,70 @@ func tokensOf(req provider.Request, text string, prompt, completion int) int {
 	return measure(system, req.Tools, chat) + estimate(text)
 }
 
-var headingRe = regexp.MustCompile(`(?m)^## `)
-var objectiveRe = regexp.MustCompile(`(?m)^## Objective`)
+var (
+	objectiveRe = regexp.MustCompile(`(?m)^## Objective`)
+	thinkRe     = regexp.MustCompile(`(?is)<think>.*?</think>`)
+	openThinkRe = regexp.MustCompile(`(?i)<think>`)
+	tagRe       = regexp.MustCompile(`(?i)<(\s*/?\s*(?:summary|conversation-checkpoint)\b)`)
+)
 
 // accept returns the summary in text, cleaned up, when it has the template's
-// first heading on a line of its own.
+// first heading on a line of its own. The summary starts at the last such
+// line (an earlier one may be the template quoted); thinking blocks, an
+// unclosed one included, are not part of it; a wrapper tag or a fence alone
+// on the last line is dropped; every summary or checkpoint tag left in it is
+// escaped, so that it cannot end the checkpoint it is put in. Nothing else
+// is changed.
 func accept(text string) (string, bool) {
-	s := strings.TrimSpace(text)
-	if !objectiveRe.MatchString(s) {
+	s := thinkRe.ReplaceAllString(strings.TrimSpace(text), "")
+	if loc := openThinkRe.FindStringIndex(s); loc != nil {
+		cut := len(s)
+		for _, h := range objectiveRe.FindAllStringIndex(s, -1) {
+			if h[0] >= loc[1] {
+				cut = h[0]
+				break
+			}
+		}
+		s = s[:loc[0]] + s[cut:]
+	}
+	heads := objectiveRe.FindAllStringIndex(s, -1)
+	if len(heads) == 0 {
 		return "", false
 	}
-	// Whatever comes before the first heading (a preamble, an opening
-	// fence, an opening tag) is not part of the summary.
-	if loc := headingRe.FindStringIndex(s); loc != nil {
-		s = s[loc[0]:]
-	}
-	s = strings.TrimSpace(trimTail(s))
-	s = strings.NewReplacer("<template>", "", "</template>", "",
-		"</summary>", "&lt;/summary>", "</conversation-checkpoint>", "&lt;/conversation-checkpoint>").Replace(s)
-	return strings.TrimSpace(s), true
+	s = trimTail(s[heads[len(heads)-1][0]:])
+	return strings.TrimSpace(escapeTags(s)), true
 }
 
-// trimTail removes what closes the wrappers a reply may be in: a closing
-// fence, and the closing tags of the template, the summary and the checkpoint.
+// escapeTags turns the "<" of every summary or checkpoint tag, opening or
+// closing, in any case and with spaces or attributes, into "&lt;".
+func escapeTags(s string) string { return tagRe.ReplaceAllString(s, "&lt;$1") }
+
+// trimTail removes closing wrapper tags and an unbalanced closing fence
+// that stand alone on the last line.
 func trimTail(s string) string {
 	for {
-		t := strings.TrimSpace(s)
-		switch {
-		case strings.HasSuffix(t, "</summary>"):
-			t = strings.TrimSuffix(t, "</summary>")
-		case strings.HasSuffix(t, "</conversation-checkpoint>"):
-			t = strings.TrimSuffix(t, "</conversation-checkpoint>")
-		case strings.HasSuffix(t, "</template>"):
-			t = strings.TrimSuffix(t, "</template>")
-		case strings.HasSuffix(t, "```") && strings.Count(t, "```")%2 == 1:
-			// An opening fence was cut off with the preamble.
-			t = strings.TrimSuffix(t, "```")
-		default:
-			return t
+		s = strings.TrimSpace(s)
+		i := strings.LastIndex(s, "\n")
+		if i < 0 {
+			return s
 		}
-		s = t
+		last := strings.TrimSpace(s[i+1:])
+		switch {
+		case strings.EqualFold(last, "</summary>"), strings.EqualFold(last, "</conversation-checkpoint>"), strings.EqualFold(last, "</template>"):
+		case last == "```" && fenceLines(s)%2 == 1:
+		default:
+			return s
+		}
+		s = s[:i]
 	}
+}
+
+func fenceLines(s string) int {
+	n := 0
+	for _, l := range strings.Split(s, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(l), "```") {
+			n++
+		}
+	}
+	return n
 }

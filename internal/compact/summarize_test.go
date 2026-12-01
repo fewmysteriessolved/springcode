@@ -185,7 +185,15 @@ func TestAcceptedReply(t *testing.T) {
 		{"closing tag inside", "## Objective\n- do </summary> things\n- and </conversation-checkpoint> too",
 			"## Objective\n- do &lt;/summary> things\n- and &lt;/conversation-checkpoint> too"},
 		{"inner code fence is kept", "## Objective\n- x\n\n## Important Context\n```go\nfmt.Println()\n```", "## Objective\n- x\n\n## Important Context\n```go\nfmt.Println()\n```"},
-		{"heading not first", "## Requirements\n- a\n\n## Objective\n- b", "## Requirements\n- a\n\n## Objective\n- b"},
+		{"the last objective heading wins", "## Objective\n- the template\n\n## Objective\n- real", "## Objective\n- real"},
+		{"closed think block", "<think>plan\n## Objective\nfake</think>\n## Objective\n- real", "## Objective\n- real"},
+		{"unclosed think block", "<think>blah blah\n## Objective\n- real", "## Objective\n- real"},
+		{"template tags inside are kept", "## Objective\n- x\n\n```vue\n<template>\n  <div/>\n</template>\n```", "## Objective\n- x\n\n```vue\n<template>\n  <div/>\n</template>\n```"},
+		{"no tag is made by removing one", "## Objective\n- a </sum<template>mary> b", "## Objective\n- a </sum<template>mary> b"},
+		{"case, spaces, attributes", "## Objective\n- </SUMMARY> and < / Conversation-Checkpoint x=1> and <Summary id=2> and <conversation-checkpoint>",
+			"## Objective\n- &lt;/SUMMARY> and &lt; / Conversation-Checkpoint x=1> and &lt;Summary id=2> and &lt;conversation-checkpoint>"},
+		{"a closing tag not alone on its line is escaped, not trimmed", "## Objective\n- x </summary>", "## Objective\n- x &lt;/summary>"},
+		{"a fence in the middle of a line is kept", "## Objective\n- see ```x```", "## Objective\n- see ```x```"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -233,8 +241,10 @@ func TestSummarizeRetries(t *testing.T) {
 	if len(m.reqs) != 3 || len(slept) != 2 || slept[0] != 2*time.Second || slept[1] != 4*time.Second {
 		t.Errorf("requests %d, sleeps %v", len(m.reqs), slept)
 	}
-	if tok != 15 {
-		t.Errorf("tokens %d", tok)
+	// The answer's 15 and the failed attempt that streamed text without usage, estimated.
+	failed := measure("", nil, append(conv(), provider.Message{Role: provider.User, Content: prompts.Compact()})) + estimate("## Obj")
+	if tok != 15+failed {
+		t.Errorf("tokens %d, want %d", tok, 15+failed)
 	}
 	for i := 1; i < 3; i++ {
 		if !reflect.DeepEqual(m.reqs[i], m.reqs[0]) {
@@ -313,5 +323,70 @@ func TestSummarizeCancelMidStream(t *testing.T) {
 	_, _, err := Summarize(ctx, Request{Provider: hang{cancel}, Model: "m", Messages: conv()})
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("got %v", err)
+	}
+}
+
+func TestFailedAttemptWithUsageCounts(t *testing.T) {
+	retry := &provider.Error{Class: provider.Retryable, Msg: "HTTP 503", Status: 503}
+	failed := step{events: []provider.Event{{Kind: provider.Usage, PromptTokens: 7, CompletionTokens: 3}, {Kind: provider.Done, Err: retry}}}
+	m := &mock{steps: []step{failed, say(goodSummary, 10, 5)}}
+	_, tok, err := Summarize(context.Background(), Request{Provider: m, Model: "m", Messages: conv(), Sleep: noSleep})
+	if err != nil || tok != 25 {
+		t.Errorf("%d, %v", tok, err)
+	}
+	// An error that ends the request still reports what was spent.
+	fatal := &provider.Error{Class: provider.Fatal, Msg: "HTTP 400", Status: 400}
+	m = &mock{steps: []step{{events: []provider.Event{{Kind: provider.Usage, PromptTokens: 4, CompletionTokens: 1}, {Kind: provider.Done, Err: fatal}}}}}
+	if _, tok, err := Summarize(context.Background(), Request{Provider: m, Model: "m", Messages: conv()}); err != fatal || tok != 5 {
+		t.Errorf("%d, %v", tok, err)
+	}
+}
+
+func TestSleepErrorIsReturned(t *testing.T) {
+	retry := &provider.Error{Class: provider.Retryable, Msg: "HTTP 503", Status: 503}
+	boom := errors.New("sleep broke")
+	m := &mock{steps: []step{{err: retry}, say(goodSummary, 0, 0)}}
+	_, _, err := Summarize(context.Background(), Request{Provider: m, Model: "m", Messages: conv(),
+		Sleep: func(context.Context, time.Duration) error { return boom }})
+	if err != boom {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestNudgeAlwaysFits(t *testing.T) {
+	nudgeCost := estimate(prompts.CompactNudge())
+	base := measure("s", nil, append(conv(), provider.Message{Role: provider.User, Content: prompts.Compact()}))
+	huge := strings.Repeat("no template here ", 20000) // 320k characters
+	budget := base + nudgeCost + 2100
+	m := &mock{steps: []step{say(huge, 0, 0), say(goodSummary, 0, 0)}}
+	sum, _, err := Summarize(context.Background(), Request{Provider: m, Model: "m", System: "s", Messages: conv(), Budget: budget})
+	if err != nil || sum != goodSummary {
+		t.Fatalf("%q, %v", sum, err)
+	}
+	for i, req := range m.reqs {
+		if c := measure("", nil, req.Messages); c > budget {
+			t.Errorf("request %d has %d tokens, budget %d", i, c, budget)
+		}
+	}
+	b := m.reqs[1].Messages
+	if r := b[len(b)-2]; r.Role != provider.Assistant || !strings.Contains(r.Content, "characters cut") {
+		t.Errorf("the reply is repeated cut to 2000 characters: %.60q", r.Content)
+	}
+	if b[len(b)-1].Content != prompts.CompactNudge() {
+		t.Error("the nudge must be sent")
+	}
+}
+
+func TestNudgeWithoutRoom(t *testing.T) {
+	// The request just fits; there is no room for the reply and the nudge.
+	base := measure("", nil, append(conv(), provider.Message{Role: provider.User, Content: prompts.Compact()}))
+	for name, first := range map[string]step{"text": say("no template", 0, 0), "tool call": {events: []provider.Event{{Kind: provider.ToolCallDone, Call: call("x", "{}")}, {Kind: provider.Done}}}} {
+		t.Run(name, func(t *testing.T) {
+			m := &mock{steps: []step{first, say(goodSummary, 0, 0)}}
+			_, _, err := Summarize(context.Background(), Request{Provider: m, Model: "m", Messages: conv(), Budget: base})
+			if !errors.Is(err, ErrNoSummary) || len(m.reqs) != 1 {
+				t.Errorf("%v after %d requests: the first request must not be sent again without the nudge", err, len(m.reqs))
+			}
+		})
 	}
 }

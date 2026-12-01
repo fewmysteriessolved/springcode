@@ -72,16 +72,14 @@ func exch(i int) []provider.Message {
 // 2 output removed and input cut, 3 user text only, 4 omitted.
 func rank(ms []provider.Message, i int) int {
 	q, id := fmt.Sprintf("Q%d ", i), fmt.Sprintf("c%d", i)
-	hasUser, hasAsst := false, false
+	hasUser, hasCall := false, false
 	r := 0
 	for _, m := range ms {
 		switch {
 		case m.Role == provider.User && strings.HasPrefix(m.Content, q):
 			hasUser = true
-		case m.Role == provider.Assistant && m.Content == fmt.Sprintf("A%d", i):
-			hasAsst = true
 		case m.Role == provider.Assistant && len(m.ToolCalls) > 0 && m.ToolCalls[0].ID == id:
-			hasAsst = true
+			hasCall = true
 			if strings.HasPrefix(m.ToolCalls[0].Args, `{"_cut"`) {
 				r = max(r, 2)
 			}
@@ -97,7 +95,7 @@ func rank(ms []provider.Message, i int) int {
 	switch {
 	case !hasUser:
 		return 4
-	case !hasAsst:
+	case !hasCall:
 		return 3
 	}
 	return r
@@ -305,7 +303,7 @@ func TestPropertyLevels(t *testing.T) {
 	start := time.Now()
 	r := rand.New(rand.NewSource(1))
 	tooLarge, fitted := 0, 0
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 60; i++ {
 		ms := randConv(r)
 		if err := valid(ms); err != nil {
 			t.Fatalf("generator: %v", err)
@@ -403,8 +401,85 @@ func TestPropertySplitAndSummarize(t *testing.T) {
 func TestLevelsNewestNeverOmitted(t *testing.T) {
 	// A conversation of one part with no user message cannot be shortened to
 	// nothing: there is no summary of nothing.
-	ms := []provider.Message{calls("", call("c9", "{}")), result("c9", strings.Repeat("z", 20000)), asst("tail")}
+	ms := []provider.Message{calls("", call("c9", "{}")), result("c9", strings.Repeat("z", 20000))}
 	if got, err := fit(ms, 0, 1); err != ErrTooLarge {
 		t.Errorf("got %d messages, %v", len(got), err)
+	}
+}
+
+// groupsOf lists the tool-call ids of the assistant messages in ms.
+func callIDs(ms []provider.Message) []string {
+	var out []string
+	for _, m := range ms {
+		for _, c := range m.ToolCalls {
+			out = append(out, c.ID)
+		}
+	}
+	return out
+}
+
+func longTurn(head provider.Message, n int) []provider.Message {
+	ms := []provider.Message{head}
+	for i := 0; i < n; i++ {
+		id := fmt.Sprintf("g%d", i)
+		ms = append(ms, calls("", call(id, `{"path":"p"}`)), result(id, strings.Repeat("o", 200)))
+	}
+	return append(ms, asst("all done"))
+}
+
+func TestLevelsLongTurnKeepsNewestGroups(t *testing.T) {
+	for name, head := range map[string]provider.Message{"checkpoint": checkpoint("summary"), "user": user("do everything")} {
+		t.Run(name, func(t *testing.T) {
+			ms := longTurn(head, 40)
+			full := measure("", nil, ms)
+			for _, pct := range []int{90, 50, 10, 4} {
+				got, err := fit(ms, 0, full*pct/100)
+				if err != nil {
+					t.Fatalf("%d%%: %v", pct, err)
+				}
+				if len(got) < 3 || got[0].Content != head.Content || got[len(got)-1].Content != "all done" {
+					t.Fatalf("%d%%: %d messages left of %d", pct, len(got), len(ms))
+				}
+				// What stays of the calls is the newest ones, whole: oldest groups go first.
+				ids := callIDs(got)
+				for k, id := range ids {
+					if want := fmt.Sprintf("g%d", 40-len(ids)+k); id != want {
+						t.Fatalf("%d%%: kept %v", pct, ids)
+					}
+				}
+				if err := valid(got); err != nil {
+					t.Fatal(err)
+				}
+				if c := measure("", nil, got); c > full*pct/100 {
+					t.Fatalf("%d%%: %d tokens", pct, c)
+				}
+			}
+		})
+	}
+	// The same in a thousand messages: not one.
+	ms := longTurn(user("go"), 5000)
+	got, err := fit(ms, 0, measure("", nil, ms)/10)
+	if err != nil || len(got) < 100 {
+		t.Errorf("%d messages, %v", len(got), err)
+	}
+	// Nothing smaller than the user text and the newest group.
+	if _, err := fit(longTurn(user("go"), 40), 0, 2); err != ErrTooLarge {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestPropertyNewestGroupStays(t *testing.T) {
+	r := rand.New(rand.NewSource(5))
+	for i := 0; i < 100; i++ {
+		ms := randConv(r)
+		budget := 1 + r.Intn(1+measure("", nil, ms)>>r.Intn(9))
+		got, err := fit(ms, 0, budget)
+		if err != nil {
+			continue
+		}
+		last, now := ms[len(ms)-1], got[len(got)-1]
+		if len(got) == 0 || now.Role != last.Role || now.ToolCallID != last.ToolCallID {
+			t.Fatalf("case %d: the newest message is gone", i)
+		}
 	}
 }

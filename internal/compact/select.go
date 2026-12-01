@@ -230,7 +230,9 @@ func exchanges(msgs []provider.Message) []*exchange {
 //
 //  1. tool outputs cut to 1000 + 1000 characters
 //  2. outputs removed, tool inputs cut
-//  3. the user text only (cut to 2000)
+//  3. the groups of a call and its results, oldest first, one at a time;
+//     with all of them gone, the user text only (cut to 2000). The newest
+//     exchange keeps its newest group
 //  4. omitted, except the newest exchange
 //  5. the checkpoint cut like user text
 //
@@ -246,15 +248,28 @@ func fit(msgs []provider.Message, fixed, budget int) ([]provider.Message, error)
 		return msgs, nil
 	}
 	last := len(ex) - 1
-	levels := []func(i int, e *exchange){
-		func(_ int, e *exchange) { // 1
+	// step books a change of size delta and says whether the request fits.
+	step := func(delta int) bool {
+		total += delta
+		return total <= budget
+	}
+	whole := func(f func(i int, e *exchange)) func(int, *exchange) bool {
+		return func(i int, e *exchange) bool {
+			before := e.cost
+			f(i, e)
+			e.recost()
+			return step(e.cost - before)
+		}
+	}
+	levels := []func(i int, e *exchange) bool{
+		whole(func(_ int, e *exchange) { // 1
 			e.msgs = edit(e.msgs, func(m *provider.Message) {
 				if m.Role == provider.ToolRole {
 					m.Content = cutText(m.Content)
 				}
 			})
-		},
-		func(_ int, e *exchange) { // 2
+		}),
+		whole(func(_ int, e *exchange) { // 2
 			e.msgs = edit(e.msgs, func(m *provider.Message) {
 				if m.Role == provider.ToolRole && len(m.Content) > len(removedMsg) {
 					m.Content = removedMsg
@@ -266,44 +281,82 @@ func fit(msgs []provider.Message, fixed, budget int) ([]provider.Message, error)
 					}
 				}
 			})
-		},
-		func(i int, e *exchange) { // 3
-			switch {
-			case e.hasCheckpoint():
-				e.msgs = e.msgs[:1]
-			case e.hasUser():
-				u := e.msgs[0]
-				u.Content = cutText(u.Content)
-				e.msgs = []provider.Message{u}
-			case i != last:
-				e.msgs = nil
+		}),
+		func(i int, e *exchange) bool { // 3: group by group
+			head, groups := e.split()
+			drop := len(groups)
+			if i == last && drop > 0 {
+				drop-- // the newest group of the newest exchange stays
 			}
+			for k := 0; k < drop; k++ {
+				gone := groupCost(groups[k])
+				groups[k] = nil
+				if step(-gone) {
+					e.msgs = join(head, groups)
+					e.recost()
+					return true
+				}
+			}
+			e.msgs = join(head, groups)
+			e.recost()
+			if len(head) == 1 && !e.hasCheckpoint() {
+				return whole(func(_ int, e *exchange) { e.msgs[0].Content = cutText(e.msgs[0].Content) })(i, e)
+			}
+			return false
 		},
-		func(i int, e *exchange) { // 4
+		whole(func(i int, e *exchange) { // 4
 			if i != last && !e.hasCheckpoint() {
 				e.msgs = nil
 			}
-		},
-		func(_ int, e *exchange) { // 5
+		}),
+		whole(func(_ int, e *exchange) { // 5
 			if e.hasCheckpoint() {
-				c := e.msgs[0]
-				c.Content = cutText(c.Content)
-				e.msgs = append([]provider.Message{c}, e.msgs[1:]...)
+				e.msgs = append([]provider.Message{{Role: provider.User, Content: cutText(e.msgs[0].Content)}}, e.msgs[1:]...)
 			}
-		},
+		}),
 	}
 	for _, level := range levels {
 		for i, e := range ex {
-			before := e.cost
-			level(i, e)
-			e.recost()
-			total += e.cost - before
-			if total <= budget {
+			if level(i, e) {
 				return flatten(ex), nil
 			}
 		}
 	}
 	return nil, ErrTooLarge
+}
+
+// split parts an exchange into its first message, when it is a user or
+// checkpoint message, and the groups after it: an assistant message with
+// the results of its calls, or one without calls.
+func (e *exchange) split() (head []provider.Message, groups [][]provider.Message) {
+	rest := e.msgs
+	if e.hasUser() {
+		head, rest = rest[:1:1], rest[1:]
+	}
+	for _, m := range rest {
+		if m.Role == provider.ToolRole && len(groups) > 0 {
+			groups[len(groups)-1] = append(groups[len(groups)-1], m)
+			continue
+		}
+		groups = append(groups, []provider.Message{m})
+	}
+	return head, groups
+}
+
+func groupCost(g []provider.Message) int {
+	n := 0
+	for _, m := range g {
+		n += msgCost(m)
+	}
+	return n
+}
+
+func join(head []provider.Message, groups [][]provider.Message) []provider.Message {
+	out := append([]provider.Message(nil), head...)
+	for _, g := range groups {
+		out = append(out, g...)
+	}
+	return out
 }
 
 // edit applies f to a copy of each message.
