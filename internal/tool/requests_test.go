@@ -388,3 +388,18 @@ func TestSavedPrefixAndSideEffects(t *testing.T) {
 		}
 	}
 }
+
+// I5: xargs -I{} rm {} is checked as rm.
+func TestXargsReplaceHitsRmDeny(t *testing.T) {
+	c, _ := inProject(t)
+	rules := permission.NewRules(nil, permission.Set{Global: []permission.Rule{{Action: "shell", Resource: "rm *", Effect: permission.Deny}}}, nil)
+	for _, cmd := range []string{"xargs -I{} rm {}", "xargs -I {} rm {}", "xargs -n 1 -I % rm %", "fd -Hx rm x", "fd --exec=rm x"} {
+		reqs, err := requestsErr(c, "shell", map[string]any{"command": cmd})
+		if err != nil {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+		if d := rules.Decide(reqs...); d.Effect != permission.Deny {
+			t.Errorf("%s: %s %+v", cmd, d.Effect, reqs)
+		}
+	}
+}

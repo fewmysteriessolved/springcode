@@ -569,3 +569,56 @@ func TestWrites(t *testing.T) {
 		}
 	}
 }
+
+func hasInner(c Command, want string) bool {
+	for _, in := range c.Inner {
+		if in == want {
+			return true
+		}
+	}
+	return false
+}
+
+// I5: xargs -I and its relatives give the command that follows.
+func TestXargsReplaceFlags(t *testing.T) {
+	for command, want := range map[string]string{
+		`xargs -I{} rm {}`:             "rm {}",
+		`xargs -I {} rm {}`:            "rm {}",
+		`xargs -n 1 -I % rm %`:         "rm %",
+		`xargs -J % rm %`:              "rm %",
+		`xargs --replace=X rm X`:       "rm X",
+		`xargs --replace rm {}`:        "rm {}",
+		`find . | xargs -0 -I{} rm {}`: "rm {}",
+		`xargs -L1 -I% rm %`:           "rm %",
+	} {
+		c := analysed(t, command).Commands
+		found := false
+		for _, cm := range c {
+			found = found || hasInner(cm, want)
+		}
+		if !found {
+			t.Errorf("%q: no %q in %v", command, want, c)
+		}
+	}
+	for _, command := range []string{`xargs -I{} {} x`, `xargs -I {} {} x`, `xargs -I % % x`} {
+		if Scan(command).Opaque == "" {
+			t.Errorf("%q should stay opaque", command)
+		}
+	}
+}
+
+// M8: fd's -x and -X in a cluster and with an attached command.
+func TestFdExecForms(t *testing.T) {
+	for _, command := range []string{`fd -Hx rm`, `fd -HX rm`, `fd --exec=rm`, `fd --exec-batch=rm`, `fd --exec rm`, `fd -x rm`, `fdfind -HIx rm {}`} {
+		found := false
+		for _, cm := range analysed(t, command).Commands {
+			found = found || hasInner(cm, "rm") || hasInner(cm, "rm {}")
+		}
+		if !found {
+			t.Errorf("%q: %v", command, analysed(t, command).Commands)
+		}
+	}
+	if Scan(`fd --exec=$x`).Opaque == "" {
+		t.Error("a command that is not literal stays opaque")
+	}
+}

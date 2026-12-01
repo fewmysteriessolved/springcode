@@ -196,11 +196,26 @@ func (c *call) part(p part) {
 // reports whether one surely starts the command.
 func (c *call) candidates(b string, p part, extra int) bool {
 	afterFlag := false
+	skip := false        // the word is the value of xargs -I or -J
 	sure, unsure := 0, 0 // words so far that are, or may be, before the command
 	for i := p.start + 1; i < p.end; i++ {
 		w := c.words[i]
 		if !c.s.spend(1) {
 			return false
+		}
+		if skip {
+			skip, afterFlag = false, false
+			continue
+		}
+		if b == "xargs" || b == "gxargs" {
+			if takesReplaceValue(w) {
+				skip = true
+				continue
+			}
+			if replaces(w) {
+				afterFlag = false // -I{}, -i and --replace take no word after them
+				continue
+			}
 		}
 		if w.flag() {
 			// command and builtin have no flags with a value, nor has --.
@@ -231,6 +246,28 @@ func (c *call) candidates(b string, p part, extra int) bool {
 		afterFlag = false
 	}
 	return false
+}
+
+// takesReplaceValue reports whether an xargs word is -I or -J (alone, or
+// last in a group like -0I) so that the next word is its value. With the
+// value attached (-I{}) or for --replace, the word is complete.
+func takesReplaceValue(w word) bool {
+	if !w.literal || !w.flag() || strings.HasPrefix(w.text, "--") {
+		return false
+	}
+	at := strings.IndexAny(w.text, "IJ")
+	return at > 0 && at == len(w.text)-1
+}
+
+// replaces reports whether an xargs word is a complete replace flag.
+func replaces(w word) bool {
+	if !w.literal || !w.flag() {
+		return false
+	}
+	if strings.HasPrefix(w.text, "--") {
+		return strings.HasPrefix(w.text, "--replace")
+	}
+	return strings.IndexAny(w.text, "IJi") > 0
 }
 
 // options is how many of a wrapper's arguments may belong to itself.
@@ -572,30 +609,65 @@ func (c *call) splitString(args []word, replaced []string) {
 
 // find handles the commands find and fd run on what they find.
 func (c *call) find(b string, p part) {
+	isFd := strings.HasPrefix(b, "fd")
 	flags := []string{"-exec", "-execdir", "-ok", "-okdir"}
-	if strings.HasPrefix(b, "fd") {
+	if isFd {
 		flags = []string{"-x", "-X", "--exec", "--exec-batch"}
 	}
 	for i := p.start + 1; i < p.end; i++ {
 		if !c.s.spend(1) {
 			return
 		}
-		switch w := c.words[i]; {
-		case slices.Contains(flags, w.text) && i+1 < p.end:
-			end := i + 1
+		w := c.words[i]
+		first := i + 1 // where the command starts
+		if isFd {
+			switch {
+			case fdCluster(w):
+			case strings.HasPrefix(w.src, "--exec=") || strings.HasPrefix(w.src, "--exec-batch="):
+				// The command's first word is attached to the flag: it
+				// takes the flag's place, and is checked as a name would be.
+				v := w
+				_, v.src, _ = strings.Cut(w.src, "=")
+				_, v.text, _ = strings.Cut(w.text, "=")
+				_, v.prefix, _ = strings.Cut(w.prefix, "=")
+				v.literal = w.literal && v.text != ""
+				c.words[i] = v
+				first = i
+			}
+		}
+		switch {
+		case first == i || slices.Contains(flags, w.text) && i+1 < p.end || isFd && fdCluster(w) && i+1 < p.end:
+			end := first
+			if first == i {
+				end = i + 1
+			}
 			for end < p.end && c.words[end].text != ";" && (c.words[end].text != "+" || c.words[end-1].text != "{}") {
 				end++
 			}
-			if end == i+1 {
+			if end == first {
 				continue
 			}
-			c.spelling(i+1, end)
-			next := part{start: i + 1, end: end, appends: p.appends, replaced: append(slices.Clip(p.replaced), "{}")}
+			c.spelling(first, end)
+			next := part{start: first, end: end, appends: p.appends, replaced: append(slices.Clip(p.replaced), "{}")}
 			c.queue(next)
-		case w.text == "-delete" && !strings.HasPrefix(b, "fd"):
+		case w.text == "-delete" && !isFd:
 			c.add(c.deletes(p))
 		}
 	}
+}
+
+// fdCluster reports whether w is fd's short flags ending in x or X, like -Hx.
+func fdCluster(w word) bool {
+	t := w.text
+	if !w.literal || len(t) < 2 || t[0] != '-' || t[1] == '-' {
+		return false
+	}
+	for _, r := range t[1:] {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return false
+		}
+	}
+	return t[len(t)-1] == 'x' || t[len(t)-1] == 'X'
 }
 
 // deletes is what find -delete does, as rm.
