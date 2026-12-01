@@ -81,7 +81,7 @@ func LoadSpring(path string) (Spring, error) {
 		}
 	}
 	s := springFrom(docs)
-	s.Approval, err = loadApproval(docs)
+	s.Approval, _, err = loadApproval(docs)
 	return s, err
 }
 
@@ -129,9 +129,11 @@ func LoadAll(opts LoadOptions) (*Config, Spring, error) {
 		return nil, defaultSpring(), err
 	}
 	spring := springFrom(docs)
-	if spring.Approval, err = loadApproval(docs); err != nil {
+	var more []string
+	if spring.Approval, more, err = loadApproval(docs); err != nil {
 		return nil, spring, err
 	}
+	cfg.Notes = append(cfg.Notes, more...)
 	spring.ConfigSource = src
 	return cfg, spring, nil
 }
@@ -175,9 +177,12 @@ func configSource(opts LoadOptions) (string, error) {
 }
 
 // loadApproval reads the approval mode of the springcode files of docs, the
-// last one winning. Any other value than a mode is an error, also where a
-// later one replaces it. opencode files have no such key.
-func loadApproval(docs []*doc) (string, error) {
+// last one winning, except that a project file can only tighten: its "auto"
+// does not replace a "manual" (a note says so). Any other value than a mode is
+// an error, also where a later one replaces it. opencode files have no such
+// key.
+func loadApproval(docs []*doc) (string, []string, error) {
+	var notes []string
 	mode := ApprovalAuto
 	for _, d := range docs {
 		if !d.spring {
@@ -185,7 +190,7 @@ func loadApproval(docs []*doc) (string, error) {
 		}
 		v, err := hujson.Parse(d.data)
 		if err != nil {
-			return mode, syntaxError(d.path, err)
+			return mode, notes, syntaxError(d.path, err)
 		}
 		top, ok := v.Value.(*hujson.Object)
 		if !ok {
@@ -200,15 +205,19 @@ func loadApproval(docs []*doc) (string, error) {
 			s, _ := stringOf(&m.Value)
 			e := expand(d.path, s)
 			if msg := e.problem(); msg != "" {
-				return mode, &permission.RuleError{File: d.path, Line: line, Key: "approval", Msg: msg}
+				return mode, notes, &permission.RuleError{File: d.path, Line: line, Key: "approval", Msg: msg}
 			}
 			if e.text != ApprovalAuto && e.text != ApprovalManual {
-				return mode, &SyntaxError{File: d.path, Line: line, Msg: "approval must be auto or manual"}
+				return mode, notes, &SyntaxError{File: d.path, Line: line, Msg: "approval must be auto or manual"}
+			}
+			if !d.global && mode == ApprovalManual && e.text == ApprovalAuto {
+				notes = append(notes, cleanText(fmt.Sprintf("%s: approval %q ignored; a project file can only set %q", d.path, e.text, ApprovalManual)))
+				continue
 			}
 			mode = e.text
 		}
 	}
-	return mode, nil
+	return mode, notes, nil
 }
 
 // topLevelString finds a top-level key in standardized JSON and returns its

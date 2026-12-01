@@ -179,13 +179,17 @@ func uniq(notes []string) []string {
 
 // note adds a note about d. Text from the file can't change the terminal.
 func (d *doc) note(format string, args ...any) {
-	s := d.path + ": " + fmt.Sprintf(format, args...)
-	d.notes = append(d.notes, strings.Map(func(r rune) rune {
+	d.notes = append(d.notes, cleanText(d.path+": "+fmt.Sprintf(format, args...)))
+}
+
+// cleanText is s with its control characters replaced.
+func cleanText(s string) string {
+	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return '?'
 		}
 		return r
-	}, s))
+	}, s)
 }
 
 // A path in {file:path} may have {env:NAME} in it.
