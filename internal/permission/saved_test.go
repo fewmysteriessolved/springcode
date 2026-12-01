@@ -1,12 +1,14 @@
 package permission
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -102,7 +104,12 @@ func TestSavedTwoProcesses(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for n := range 10 {
-				if err := s.Add(shellAllow(fmt.Sprintf("c%d-%d *", i, n))); err != nil {
+				add := func() error { return s.Add(shellAllow(fmt.Sprintf("c%d-%d *", i, n))) }
+				err := add()
+				for try := 0; errors.Is(err, syscall.EWOULDBLOCK) && try < 20; try++ {
+					err = add() // the others held the lock for too long
+				}
+				if err != nil {
 					t.Error(err)
 				}
 				s.Rules()
@@ -246,21 +253,34 @@ func TestSavedNoDataDir(t *testing.T) {
 	wantSaved(t, s)
 }
 
+// Add and Remove run on the UI goroutine: they give up on a held lock soon.
 func TestSavedLockHeld(t *testing.T) {
-	old := lockWait
-	lockWait = 30 * time.Millisecond
-	t.Cleanup(func() { lockWait = old })
+	old := openWait
+	openWait = 30 * time.Millisecond
+	t.Cleanup(func() { openWait = old })
 	data := t.TempDir()
 	s := openSaved(t, data, "/p")
 	if err := s.Add(shellAllow("ls *")); err != nil {
 		t.Fatal(err)
 	}
-	unlock, err := s.lock()
+	unlock, err := openSaved(t, data, "/p").lock(openWait)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Add(shellAllow("cat *")) == nil {
-		t.Error("saved without the lock")
+	for name, change := range map[string]func() error{
+		"add":    func() error { return s.Add(shellAllow("cat *")) },
+		"remove": func() error { return s.Remove(shellAllow("ls *")[0]) },
+	} {
+		start := time.Now()
+		err := change()
+		took := time.Since(start)
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Errorf("%s: err %v", name, err)
+		}
+		// The wait is 250 ms; the rest is for a slow machine.
+		if took < 200*time.Millisecond || took > time.Second {
+			t.Errorf("%s took %v", name, took)
+		}
 	}
 	wantSaved(t, s, "ls *")
 	other, err := OpenSaved(data, "/p")
@@ -272,6 +292,7 @@ func TestSavedLockHeld(t *testing.T) {
 	if err := s.Add(shellAllow("cat *")); err != nil {
 		t.Fatal(err)
 	}
+	wantSaved(t, s, "ls *", "cat *")
 }
 
 func TestCanAlways(t *testing.T) {

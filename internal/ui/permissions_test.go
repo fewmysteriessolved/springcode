@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -201,6 +203,32 @@ func TestAlwaysSaveFails(t *testing.T) {
 	}
 	if n := lastNote(a); !strings.Contains(n, "allowed once") || !strings.Contains(n, "permission denied") {
 		t.Errorf("note %q", n)
+	}
+	if decide(ag.Rules, "shell", "ls") != "ask" || decide(ag.Rules, "external_directory", "/etc/*") != "ask" {
+		t.Error("granted")
+	}
+}
+
+// Another process that holds the lock doesn't hold up the UI.
+func TestAlwaysLockHeld(t *testing.T) {
+	a, ag, data := savedApp(t)
+	locks, _ := filepath.Glob(filepath.Join(data, "permissions", "*.lock"))
+	f, err := os.OpenFile(locks[0], os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	reply := ask(a, externalAsk, shellAsk([]string{"ls *"}, "ls"))
+	start := time.Now()
+	press(a, "a")
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("took %v", took)
+	}
+	if !<-reply || !strings.Contains(lastNote(a), "not saved, allowed once") {
+		t.Errorf("note %q", lastNote(a))
 	}
 	if decide(ag.Rules, "shell", "ls") != "ask" || decide(ag.Rules, "external_directory", "/etc/*") != "ask" {
 		t.Error("granted")

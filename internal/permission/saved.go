@@ -28,8 +28,13 @@ type Saved struct {
 	rules []Rule // the file's, as last read or written
 }
 
-// lockWait is how long another process may keep the file locked.
-var lockWait = 2 * time.Second
+// openWait is how long opening waits for another process's lock.
+var openWait = 2 * time.Second
+
+// changeWait is the same for a change, which runs on the UI goroutine.
+const changeWait = 250 * time.Millisecond
+
+const lockPause = 5 * time.Millisecond
 
 // OpenSaved reads the answers of the project at root. With an error there may
 // be fewer than the file has, or none, but the Saved is never nil: later
@@ -37,7 +42,7 @@ var lockWait = 2 * time.Second
 func OpenSaved(dataDir, root string) (*Saved, error) {
 	sum := sha1.Sum([]byte(root))
 	s := &Saved{path: filepath.Join(dataDir, "permissions", hex.EncodeToString(sum[:])[:12]+".json")}
-	unlock, err := s.lock()
+	unlock, err := s.lock(openWait)
 	if err != nil {
 		return s, fmt.Errorf("saved always answers are not available: %w", err)
 	}
@@ -149,8 +154,9 @@ func (s *Saved) set(entries []entry) {
 	s.mu.Unlock()
 }
 
-// lock keeps other processes, and other Saved, from changing the file.
-func (s *Saved) lock() (unlock func(), err error) {
+// lock keeps other processes, and other Saved, from changing the file. It
+// waits for at most wait.
+func (s *Saved) lock(wait time.Duration) (unlock func(), err error) {
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 		return nil, err
 	}
@@ -158,12 +164,12 @@ func (s *Saved) lock() (unlock func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	for end := time.Now().Add(lockWait); ; time.Sleep(5 * time.Millisecond) {
+	for end := time.Now().Add(wait); ; time.Sleep(lockPause) {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
 			return func() { f.Close() }, nil
 		}
-		if err != syscall.EWOULDBLOCK && err != syscall.EINTR || time.Now().After(end) {
+		if err != syscall.EWOULDBLOCK && err != syscall.EINTR || time.Until(end) < lockPause {
 			f.Close()
 			return nil, &fs.PathError{Op: "lock", Path: f.Name(), Err: err}
 		}
@@ -200,7 +206,7 @@ func (s *Saved) read() ([]entry, error) {
 
 // change edits the file as it is now and writes it in one step.
 func (s *Saved) change(edit func([]entry) ([]entry, error)) error {
-	unlock, err := s.lock()
+	unlock, err := s.lock(changeWait)
 	if err != nil {
 		return err
 	}
