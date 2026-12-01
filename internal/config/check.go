@@ -373,7 +373,8 @@ func notAn(want string, v any) string {
 
 // checkCost leaves model's "cost" as one object of valid prices: a list
 // means its first entry without a "tier"; a price that is not a number of
-// at least 0 is dropped with a note, and so is a cost without any.
+// at least 0 is dropped with a note; a cost without an input and an
+// output price is dropped.
 func (d *doc) checkCost(model map[string]any, path ...string) {
 	v, ok := model["cost"]
 	if !ok || v == nil {
@@ -421,7 +422,7 @@ func (d *doc) checkCost(model map[string]any, path ...string) {
 	}
 	_, hasIn := clean["input"]
 	_, hasOut := clean["output"]
-	if !hasIn && !hasOut {
+	if !hasIn || !hasOut { // a price list without one of them prices nothing
 		delete(model, "cost")
 		return
 	}

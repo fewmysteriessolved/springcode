@@ -287,7 +287,7 @@ func TestStatsDoesNotBlock(t *testing.T) {
 	if cmd == nil || !a.stv.loading {
 		t.Fatal("no read command")
 	}
-	for _, k := range []tea.KeyType{tea.KeyLeft, tea.KeyRight, tea.KeyDown, tea.KeyUp} {
+	for _, k := range []tea.KeyType{tea.KeyLeft, tea.KeyRight, tea.KeyDown, tea.KeyUp} { // (the screen is still open here)
 		if pressKey(a, k) == nil && (k == tea.KeyLeft || k == tea.KeyRight) {
 			t.Errorf("%v: no read command", k)
 		}
@@ -295,10 +295,17 @@ func TestStatsDoesNotBlock(t *testing.T) {
 	if !a.running {
 		t.Error("the turn stopped")
 	}
+
 	if v := plain(a.View()); !strings.Contains(v, "reading usage…") {
 		t.Errorf("view:\n%s", v)
 	}
 	a.Update(agentMsg{ev: agent.TextEvent{Text: "hi"}}) // events still arrive
+	cancelled := false
+	a.cancel = func() { cancelled = true }
+	pressKey(a, tea.KeyEsc)
+	if a.stv != nil || !a.running || cancelled || a.cancelled {
+		t.Errorf("esc: screen %v running %v cancelled %v", a.stv != nil, a.running, cancelled)
+	}
 }
 
 func TestStatsKeys(t *testing.T) {
@@ -563,4 +570,126 @@ func TestStatsBlockDigits(t *testing.T) {
 			t.Errorf("%dx%d: %q", sz[0], sz[1], l)
 		}
 	}
+}
+
+func TestStatsReopenIgnoresOldResult(t *testing.T) {
+	a := statsApp(t, statsEntries(), nil, 100, 30)
+	old := pressKey(a, tea.KeyLeft) // month, in flight
+	pressKey(a, tea.KeyEsc)
+	a.finishStats(a.openStats()) // a new screen, year
+	cmd := pressKey(a, tea.KeyRight)
+	a.finishStats(cmd)
+	a.finishStats(old) // the closed screen's result arrives last
+	if a.stv.period != usage.All {
+		t.Fatalf("period %d", a.stv.period)
+	}
+	if want := usage.Summarize(statsEntries(), usage.All, statsNow).From; !a.stv.st.From.Equal(want) {
+		t.Errorf("all time shows the numbers from %v, want %v", a.stv.st.From, want)
+	}
+	// And the other order: the old one arrives while the new read is in flight.
+	m := New(Deps{Usage: writeUsage(t, statsEntries())})
+	b := m.(*app)
+	b.now = func() time.Time { return statsNow }
+	old = b.openStats()
+	pressKey(b, tea.KeyEsc)
+	b.openStats()
+	b.finishStats(old)
+	if !b.stv.loading {
+		t.Error("an old result ended the new screen's read")
+	}
+}
+
+func TestStatsNotOverPermission(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	a := m.(*app)
+	a.openPermission(agent.PermissionEvent{Action: "shell", Resource: "ls", Reply: make(chan bool, 1)})
+	if cmd := a.openStats(); cmd != nil || a.stv != nil {
+		t.Fatalf("opened over a prompt: cmd %v screen %v", cmd != nil, a.stv != nil)
+	}
+	last := a.chat.items[len(a.chat.items)-1]
+	if last.kind != itemNote || !strings.Contains(last.text, "answer the prompt first") {
+		t.Errorf("no note: %+v", last)
+	}
+	// A prompt that waits in the queue counts too.
+	m, _ = newDialogApp(t, nil)
+	a = m.(*app)
+	a.permQ = append(a.permQ, &permDialog{ev: agent.PermissionEvent{Action: "shell", Resource: "ls", Reply: make(chan bool, 1)}})
+	if cmd := a.openStats(); cmd != nil || a.stv != nil {
+		t.Error("opened with a prompt waiting")
+	}
+}
+
+func TestStatsRIgnoredWhileReading(t *testing.T) {
+	a := statsApp(t, statsEntries(), nil, 100, 30)
+	cmd := pressKey(a, tea.KeyLeft)
+	seq := a.stv.seq
+	if got := a.stepKey("r"); got != nil || a.stv.seq != seq {
+		t.Errorf("r while reading started another read")
+	}
+	a.finishStats(cmd)
+	if got := a.stepKey("r"); got == nil {
+		t.Error("r after the read did nothing")
+	}
+}
+
+func TestStatsLongNamesStayApart(t *testing.T) {
+	now := statsNow.Add(-time.Hour)
+	var es []usage.Entry
+	for i, n := range []string{"opus-4.5", "sonnet-4.5", "haiku-4.5"} {
+		es = append(es, usage.Entry{Time: now, Model: "openrouter/anthropic/claude-" + n, Kind: "main", Input: 1000 * (3 - i), Output: 10})
+	}
+	for w := 24; w <= 140; w++ {
+		a := statsApp(t, es, nil, w, 40)
+		var rows []string
+		for _, l := range strings.Split(plain(a.View()), "\n") {
+			if strings.Contains(l, "openr") {
+				rows = append(rows, l)
+			}
+		}
+		if len(rows) != 3 || rows[0] == rows[1] || rows[1] == rows[2] || rows[0] == rows[2] {
+			t.Fatalf("width %d: rows %q", w, rows)
+		}
+		cut := false
+		for _, r := range rows {
+			cut = cut || strings.Contains(r, "…")
+			if strings.Contains(r, "…") && strings.Contains(r, "█") {
+				t.Errorf("width %d: a cut name beside a bar: %q", w, r)
+			}
+		}
+		if w >= 80 && cut {
+			t.Errorf("width %d: names cut though they fit: %q", w, rows)
+		}
+		for _, r := range rows {
+			if strings.Contains(r, "…") && !strings.Contains(r, "4.5") {
+				t.Errorf("width %d: the end of the name was lost: %q", w, r)
+			}
+		}
+	}
+}
+
+func TestStatsTotalCostUnderCostColumn(t *testing.T) {
+	a := statsApp(t, statsEntries(), statsConfig(), 120, 40)
+	var head, total string
+	for _, l := range strings.Split(plain(a.View()), "\n") {
+		l = strings.TrimRight(l, " ")
+		if strings.Contains(l, "requests") {
+			head = l
+		}
+		if strings.Contains(l, "total cost") {
+			total = l
+		}
+	}
+	if head == "" || total == "" || ansi.StringWidth(head) != ansi.StringWidth(total) {
+		t.Errorf("header and total cost end differently:\n%q\n%q", head, total)
+	}
+}
+
+func TestStatsHugeCounts(t *testing.T) {
+	for _, n := range []int{int(^uint(0) >> 1), 1 << 62, 9_000_000_000_000_000_000} {
+		if s := compactTokens(n); s == "" || strings.HasPrefix(s, "-") {
+			t.Errorf("%d: %q", n, s)
+		}
+	}
+	st := usage.Stats{Requests: 2, Models: []usage.ModelStats{{Model: "a/b", Requests: 1, Total: int(^uint(0) >> 1)}, {Model: "c/d", Requests: 1, Total: 5}}}
+	_ = renderStats(&statsView{period: usage.Year, st: st}, nil, 100, 30) // must not panic
 }

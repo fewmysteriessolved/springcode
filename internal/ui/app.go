@@ -139,6 +139,7 @@ type app struct {
 	skv          *skillsView       // open /skills box
 	pmv          *permissionsView  // open /permissions box
 	stv          *statsView        // open /stats screen
+	statsSeq     int               // counts stats reads for the whole run, so no old result matches a new screen
 	skillsDirty  bool              // a /skills change waits for the turn to end
 
 	subs        map[string]*item  // sub-agent rows by ID

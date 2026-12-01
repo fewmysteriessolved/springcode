@@ -92,8 +92,8 @@ func TestFutureCountsInAllOnly(t *testing.T) {
 		}
 	}
 	st := Summarize(es, All, now)
-	if st.Total != 22 || st.ActiveDays != 2 || !st.To.After(at(loc, 2027, 1, 1, 0, 0, 0)) {
-		t.Errorf("all: %+v", st)
+	if st.Total != 22 || st.ActiveDays != 2 || !st.To.Equal(at(loc, 2026, 5, 11, 0, 0, 0)) {
+		t.Errorf("all: %+v (the calendar ends at today)", st)
 	}
 	if !st.From.Equal(at(loc, 2026, 5, 10, 0, 0, 0)) {
 		t.Errorf("all from %v", st.From)
@@ -200,5 +200,77 @@ func TestCalendar(t *testing.T) {
 	}
 	if total != 3 || c.Months[0].Label != "May" {
 		t.Errorf("months %+v", c.Months)
+	}
+}
+
+// Where local midnight does not exist, time.Date gives the evening before:
+// days must be picked by calendar date, not by instant.
+func TestDaysWhereMidnightIsSkipped(t *testing.T) {
+	cases := []struct {
+		zone       string
+		y          int
+		m          time.Month
+		d          int
+		noMidnight bool
+	}{
+		{"America/Havana", 2026, 3, 8, true},
+		{"America/Santiago", 2026, 9, 6, true},
+		{"America/Asuncion", 2023, 10, 1, true},
+		{"Africa/Cairo", 2026, 4, 24, true},
+		{"America/New_York", 2026, 3, 8, false},
+		{"UTC", 2026, 3, 8, false},
+	}
+	date := func(t time.Time) string { return t.Format("2006-01-02") }
+	for _, c := range cases {
+		loc, err := time.LoadLocation(c.zone)
+		if err != nil {
+			t.Logf("%s: no tz database", c.zone)
+			continue
+		}
+		day := time.Date(c.y, c.m, c.d, 12, 0, 0, 0, loc)
+		want := date(day)
+		if got := time.Date(c.y, c.m, c.d, 0, 0, 0, 0, loc); c.noMidnight && date(got) == want {
+			t.Logf("%s: midnight exists on %s; the gap is elsewhere", c.zone, want)
+		}
+		evening := func(daysBefore int) Entry { // 23:30 of the day(s) before
+			return e(time.Date(c.y, c.m, c.d-daysBefore, 23, 30, 0, 0, loc), "m", 1, 0)
+		}
+		onDay := e(time.Date(c.y, c.m, c.d, 6, 0, 0, 0, loc), "m", 1, 0)
+		for _, p := range []struct {
+			p    Period
+			span int
+		}{{Today, 0}, {Week, 6}, {Month, 29}} {
+			// now is the last day of the period; the period starts on the gap day.
+			now := time.Date(c.y, c.m, c.d+p.span, 12, 0, 0, 0, loc)
+			st := Summarize([]Entry{evening(1), onDay, evening(0)}, p.p, now)
+			if got := requests(st); got != 2 {
+				t.Errorf("%s period %d: %d requests, want 2 (the evening before is not in it)", c.zone, p.p, got)
+			}
+			if date(st.From) != want || date(st.To) != date(time.Date(c.y, c.m, c.d+p.span+1, 12, 0, 0, 0, loc)) {
+				t.Errorf("%s period %d: range %v – %v, want from %s", c.zone, p.p, st.From, st.To, want)
+			}
+			if st.From.Day() != c.d || st.From.Hour() > 3 {
+				t.Errorf("%s period %d: From %v is not the start of the day", c.zone, p.p, st.From)
+			}
+		}
+		// The day after the gap: Today holds only that day.
+		next := time.Date(c.y, c.m, c.d+1, 12, 0, 0, 0, loc)
+		if got := requests(Summarize([]Entry{onDay, evening(0), e(next, "m", 1, 0)}, Today, next)); got != 1 {
+			t.Errorf("%s: the day after has %d requests, want 1", c.zone, got)
+		}
+		// The calendar of Today is that one day.
+		st := Summarize([]Entry{onDay}, Today, day)
+		cal := NewCalendar(st.Days, st.From, st.To, 5)
+		n := 0
+		for _, w := range cal.Weeks {
+			for _, cell := range w {
+				if cell.Level >= 0 {
+					n++
+				}
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s: calendar of one day has %d days", c.zone, n)
+		}
 	}
 }

@@ -20,7 +20,7 @@ import (
 type statsView struct {
 	period  usage.Period
 	scroll  int
-	seq     int  // counts reads; a result for an older one is dropped
+	seq     int  // this screen's latest read (numbered by app.statsSeq); older results are dropped
 	loading bool // a read is in flight
 	st      usage.Stats
 	empty   bool  // the log has no entries at all
@@ -65,6 +65,10 @@ func periodLabel(p usage.Period) string {
 // openStats shows the screen at This year and returns the command that
 // reads the log.
 func (a *app) openStats() tea.Cmd {
+	if a.perm != nil || len(a.permQ) > 0 {
+		a.note("answer the prompt first")
+		return nil
+	}
 	a.mcpv, a.cfgv, a.dlg, a.menu, a.skv, a.pmv = nil, nil, nil, nil, nil, nil
 	a.stv = &statsView{period: usage.Year}
 	return a.readStats()
@@ -74,7 +78,8 @@ func (a *app) openStats() tea.Cmd {
 // summarised in the command, never in Update.
 func (a *app) readStats() tea.Cmd {
 	v := a.stv
-	v.seq++
+	a.statsSeq++
+	v.seq = a.statsSeq
 	v.loading = true
 	seq, p, now, ul := v.seq, v.period, a.now(), a.deps.Usage
 	return func() tea.Msg {
@@ -126,6 +131,9 @@ func (a *app) onStatsKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "end":
 		v.scroll = maxScroll
 	case "r":
+		if v.loading {
+			return a, nil
+		}
 		return a, a.readStats()
 	}
 	if shift != 0 {
@@ -297,6 +305,7 @@ func compactTokens(n int) string {
 	if n < 1000 {
 		return strconv.Itoa(n)
 	}
+	n = min(n, 1e17) // n*10 below must not overflow
 	unit := 1
 	for i, u := range "kMBT" {
 		unit *= 1000
@@ -455,7 +464,22 @@ func newCol(head string, cells []string) statsCol {
 func padLeft(s string, w int) string  { return strings.Repeat(" ", max(w-lipgloss.Width(s), 0)) + s }
 func padRight(s string, w int) string { return s + strings.Repeat(" ", max(w-lipgloss.Width(s), 0)) }
 
-const maxModelCol = 24
+const maxModelCol = 48
+
+// cutMiddle shortens s to w columns with … in the middle, so that the end of
+// a name, where models differ most, stays.
+func cutMiddle(s string, w int) string {
+	sw := lipgloss.Width(s)
+	if sw <= w {
+		return s
+	}
+	if w <= 1 {
+		return ansi.Truncate(s, max(w, 0), "")
+	}
+	right := (w - 1) / 2
+	left := w - 1 - right
+	return ansi.Truncate(s, left, "") + "…" + ansi.TruncateLeft(s, sw-right, "")
+}
 
 // statsTable is the per-model table, and the total cost when every model
 // has one.
@@ -522,17 +546,24 @@ func statsTable(st usage.Stats, cfg *config.Config, cw int) []string {
 		}
 		avail := cw - fixed
 		last := si == len(statsLadder)-1
+		// Names keep their width while the row fits: the bar shrinks to 4
+		// cells and goes, then cached and requests go; only then is a name
+		// cut (to 16 columns at most), and input and output go last.
 		modelW, barW := nat, 0
-		if set.bar {
-			barW = min(14, avail-nat-2)
-			if barW < 8 {
+		switch {
+		case set.bar:
+			if barW = min(14, avail-nat-2); barW < 4 {
 				continue
 			}
-		} else if avail < nat && !last {
-			continue
-		}
-		if last {
+		case last:
 			modelW = max(min(nat, avail), 1)
+		case si >= 3:
+			if avail < min(nat, 16) {
+				continue
+			}
+			modelW = min(nat, avail)
+		case avail < nat:
+			continue
 		}
 		rows = statsRows(ms, names, cols, modelW, barW, maxTotal)
 		break
@@ -546,7 +577,8 @@ func statsTable(st usage.Stats, cfg *config.Config, cw int) []string {
 		if st.Estimated {
 			s = "~" + s
 		}
-		rows = append(rows, "", padLeft(styleDim.Render("total cost ")+s, cw))
+		// Under the cost column, which is the table's last.
+		rows = append(rows, "", padLeft(styleDim.Render("total cost ")+s, lipgloss.Width(rows[1])))
 	}
 	return rows
 }
@@ -562,11 +594,11 @@ func statsRows(ms []usage.ModelStats, names []string, cols []statsCol, modelW, b
 	rows := []string{styleDim.Render(strings.TrimRight(head, " "))}
 	barStyle := lipgloss.NewStyle().Foreground(colAccent)
 	for i, m := range ms {
-		line := padRight(truncate(names[i], modelW), modelW)
+		line := padRight(cutMiddle(names[i], modelW), modelW)
 		if barW > 0 {
 			n := 0
 			if maxTotal > 0 && m.Total > 0 {
-				n = max((m.Total*barW+maxTotal/2)/maxTotal, 1)
+				n = max(min(int(float64(m.Total)/float64(maxTotal)*float64(barW)+0.5), barW), 1)
 			}
 			line += "  " + barStyle.Render(strings.Repeat("█", n)) + strings.Repeat(" ", barW-n)
 		}

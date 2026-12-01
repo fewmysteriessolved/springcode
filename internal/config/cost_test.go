@@ -34,7 +34,8 @@ func TestCostForms(t *testing.T) {
 	  "neg":   {"cost": {"input": -1, "output": 2}},
 	  "str":   {"cost": {"input": "1", "output": 2}},
 	  "bad":   {"cost": "free"},
-	  "empty": {"cost": []}
+	  "empty": {"cost": []},
+	  "noout": {"cost": {"input": 1}}
 	}`)
 	want := map[string]*Cost{
 		"obj":     {Input: 1.5, Output: 6, CacheRead: 0.15, HasCacheRead: true},
@@ -44,10 +45,11 @@ func TestCostForms(t *testing.T) {
 		"nocache": {Input: 1, Output: 2},
 		"zero":    {HasCacheRead: true},
 		"none":    nil,
-		"neg":     {Output: 2},
-		"str":     {Output: 2},
+		"neg":     nil,
+		"str":     nil,
 		"bad":     nil,
 		"empty":   nil,
+		"noout":   nil,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got  %+v\nwant %+v", got, want)

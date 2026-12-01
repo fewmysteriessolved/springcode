@@ -29,8 +29,9 @@ type Stats struct {
 	Days       map[string]int // requests per local day, "2006-01-02"
 	Models     []ModelStats   // by total, then name
 	Estimated  bool           // some counts are estimates
-	// From is the first local midnight of the period and To the midnight
-	// after its last day: today's end, or the last entry's for All.
+	// From is the first moment of the period's first day and To the first
+	// moment after today. Later entries count in All only, and the
+	// calendar stops at today.
 	From, To time.Time
 }
 
@@ -41,11 +42,6 @@ type ModelStats struct {
 	Estimated                                         bool
 }
 
-func midnight(t time.Time, days int) time.Time {
-	y, m, d := t.Date()
-	return time.Date(y, m, d+days, 0, 0, 0, 0, t.Location())
-}
-
 // ordinal numbers the calendar day of t, so that a day with 23 or 25 hours
 // is still one step.
 func ordinal(t time.Time) int {
@@ -53,35 +49,44 @@ func ordinal(t time.Time) int {
 	return int(time.Date(y, m, d, 0, 0, 0, 0, time.UTC).Unix() / 86400)
 }
 
+// dayStart is the first moment of calendar day ord in loc. Where local
+// midnight does not exist (clocks skip it), that is the first moment of
+// the day, not the evening before.
+func dayStart(loc *time.Location, ord int) time.Time {
+	y, m, d := time.Unix(int64(ord)*86400, 0).UTC().Date()
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	for i := 0; i < 4 && ordinal(t) < ord; i++ {
+		t = t.Add(time.Hour)
+	}
+	return t
+}
+
 // Summarize counts the entries of period p, in the time zone of now. Days
-// are local calendar days.
+// are local calendar days, chosen by date and not by instant.
 func Summarize(es []Entry, p Period, now time.Time) Stats {
 	loc := now.Location()
-	from, to := midnight(now, 0), midnight(now, 1)
+	today := ordinal(now)
+	first := today
 	switch p {
 	case Week:
-		from = midnight(now, -6)
+		first = today - 6
 	case Month:
-		from = midnight(now, -29)
+		first = today - 29
 	case Year:
-		from = time.Date(now.Year(), 1, 1, 0, 0, 0, 0, loc)
+		first = ordinal(time.Date(now.Year(), 1, 1, 0, 0, 0, 0, time.UTC))
 	}
 	st := Stats{Days: map[string]int{}}
 	models := map[string]*ModelStats{}
 	sessions := map[string]bool{}
 	days := map[int]bool{}
-	first, last := time.Time{}, time.Time{}
+	earliest := today
 	for _, e := range es {
 		t := e.Time.In(loc)
-		if p != All && (t.Before(from) || !t.Before(to)) {
+		o := ordinal(t)
+		if p != All && (o < first || o > today) {
 			continue
 		}
-		if first.IsZero() || t.Before(first) {
-			first = t
-		}
-		if t.After(last) {
-			last = t
-		}
+		earliest = min(earliest, o)
 		m := models[e.Model]
 		if m == nil {
 			m = &ModelStats{Model: e.Model}
@@ -101,17 +106,13 @@ func Summarize(es []Entry, p Period, now time.Time) Stats {
 			sessions[e.Session] = true
 		}
 		st.Days[t.Format("2006-01-02")]++
-		days[ordinal(t)] = true
+		days[o] = true
 	}
 	if p == All {
-		if !first.IsZero() {
-			from = midnight(first, 0)
-		}
-		if !last.IsZero() && midnight(last, 1).After(to) {
-			to = midnight(last, 1)
-		}
+		first = earliest
 	}
-	st.From, st.To = from, to
+	// The calendar ends at today; later entries stay in the counts of All.
+	st.From, st.To = dayStart(loc, first), dayStart(loc, today+1)
 	st.Sessions, st.ActiveDays = len(sessions), len(days)
 	ords := make([]int, 0, len(days))
 	for o := range days {

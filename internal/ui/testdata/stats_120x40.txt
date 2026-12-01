@@ -23,7 +23,7 @@
      openrouter/qwen3-coder  ██                    24   216k    144k     29k   245k   $0.33
      lmonster/muse-glimmer   █                      9    14k       –    3.6k    17k  <$0.01
 
-                                                                                                   total cost $2.11
+                                                                           total cost $2.11
 
 
 
