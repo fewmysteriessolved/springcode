@@ -29,6 +29,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/internal/ui"
+	"github.com/fewmysteriessolved/springcode/internal/usage"
 )
 
 // Exit codes.
@@ -193,6 +194,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	cfg.Model = ref // the UI shows the human ref
 
 	data := dataDir()
+	ulog := usage.Open(data)
 	store := session.Store{Root: filepath.Join(data, "sessions")}
 	var sess *session.Session
 	switch {
@@ -235,14 +237,18 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ag := &agent.Agent{
-		Provider: provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil),
-		Model:    model.ModelID,
-		Extra:    mgr.Tools,
-		Rules:    permission.NewRules(mode, cfg.Permissions, saved),
-		Session:  sess,
-		Dir:      cwd,
-		Project:  proj,
+		Model:   model.ModelID,
+		Extra:   mgr.Tools,
+		Rules:   permission.NewRules(mode, cfg.Permissions, saved),
+		Session: sess,
+		Dir:     cwd,
+		Project: proj,
 	}
+	kind := "main"
+	if printMode {
+		kind = "print"
+	}
+	ag.Provider = ulog.Wrap(provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil), cfg.BaseRef(ref), ag.UsageMeta(kind))
 
 	// Skills: a bad file is skipped with a note, never fatal.
 	allSkills, errs := skills.Discover(skills.DiscoverOptions{
@@ -262,8 +268,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	runner := agent.NewRunner(agent.RunnerOptions{
 		Defs: defs, Parent: ag, Store: store, MaxParallel: spring.MaxParallel,
-		Resolve: resolver(cfg), Ensure: ensureModel(cfg, ask),
+		Resolve: resolver(cfg, ulog, ag), Ensure: ensureModel(cfg, ask),
 	})
+	// The usage of requests still running is written after the sub-agents
+	// stopped (defers run last in, first out).
+	defer ulog.Flush(ui.UsageFlushWait)
 	// Bounded like quitting from the UI: a tool that ignores its
 	// cancellation must not keep the process from exiting.
 	defer runner.CloseWithin(ui.QuitWait)
@@ -277,6 +286,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	if printMode {
 		printNotes(stderr, notes)
+		ulog.OnError(func(err error) { fmt.Fprintln(stderr, oneLine("usage log: "+err.Error())) })
 		// Scripts must see the tools: wait for every server (each bounded
 		// by the connect timeout, all in parallel) before the request.
 		mgr.StartAll()
@@ -302,9 +312,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Skills:       allSkills,
 		Saved:        saved,
 		Notes:        notes,
+		Usage:        ulog,
 	}
 	// Cell motion is enough: the chat viewport only needs wheel events.
-	if _, err := tea.NewProgram(ui.New(deps), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run(); err != nil {
+	prog := tea.NewProgram(ui.New(deps), tea.WithAltScreen(), tea.WithMouseCellMotion())
+	ulog.OnError(func(err error) { prog.Send(ui.NoteMsg(oneLine("usage log: " + err.Error()))) })
+	if _, err := prog.Run(); err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitRuntime
 	}
@@ -340,7 +353,8 @@ func enabledSkills(all []skills.Skill, disabled []string) []skills.Skill {
 }
 
 // resolver turns a sub-agent's provider/model into a provider and model ID.
-func resolver(cfg *config.Config) func(string) (provider.Provider, string, error) {
+// Its requests are recorded in ulog as the parent's project and session.
+func resolver(cfg *config.Config, ulog *usage.Log, parent *agent.Agent) func(string) (provider.Provider, string, error) {
 	return func(ref string) (provider.Provider, string, error) {
 		p, m, err := cfg.Resolve(ref)
 		if err != nil {
@@ -349,7 +363,7 @@ func resolver(cfg *config.Config) func(string) (provider.Provider, string, error
 		if !p.Supported {
 			return nil, "", fmt.Errorf("provider %q is not supported yet", p.ID)
 		}
-		return provider.NewOpenAI(p.BaseURL, p.APIKey, nil), m.ModelID, nil
+		return ulog.Wrap(provider.NewOpenAI(p.BaseURL, p.APIKey, nil), cfg.BaseRef(ref), parent.UsageMeta("sub")), m.ModelID, nil
 	}
 }
 

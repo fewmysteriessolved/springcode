@@ -15,6 +15,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
+	"github.com/fewmysteriessolved/springcode/internal/usage"
 )
 
 // Sub-agent states, as SubStateEvent.State.
@@ -354,6 +355,7 @@ func (r *Runner) run(ctx context.Context, cancel context.CancelFunc, c *child, t
 // returns its TurnDoneEvent.
 func (r *Runner) turn(ctx context.Context, c *child, text string) TurnDoneEvent {
 	out := make(chan Event)
+	ctx = usage.WithKind(ctx, "sub")
 	go func() {
 		c.ag.Run(ctx, text, out)
 		close(out)

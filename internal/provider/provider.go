@@ -61,7 +61,10 @@ type Event struct {
 	Text                           string
 	Call                           ToolCall
 	PromptTokens, CompletionTokens int
-	Err                            error // set on Done when the stream failed
+	// CachedTokens and ReasoningTokens are the server's details of a Usage
+	// event, 0 when it sent none.
+	CachedTokens, ReasoningTokens int
+	Err                           error // set on Done when the stream failed
 }
 
 type Provider interface {

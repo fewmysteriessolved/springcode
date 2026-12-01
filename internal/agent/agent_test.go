@@ -43,7 +43,7 @@ func delta(s string) string {
 	return `{"choices":[{"delta":{"content":"` + s + `"}}]}`
 }
 
-func usage(p int) string {
+func usageChunk(p int) string {
 	b, _ := json.Marshal(map[string]any{"choices": []any{}, "usage": map[string]int{"prompt_tokens": p, "completion_tokens": 5}})
 	return string(b)
 }
@@ -126,7 +126,7 @@ func lastDone(t *testing.T, evs []Event) TurnDoneEvent {
 }
 
 func TestLoopTextOnly(t *testing.T) {
-	m := testutil.NewMock(t, []string{delta("Hel"), delta("lo"), finish, usage(100), "[DONE]"})
+	m := testutil.NewMock(t, []string{delta("Hel"), delta("lo"), finish, usageChunk(100), "[DONE]"})
 	a, _ := newAgent(t, m, nil)
 	evs := drain(t, run(context.Background(), a, "hi there"))
 	var text string
@@ -174,8 +174,8 @@ func TestLoopTextOnly(t *testing.T) {
 
 func TestLoopToolRoundTrip(t *testing.T) {
 	m := testutil.NewMock(t,
-		[]string{toolCall("c1", "read", `{"path":"a.txt"}`), finish, usage(50), "[DONE]"},
-		[]string{delta("done"), finish, usage(80), "[DONE]"},
+		[]string{toolCall("c1", "read", `{"path":"a.txt"}`), finish, usageChunk(50), "[DONE]"},
+		[]string{delta("done"), finish, usageChunk(80), "[DONE]"},
 	)
 	a, _ := newAgent(t, m, nil)
 	evs := drain(t, run(context.Background(), a, "read it"))
@@ -356,7 +356,7 @@ func TestLoopCancelDuringPermission(t *testing.T) {
 }
 
 func TestUsageMatchesServer(t *testing.T) {
-	m := testutil.NewMock(t, []string{delta("x"), finish, usage(777), "[DONE]"})
+	m := testutil.NewMock(t, []string{delta("x"), finish, usageChunk(777), "[DONE]"})
 	a, _ := newAgent(t, m, nil)
 	evs := drain(t, run(context.Background(), a, "hi"))
 	var u *UsageEvent
@@ -578,8 +578,8 @@ func TestNoHiddenTokensPlan(t *testing.T) {
 func TestReasoningNotStored(t *testing.T) {
 	r := `{"choices":[{"delta":{"reasoning_content":"SECRETTHOUGHT"}}]}`
 	m := testutil.NewMock(t,
-		[]string{r, delta("one"), finish, usage(50), "[DONE]"},
-		[]string{delta("two"), finish, usage(60), "[DONE]"},
+		[]string{r, delta("one"), finish, usageChunk(50), "[DONE]"},
+		[]string{delta("two"), finish, usageChunk(60), "[DONE]"},
 	)
 	a, _ := newAgent(t, m, nil)
 	evs := drain(t, run(context.Background(), a, "q1"))
@@ -614,7 +614,7 @@ func lastUsage(evs []Event) *UsageEvent {
 }
 
 func TestUsageCarriesCompletion(t *testing.T) {
-	m := testutil.NewMock(t, []string{delta("x"), finish, usage(100), "[DONE]"})
+	m := testutil.NewMock(t, []string{delta("x"), finish, usageChunk(100), "[DONE]"})
 	a, _ := newAgent(t, m, nil)
 	u := lastUsage(drain(t, run(context.Background(), a, "hi")))
 	if u == nil || u.CompletionTokens != 5 || u.Estimated {

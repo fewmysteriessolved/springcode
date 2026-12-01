@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -39,7 +40,11 @@ func runSpringEnv(t *testing.T, bin, dir string, env []string, args ...string) (
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "SPRINGCODE_CONFIG="+filepath.Join(home, "springcode.jsonc"))
-	cmd.Env = append(append(cmd.Env, env...), "HOME="+home, "XDG_DATA_HOME="+filepath.Join(home, "data"))
+	cmd.Env = append(cmd.Env, env...)
+	cmd.Env = append(cmd.Env, "HOME="+home)
+	if !slices.ContainsFunc(env, func(e string) bool { return strings.HasPrefix(e, "XDG_DATA_HOME=") }) {
+		cmd.Env = append(cmd.Env, "XDG_DATA_HOME="+filepath.Join(home, "data"))
+	}
 	var o, e bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &o, &e
 	err := cmd.Run()

@@ -145,16 +145,24 @@ func (a *app) quit() tea.Cmd {
 	if a.cancel != nil {
 		a.cancel()
 	}
-	if r := a.deps.Runner; r != nil {
-		// Close cancels every sub-agent and waits for it: off the loop, and
-		// not forever if a tool ignores its cancellation.
-		return tea.Sequence(func() tea.Msg {
-			r.CloseWithin(QuitWait)
-			return nil
-		}, tea.Quit)
+	r, ul := a.deps.Runner, a.deps.Usage
+	if r == nil && ul == nil {
+		return tea.Quit
 	}
-	return tea.Quit
+	// Close cancels every sub-agent and waits for it: off the loop, and
+	// not forever if a tool ignores its cancellation. Then the usage of
+	// the requests that were cut off is written.
+	return func() tea.Msg {
+		if r != nil {
+			r.CloseWithin(QuitWait)
+		}
+		ul.Flush(UsageFlushWait)
+		return tea.QuitMsg{}
+	}
 }
+
+// UsageFlushWait bounds how long quitting waits for the usage log.
+const UsageFlushWait = 500 * time.Millisecond
 
 // QuitWait bounds how long quitting waits for the sub-agents to stop.
 const QuitWait = 3 * time.Second

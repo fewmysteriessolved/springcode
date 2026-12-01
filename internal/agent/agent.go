@@ -16,6 +16,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
+	"github.com/fewmysteriessolved/springcode/internal/usage"
 	"github.com/fewmysteriessolved/springcode/prompts"
 )
 
@@ -119,6 +120,18 @@ type Agent struct {
 	// inbox returns follow-up messages queued for a sub-agent while it
 	// runs; they join the history like Runner's results.
 	inbox func() []provider.Message
+}
+
+// UsageMeta tells the usage log where a request of this agent comes from:
+// its project root, its session at the moment the request starts, and kind.
+func (a *Agent) UsageMeta(kind string) func() usage.Meta {
+	return func() usage.Meta {
+		m := usage.Meta{Project: a.Project.Root, Kind: kind}
+		if a.Session != nil {
+			m.Session = a.Session.Meta.ID
+		}
+		return m
+	}
 }
 
 const interrupted = "[interrupted]"

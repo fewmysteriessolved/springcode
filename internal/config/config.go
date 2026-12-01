@@ -500,6 +500,12 @@ func stringValues(m map[string]any) map[string]string {
 // written out or the -m flag gave it.
 func (c *Config) ModelWritten() string { return c.modelWritten }
 
+// BaseRef is ref without its variant: the provider/model key.
+func (c *Config) BaseRef(ref string) string {
+	ref, _ = c.splitRef(ref)
+	return ref
+}
+
 // Resolve splits "provider/model" on the first slash and looks both up. A
 // variant is left out.
 func (c *Config) Resolve(ref string) (Provider, Model, error) {

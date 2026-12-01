@@ -21,6 +21,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/usage"
 )
 
 // Deps is everything the UI needs from the rest of the program.
@@ -58,7 +59,14 @@ type Deps struct {
 	// Notes are shown in the chat at startup (skipped agent and skill files,
 	// unreadable saved answers).
 	Notes []string
+	// Usage is the usage log; nil records nothing. Providers the UI makes
+	// are wrapped with it, and quitting flushes it.
+	Usage *usage.Log
 }
+
+// NoteMsg shows its text as a note in the chat. Other goroutines send it
+// with Program.Send.
+type NoteMsg string
 
 // agentMsg carries one agent event into the Bubble Tea loop.
 type agentMsg struct{ ev agent.Event }
@@ -315,6 +323,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
 		a.layout()
+		return a, nil
+	case NoteMsg:
+		a.note(string(m))
 		return a, nil
 	case windowMsg:
 		if m.ref == a.modelRef {

@@ -282,3 +282,18 @@ func TestTemperatureOmitted(t *testing.T) {
 		t.Errorf("temperature sent: %v", body)
 	}
 }
+
+func TestUsageDetails(t *testing.T) {
+	m := testutil.NewMock(t, []string{
+		`{"choices":[{"delta":{"content":"x"}}]}`, `{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+		`{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":6},"completion_tokens_details":{"reasoning_tokens":3}}}`, "[DONE]"})
+	ch, err := NewOpenAI(m.URL, "", nil).Stream(context.Background(), Request{Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ev := range ch {
+		if ev.Kind == Usage && (ev.PromptTokens != 10 || ev.CompletionTokens != 4 || ev.CachedTokens != 6 || ev.ReasoningTokens != 3) {
+			t.Fatalf("usage event = %+v", ev)
+		}
+	}
+}

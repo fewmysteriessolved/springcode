@@ -663,7 +663,7 @@ func (a *app) switchModel(ref string) tea.Cmd {
 		return nil
 	}
 	if ag := a.deps.Agent; ag != nil {
-		ag.Provider = provider.NewOpenAI(p.BaseURL, p.APIKey, nil)
+		ag.Provider = a.deps.Usage.Wrap(provider.NewOpenAI(p.BaseURL, p.APIKey, nil), a.deps.Config.BaseRef(ref), ag.UsageMeta("main"))
 		ag.Model = m.ModelID
 	}
 	a.modelRef = ref

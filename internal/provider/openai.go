@@ -140,6 +140,12 @@ type chunk struct {
 	Usage *struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
+		PromptDetails    struct {
+			Cached int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+		CompletionDetails struct {
+			Reasoning int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
 	} `json:"usage"`
 }
 
@@ -214,7 +220,8 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 				}
 			}
 		}
-		if c.Usage != nil && !send(Event{Kind: Usage, PromptTokens: c.Usage.PromptTokens, CompletionTokens: c.Usage.CompletionTokens}) {
+		if u := c.Usage; u != nil && !send(Event{Kind: Usage, PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens,
+			CachedTokens: u.PromptDetails.Cached, ReasoningTokens: u.CompletionDetails.Reasoning}) {
 			return nil
 		}
 	}
