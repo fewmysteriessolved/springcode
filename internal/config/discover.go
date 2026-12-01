@@ -37,9 +37,11 @@ type doc struct {
 // such file is an error.
 func discover(opts LoadOptions, src string) (docs []*doc, notes []string, err error) {
 	if src != SourceSpringcode {
-		d := &doc{path: opts.OpencodeGlobal, global: true}
-		if docs, err = readGlobal(docs, d); err != nil {
-			return nil, nil, err
+		for _, p := range globalOpencodeFiles(opts.OpencodeGlobal) {
+			d := &doc{path: p, global: true}
+			if docs, err = readGlobal(docs, d); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	d := &doc{path: opts.SpringGlobal, global: true, spring: true, uiOnly: src == SourceOpencode}
@@ -86,6 +88,18 @@ func discover(opts LoadOptions, src string) (docs []*doc, notes []string, err er
 		}
 	}
 	return docs, uniq(notes), nil
+}
+
+// globalOpencodeFiles are the global opencode files to read for path: both
+// opencode.json and opencode.jsonc of its folder, .json first, as opencode
+// does; but only the file itself when $OPENCODE_CONFIG names it.
+func globalOpencodeFiles(path string) []string {
+	base := filepath.Base(path)
+	if path == "" || base != "opencode.json" && base != "opencode.jsonc" || path == os.Getenv("OPENCODE_CONFIG") {
+		return []string{path}
+	}
+	dir := filepath.Dir(path)
+	return []string{filepath.Join(dir, "opencode.json"), filepath.Join(dir, "opencode.jsonc")}
 }
 
 // readGlobal adds the global file d to docs, if it exists.

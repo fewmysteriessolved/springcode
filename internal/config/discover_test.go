@@ -692,3 +692,24 @@ func TestFileRefEmptyPath(t *testing.T) {
 		t.Errorf("{env:}: %v", err)
 	}
 }
+
+// I3: with both global opencode.json and opencode.jsonc, both are read,
+// .json first; $OPENCODE_CONFIG names one file only.
+func TestGlobalJSONAndJSONC(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OPENCODE_CONFIG", "")
+	js, jc := filepath.Join(dir, "opencode.json"), filepath.Join(dir, "opencode.jsonc")
+	put(t, js, `{"permission": {"bash": {"rm *": "deny"}}, "model": "a/b"}`)
+	put(t, jc, `{"permission": {"edit": "deny"}, "model": "c/d"}`)
+	o := LoadOptions{OpencodeGlobal: jc, ProjectDir: t.TempDir()}
+	set := loadSet(t, o)
+	wantLines(t, lines(append(append([]permission.Rule{}, set.Global...), set.Project...)), "shell | rm * | deny", "edit | * | deny")
+	cfg, _ := load(t, o)
+	if cfg.Model != "c/d" {
+		t.Errorf("later file wins: %q", cfg.Model)
+	}
+	// The one that the variable names is the only one.
+	t.Setenv("OPENCODE_CONFIG", jc)
+	o.OpencodeGlobal = DefaultGlobalPath()
+	wantLines(t, lines(loadSet(t, o).Global), "edit | * | deny")
+}
