@@ -492,6 +492,7 @@ func chunkError(c chunk, key string) error {
 			msg = string(raw)
 		}
 	}
+	shownMsg := shown(msg, key, 200)
 	msg = strings.Join(strings.Fields(msg), " ")
 	if r := []rune(msg); len(r) > 200 {
 		msg = string(r[:200])
@@ -501,7 +502,20 @@ func chunkError(c chunk, key string) error {
 	}
 	codes = append(codes, codesOf(nil, msg)...)
 	class := classifyFailure(status, codes, msg, msg+"\n"+string(raw), []string{msg})
-	return &Error{Status: status, Msg: redact(msg, key), Class: class}
+	if shownMsg == "" {
+		shownMsg = "stream error"
+	}
+	return &Error{Status: status, Msg: shownMsg, Class: class}
+}
+
+// shown is server text made fit to show: redacted first, then cut, so a key
+// can't straddle the cut, and on one line.
+func shown(s, key string, limit int) string {
+	s = strings.Join(strings.Fields(redact(s, key)), " ")
+	if r := []rune(s); len(r) > limit {
+		s = string(r[:limit])
+	}
+	return s
 }
 
 // numericStatus is a stream error's code when it is a number (or a numeric
@@ -666,7 +680,8 @@ func Reason(err error) string {
 	}, redact(err.Error(), ""))
 	s = strings.Join(strings.Fields(s), " ")
 	if r := []rune(s); len(r) > 120 {
-		s = string(r[:119]) + "…"
+		// Not in the middle of a "***" marker.
+		s = strings.TrimRight(string(r[:119]), "*") + "…"
 	}
 	return s
 }

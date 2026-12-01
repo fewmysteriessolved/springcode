@@ -553,3 +553,62 @@ func TestEmptyErrorValueIsNoError(t *testing.T) {
 		}
 	}
 }
+
+// leaks reports a run of 6 or more characters of any form of the key in s.
+func leaks(s, key string) string {
+	for _, form := range []string{key, url.QueryEscape(key), url.PathEscape(key)} {
+		for i := 0; i+6 <= len(form); i++ {
+			if strings.Contains(s, form[i:i+6]) {
+				return form[i : i+6]
+			}
+		}
+	}
+	return ""
+}
+
+func TestKeyNeverShownAtAnyOffset(t *testing.T) {
+	const key = "sk/ab+cd=efghijklmn"
+	for off := 0; off <= 260; off++ {
+		pre := strings.Repeat("x", off)
+		for _, form := range []string{key, url.QueryEscape(key), url.PathEscape(key)} {
+			text := pre + form + " tail"
+			q, _ := json.Marshal(text)
+			errs := map[string]error{
+				"http object": newHTTPError(400, http.Header{}, []byte(`{"error":{"message":`+string(q)+`}}`), key, time.Unix(0, 0)),
+				"http text":   newHTTPError(500, http.Header{}, []byte(text), key, time.Unix(0, 0)),
+				"http html":   newHTTPError(502, http.Header{}, []byte("<html><title>"+text+"</title></html>"), key, time.Unix(0, 0)),
+				"stream obj":  streamErrorForKey(`{"error":{"message":`+string(q)+`}}`, key),
+				"stream str":  streamErrorForKey(`{"error":`+string(q)+`}`, key),
+			}
+			for name, err := range errs {
+				var pe *Error
+				if !errors.As(err, &pe) {
+					t.Fatalf("%s: %v", name, err)
+				}
+				row := Reason(err)
+				final := fmt.Errorf("%w after 10 retries", err).Error()
+				for what, s := range map[string]string{"Msg": pe.Msg, "Error": err.Error(), "row": row, "final": final} {
+					if l := leaks(s, key); l != "" {
+						t.Fatalf("offset %d %s %s leaks %q in %q", off, name, what, l, s)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestReasonCutKeepsMarkerWhole(t *testing.T) {
+	for off := 100; off <= 125; off++ {
+		e := &Error{Msg: strings.Repeat("x", off) + "***" + " tail"}
+		r := Reason(e)
+		if strings.HasSuffix(strings.TrimSuffix(r, "…"), "*") && !strings.Contains(r, "***") {
+			t.Fatalf("offset %d: marker cut into %q", off, r[len(r)-8:])
+		}
+	}
+}
+
+func streamErrorForKey(data, key string) error {
+	var c chunk
+	_ = json.Unmarshal([]byte(data), &c)
+	return chunkError(c, key)
+}
