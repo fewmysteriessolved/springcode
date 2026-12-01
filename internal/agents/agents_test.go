@@ -846,3 +846,22 @@ func TestToolsMergeSpellings(t *testing.T) {
 		}
 	}
 }
+
+// opencode converts tools to permission rules in order, so a lone
+// `tools: {write: true}` allows edit for that agent after a global deny: the
+// later rule wins, for that agent only.
+func TestToolsTrueAllowsAfterGlobalDeny(t *testing.T) {
+	defs, errs := loadFront(t, "description: d\ntools:\n  write: true")
+	x := find(defs, "x")
+	if x == nil || len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	global := permission.NewRules(nil, permission.Set{Global: []permission.Rule{{Action: "edit", Resource: "*", Effect: permission.Deny}}}, nil)
+	req := permission.Request{Action: "edit", Resources: []string{"a.go"}}
+	if got := global.Decide(req).Effect; got != permission.Deny {
+		t.Fatalf("global: %s", got)
+	}
+	if got := global.With(x.Rules).Decide(req).Effect; got != permission.Allow {
+		t.Errorf("agent with tools write true: %s", got)
+	}
+}
