@@ -224,18 +224,42 @@ func (a *app) permView() string {
 		}
 		return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
 	}
-	title := fmt.Sprintf("Allow %s: %s?", e.Action, e.Resource)
+	resource := strings.TrimSpace(e.Resource)
+	title := fmt.Sprintf("Allow %s: %s?", e.Action, resource)
 	if a.perm.sub != "" {
-		title = fmt.Sprintf("%s wants to %s %s", a.perm.agent, e.Action, e.Resource)
+		title = fmt.Sprintf("%s wants to %s %s", a.perm.agent, e.Action, resource)
 	}
-	rows := []string{truncate(oneLine(printable(title)), inner)}
+	// At most 20 lines below the headline, fewer on a short terminal so the
+	// box fits and a few rows of chat stay visible.
 	others := e.Others()
+	limit := min(previewMaxLines, max(a.height-inputHeight-styleInputBox.GetVerticalFrameSize()-a.statusHeight()-4-6-len(others), 3))
+	var rows []string
+	add := func(lines []string) {
+		if n := len(lines); n > limit {
+			lines = append(lines[:limit:limit], styleDim.Render(fmt.Sprintf("… %d more lines", n-limit)))
+		}
+		rows = append(rows, lines...)
+		limit = max(limit-len(lines), 0)
+	}
+	head := hardwrap(oneLine(printable(title)), inner)
+	command := splitLines(resource)
+	if len(command) == 1 {
+		rows = append(rows, head[0])
+		add(head[1:])
+		command = nil
+	} else {
+		// The lines follow; the first too when the headline cuts it.
+		rows = append(rows, truncate(oneLine(printable(title)), inner))
+		if first, _, _ := strings.Cut(title, "\n"); ansi.StringWidth(printable(first)) < inner {
+			command = command[1:]
+		}
+	}
 	for _, q := range others {
 		rows = append(rows, truncate(oneLine(printable("also: "+q.Action+" "+strings.Join(q.Resources, "; "))), inner))
 	}
 	var lines []string
-	for _, l := range splitLines(strings.TrimSpace(e.Resource))[1:] { // the rest of a multi-line command
-		lines = append(lines, truncate(printable(l), inner))
+	for _, l := range command {
+		lines = append(lines, hardwrap(printable(l), inner)...)
 	}
 	if e.Preview != "" {
 		for _, l := range splitLines(strings.TrimRight(e.Preview, "\n")) {
@@ -243,18 +267,8 @@ func (a *app) permView() string {
 		}
 	}
 	if len(lines) > 0 {
-		// At most 20 lines, fewer on a short terminal so the box fits and a
-		// few rows of chat stay visible.
-		limit := min(previewMaxLines, max(a.height-inputHeight-styleInputBox.GetVerticalFrameSize()-a.statusHeight()-4-6-len(others), 3))
-		hidden := 0
-		if len(lines) > limit {
-			hidden = len(lines) - limit
-			lines = lines[:limit]
-		}
-		rows = append(append(rows, ""), lines...)
-		if hidden > 0 {
-			rows = append(rows, styleDim.Render(fmt.Sprintf("… %d more lines", hidden)))
-		}
+		rows = append(rows, "")
+		add(lines)
 	}
 	keys := "[y] yes  [a] always this session  [n] no"
 	if e.NoAlways() {
@@ -277,6 +291,9 @@ func printable(s string) string {
 		return r
 	}, s)
 }
+
+// hardwrap splits s into lines of at most width columns, keeping all of it.
+func hardwrap(s string, width int) []string { return splitLines(ansi.Hardwrap(s, width, true)) }
 
 // truncate cuts s to width columns.
 func truncate(s string, width int) string { return ansi.Truncate(s, width, "…") }

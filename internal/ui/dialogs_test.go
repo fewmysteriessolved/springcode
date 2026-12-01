@@ -420,3 +420,59 @@ func TestPermissionHeadlineOneLine(t *testing.T) {
 		t.Errorf("headline:\n%s", v)
 	}
 }
+
+func TestPermissionLongCommandWraps(t *testing.T) {
+	long := "echo " + strings.Repeat("word ", 37) + "> main.go" // 199 characters
+	show := func(w, h int, resource string) string {
+		m, _ := newDialogApp(t, nil)
+		m, _ = m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+		m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "shell", Resource: resource, Reply: make(chan bool, 1),
+			Asks: []permission.Request{
+				{Action: "external_directory", Resources: []string{"/etc/*"}},
+				{Action: "shell", Resources: []string{"echo"}},
+			}}})
+		v := plain(m.View())
+		if n := strings.Count(v, "\n") + 1; n != h {
+			t.Errorf("view is %d lines, want %d", n, h)
+		}
+		for _, want := range []string{"Allow shell: echo word", "also: external_directory /etc/*", "[y] yes"} {
+			if !strings.Contains(v, want) {
+				t.Errorf("missing %q:\n%s", want, v)
+			}
+		}
+		return v
+	}
+	// The text of the box, its line breaks taken out: a word may be split.
+	flat := func(v string) string { return strings.NewReplacer("│", "", "\n", "", " ", "").Replace(v) }
+	for _, size := range [][2]int{{80, 24}, {120, 30}} {
+		v := show(size[0], size[1], long)
+		if !strings.Contains(flat(v), "word>main.go?") || strings.Contains(v, "more lines") {
+			t.Errorf("%v: the end is not shown:\n%s", size, v)
+		}
+		// Both the first and the further lines of a multi-line command.
+		v = show(size[0], size[1], long+" <<X\n"+strings.Repeat("y", 150)+"END\nX")
+		f := flat(v)
+		if !strings.Contains(f, "word>main.go<<X") {
+			t.Errorf("%v: the first line is cut:\n%s", size, v)
+		}
+		if !strings.Contains(f, "yEND") && !strings.Contains(v, "more lines") {
+			t.Errorf("%v: a further line is cut:\n%s", size, v)
+		}
+	}
+	if v := show(80, 24, "echo "+strings.Repeat("word ", 1000)); !strings.Contains(v, "more lines") {
+		t.Errorf("not capped:\n%s", v)
+	}
+}
+
+func TestPermissionLongPathWithPreview(t *testing.T) {
+	for _, h := range []int{24, 30} {
+		m, _ := newDialogApp(t, nil)
+		m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: h})
+		m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "edit", Resource: strings.Repeat("dir/", 300) + "f",
+			Preview: strings.Repeat("+added\n", 40), Reply: make(chan bool, 1)}})
+		v := plain(m.View())
+		if n := strings.Count(v, "\n") + 1; n != h || !strings.Contains(v, "… 40 more lines") || !strings.Contains(v, "[y] yes") {
+			t.Errorf("%d lines, want %d:\n%s", n, h, v)
+		}
+	}
+}

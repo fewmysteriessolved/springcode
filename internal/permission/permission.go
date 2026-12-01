@@ -18,6 +18,7 @@ type Request struct {
 	Inner     bool     // only a non-universal configured rule counts, when it is the last match; else allow
 	DenyOnly  bool     // only a deny counts
 	// Alias is another name of the one resource: a rule for either matches.
+	// It only counts for matching and is never saved or shown.
 	Alias    string
 	NoAlways bool // "always" answers, given or saved, do not settle it
 }
