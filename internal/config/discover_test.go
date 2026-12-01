@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -173,8 +172,8 @@ func TestFileRef(t *testing.T) {
 	if m := cfg.MCP["m"]; m.Headers["Authorization"] != "Bearer s3cret" || m.AuthRef != "Bearer {file:k}" {
 		t.Errorf("mcp %+v", m)
 	}
-	if got := string(cfg.AgentBlocks[0]["g"]); got != `{"prompt":"s3cret"}` {
-		t.Errorf("agent %s", got)
+	if got := string(cfg.AgentBlocks[0].Agents[0].Raw); got != `{"prompt": "{file:k}"}` {
+		t.Errorf("agent %s (internal/agents expands it)", got)
 	}
 	wantNotes(t, cfg.Notes, o.OpencodeGlobal+": cannot read ~/nope")
 
@@ -229,8 +228,6 @@ func TestFileRefInRules(t *testing.T) {
 		{`{"permissions": [{"action": "{file:no}", "resource": "x", "effect": "deny"}]}`, "permissions[0].action", "cannot read no"},
 		{`{"permissions": [{"action": "a", "resource": "{env:EMPTY}", "effect": "deny"}]}`, "permissions[0].resource", "must not be empty"},
 		{`{"permissions": [{"action": "a", "resource": "x", "effect": "{env:EMPTY}"}]}`, "permissions[0].effect", `must be "allow", "ask" or "deny"`},
-		{`{"agent": {"g": {"permission": {"bash": "{file:no}"}}}}`, "agent.g.permission", "cannot read no"},
-		{`{"agents": {"g": {"permissions": [{"resource": "{file:no}"}]}}}`, "agents.g.permissions", "cannot read no"},
 	} {
 		o, d := srcEnv(t, "\n"+c.obj, "")
 		writeFile(t, filepath.Join(d, "pat"), "secret/*")
@@ -592,9 +589,12 @@ func TestParentAgentBlocks(t *testing.T) {
 	put(t, filepath.Join(root, "opencode.json"), `{"agent": {"x": {"description": "far"}}}`)
 	put(t, filepath.Join(o.ProjectDir, "opencode.json"), `{"agent": {"x": {"description": "near"}}}`)
 	cfg, _ := load(t, o)
-	want := []map[string]json.RawMessage{{"x": json.RawMessage(`{"description":"far"}`)}, {"x": json.RawMessage(`{"description":"near"}`)}}
+	want := []AgentBlock{
+		{File: filepath.Join(root, "opencode.json"), Key: "agent", Agents: []AgentEntry{{Name: "x", Raw: []byte(`{"description": "far"}`), Line: 1}}},
+		{File: filepath.Join(o.ProjectDir, "opencode.json"), Key: "agent", Agents: []AgentEntry{{Name: "x", Raw: []byte(`{"description": "near"}`), Line: 1}}},
+	}
 	if !reflect.DeepEqual(cfg.AgentBlocks, want) {
-		t.Errorf("%s", cfg.AgentBlocks)
+		t.Errorf("%+v", cfg.AgentBlocks)
 	}
 }
 

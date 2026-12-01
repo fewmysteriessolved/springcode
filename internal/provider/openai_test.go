@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -244,5 +245,40 @@ func TestStreamToolCallDelta(t *testing.T) {
 	}
 	if args != `{"a":1}` || len(kinds) != 3 || kinds[0] != ToolCallDelta || kinds[2] != ToolCallDone {
 		t.Fatalf("args=%q kinds=%v", args, kinds)
+	}
+}
+
+func sentBody(t *testing.T, req Request) map[string]any {
+	t.Helper()
+	m := testutil.NewMock(t, []string{"[DONE]"})
+	ch, err := NewOpenAI(m.URL, "k", nil).Stream(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collect(t, ch)
+	reqs := m.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("%d requests", len(reqs))
+	}
+	var body map[string]any
+	if err := json.Unmarshal(reqs[0], &body); err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func TestTemperatureSent(t *testing.T) {
+	for _, v := range []float64{0, 0.7} {
+		body := sentBody(t, Request{Model: "m", Temperature: &v, Messages: []Message{{Role: User, Content: "hi"}}})
+		if got, ok := body["temperature"]; !ok || got != v {
+			t.Errorf("temperature %v: body has %v (%v)", v, got, ok)
+		}
+	}
+}
+
+func TestTemperatureOmitted(t *testing.T) {
+	body := sentBody(t, Request{Model: "m", Messages: []Message{{Role: User, Content: "hi"}}})
+	if _, ok := body["temperature"]; ok {
+		t.Errorf("temperature sent: %v", body)
 	}
 }

@@ -226,10 +226,10 @@ func (a *app) applyMode() tea.Cmd {
 	}
 	var cmd tea.Cmd
 	if a.applied != a.mode {
-		if _, was := a.primary(a.applied); was {
+		if a.entered {
 			a.leaveAgent()
 		}
-		if d, is := a.primary(a.mode); is {
+		if d, is := a.modeDef(a.mode); is {
 			cmd = a.enterAgent(d)
 		}
 		a.applied = a.mode

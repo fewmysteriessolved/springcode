@@ -133,7 +133,37 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitConfig
 	}
 
-	ref := firstNonEmpty(cfg.Model, firstSupported(cfg))
+	// Agents: a bad file or value is skipped with a note, a malformed
+	// permission rule stops startup.
+	proj := project.Find(cwd)
+	projDirs := proj.Up()
+	slices.Reverse(projDirs) // farthest first
+	defs, errs := agents.Load(agents.LoadOptions{
+		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
+		ProjectDirs: projDirs, Source: spring.ConfigSource, Blocks: cfg.AgentBlocks,
+	})
+	var agentNotes []string
+	for _, e := range errs {
+		var re *permission.RuleError
+		if errors.As(e, &re) {
+			fmt.Fprintln(stderr, e)
+			return exitConfig
+		}
+		agentNotes = append(agentNotes, e.Error())
+	}
+	var buildDef *agents.Def
+	for i := range defs {
+		if defs[i].Name == "build" {
+			buildDef = &defs[i]
+		}
+	}
+
+	// The model: -m, then the build agent's, then the config's.
+	ref := cfg.Model
+	if buildDef != nil && modelRef == "" && buildDef.Model != "" {
+		ref = buildDef.Model
+	}
+	ref = firstNonEmpty(ref, firstSupported(cfg))
 	if ref == "" {
 		printNotes(stderr, cfg.Notes)
 		fmt.Fprintln(stderr, "no model configured")
@@ -187,9 +217,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	mode := new(permission.Mode)
 	mode.SetManual(manual || !auto && spring.Approval == config.ApprovalManual)
 
-	proj := project.Find(cwd)
 	// Trouble with the saved answers never stops the app.
-	notes := cfg.Notes
+	notes := append(slices.Clone(cfg.Notes), agentNotes...)
 	saved, err := permission.OpenSaved(data, proj.Root)
 	if err != nil {
 		notes = append(notes, err.Error())
@@ -205,19 +234,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Project:  proj,
 	}
 
-	// Agents and skills: a bad file is skipped with a note, never fatal.
-	defs, errs := agents.Load(agents.LoadOptions{
-		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
-		ProjectDir: cwd, Source: spring.ConfigSource, Blocks: cfg.AgentBlocks,
-	})
-	for _, e := range errs {
-		notes = append(notes, e.Error())
-	}
-	dirs := proj.Up()
-	slices.Reverse(dirs) // farthest first
+	// Skills: a bad file is skipped with a note, never fatal.
 	allSkills, errs := skills.Discover(skills.DiscoverOptions{
 		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
-		ProjectDirs: dirs, Source: spring.SkillsSource, ExtraPaths: spring.SkillPaths,
+		ProjectDirs: projDirs, Source: spring.SkillsSource, ExtraPaths: spring.SkillPaths,
 	})
 	for _, e := range errs {
 		notes = append(notes, e.Error())
@@ -239,6 +259,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	defer runner.CloseWithin(ui.QuitWait)
 	ag.Runner = runner
 	ag.Tools = tool.NewRegistry(parentTools(runner, enabledSkills(allSkills, spring.SkillsDisabled))...)
+	if buildDef != nil {
+		// Sub-agents start from the plain config, not from BUILD's settings.
+		runner.SetBase(&agent.Base{Tools: ag.Tools, Extra: ag.Extra, Rules: ag.Rules})
+		ui.ApplyDef(ag, *buildDef)
+	}
 
 	if printMode {
 		printNotes(stderr, notes)

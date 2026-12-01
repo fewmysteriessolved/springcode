@@ -12,21 +12,19 @@ import (
 	"strings"
 
 	"github.com/tailscale/hujson"
-
-	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
 // uiKeys are the top-level keys that count whatever the config source is.
 var uiKeys = []string{"sidebar", "statusbar", "subagents", "skills"}
 
 // parse reads d.data. A value of the wrong type is left out with a note; bad
-// syntax is an error, and so is a reference in an agent's rules that can't
-// be read.
+// syntax is an error.
 func (d *doc) parse() error {
 	std, err := hujson.Standardize(bytes.Clone(d.data))
 	if err != nil {
 		return syntaxError(d.path, err)
 	}
+	d.std = std
 	if err := json.Unmarshal(std, &d.raw); err != nil {
 		return fmt.Errorf("%s: %s", d.path, reason(err))
 	}
@@ -42,9 +40,7 @@ func (d *doc) parse() error {
 	}
 	d.check()
 	flattenMCP(d.raw)
-	if d.tree, err = d.expandTree(); err != nil {
-		return err
-	}
+	d.tree = d.expandTree()
 	d.takeModel()
 	d.takeSkills()
 	resolveMCPPaths(d.tree, filepath.Dir(d.path))
@@ -138,21 +134,15 @@ func (d *doc) checkProvider(all map[string]any, key, id string) {
 	d.checkEntry(all, &rawProvider{}, key, id)
 }
 
-// expandTree is d.raw expanded. A file that can't be read is noted.
-func (d *doc) expandTree() (map[string]any, error) {
-	var bad error
-	var walk func(v any, path []string) any
-	walk = func(v any, path []string) any {
+// expandTree is d.raw expanded. A file that can't be read is noted. The
+// agent blocks are left as written: internal/agents expands them, once,
+// when it reads the rules and the other strings of each agent.
+func (d *doc) expandTree() map[string]any {
+	var walk func(v any, top string) any
+	walk = func(v any, top string) any {
 		switch t := v.(type) {
 		case string:
 			e := expand(d.path, t)
-			if len(path) > 2 && (path[0] == "agent" || path[0] == "agents") &&
-				slices.Contains([]string{"tools", "permission", "permissions"}, path[2]) {
-				if msg := e.problem(); msg != "" && bad == nil {
-					bad = d.ruleError(msg, path[:3]...)
-				}
-				return e.text
-			}
 			for _, p := range e.files {
 				d.note("cannot read %s", p)
 			}
@@ -160,31 +150,23 @@ func (d *doc) expandTree() (map[string]any, error) {
 		case map[string]any:
 			out := map[string]any{}
 			for _, k := range sortedKeys(t) {
-				out[k] = walk(t[k], append(slices.Clip(path), k))
+				if top == "" && (k == "agent" || k == "agents") {
+					out[k] = t[k]
+					continue
+				}
+				out[k] = walk(t[k], k)
 			}
 			return out
 		case []any:
 			out := make([]any, len(t))
 			for i, x := range t {
-				out[i] = walk(x, path)
+				out[i] = walk(x, top)
 			}
 			return out
 		}
 		return v
 	}
-	tree := walk(d.raw, nil).(map[string]any)
-	return tree, bad
-}
-
-// ruleError is an error about the rules at path.
-func (d *doc) ruleError(msg string, path ...string) error {
-	line := 1
-	if v, err := hujson.Parse(d.data); err == nil {
-		if at := FindPath(&v, path...); at != nil {
-			line += bytes.Count(d.data[:at.StartOffset], []byte("\n"))
-		}
-	}
-	return &permission.RuleError{File: d.path, Line: line, Key: strings.Join(path, "."), Msg: msg}
+	return walk(d.raw, "").(map[string]any)
 }
 
 // modelValue is one file's model. ref still has the variant of the short

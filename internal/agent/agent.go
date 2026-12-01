@@ -109,6 +109,8 @@ type Agent struct {
 	// Steps limits the tool rounds of one Run; 0 means no limit. When they
 	// are used up, one last request without tools asks for the report.
 	Steps int
+	// Temperature is sent with each request when not nil.
+	Temperature *float64
 	// Runner owns this agent's background sub-agents. Their finished
 	// reports join the history at the start of every request. nil means
 	// none.
@@ -255,6 +257,8 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 			Model:    a.Model,
 			Messages: append([]provider.Message{{Role: provider.System, Content: system}}, chat...),
 			Tools:    defs,
+
+			Temperature: a.Temperature,
 		}
 		ch, err := a.Provider.Stream(ctx, req)
 		if err != nil {

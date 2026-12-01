@@ -26,6 +26,19 @@ func RulesFrom(file string, obj []byte) ([]permission.Rule, error) {
 	return r.rules, nil
 }
 
+// AgentRules reads the rules of one agent's object, as RulesFrom does, except
+// that tools come back as a map of the tools the agent is offered, not as
+// rules. key (like "agent.g") is put before the key of an error, and line is
+// the line of file obj starts at, so that an error names the place in file.
+// With literal, {env:} and {file:} stay as written.
+func AgentRules(file, key string, line int, obj []byte, literal bool) (rules []permission.Rule, tools map[string]bool, err error) {
+	r := ruleReader{file: file, prefix: key, lineOffset: line - 1, literal: literal, toolMap: map[string]bool{}}
+	if err := r.read(obj); err != nil {
+		return nil, nil, err
+	}
+	return r.rules, r.toolMap, nil
+}
+
 // loadRules reads the rules of docs.
 func loadRules(docs []*doc) (permission.Set, error) {
 	set := permission.Set{Switches: map[string]permission.Rule{}}
@@ -49,11 +62,17 @@ func loadRules(docs []*doc) (permission.Set, error) {
 // ruleReader collects the rules of one JSON object.
 type ruleReader struct {
 	file     string
-	spring   bool // a springcode file
-	switches bool // the global one, which has the switches
+	prefix   string // before the key of an error
+	spring   bool   // a springcode file
+	switches bool   // the global one, which has the switches
 	src      []byte
 	home     string
 	rules    []permission.Rule
+	// For an agent (AgentRules): the line before src starts, whether to
+	// leave references alone, and where tools go instead of rules.
+	lineOffset int
+	literal    bool
+	toolMap    map[string]bool
 	// What takeSwitches needs of the rules read under permission: which are
 	// an action's string or the first entry of its map, where the members
 	// SetSwitch would write start, and where the rules start and end.
@@ -125,6 +144,10 @@ func (r *ruleReader) tools(v *hujson.Value) error {
 		case 'f':
 		default:
 			return r.err(&m.Value, key, "must be true or false")
+		}
+		if r.toolMap != nil {
+			r.toolMap[name] = effect == permission.Allow
+			continue
 		}
 		r.add(permission.NormalizeAction(name), "*", effect)
 	}
@@ -368,7 +391,7 @@ func (r *ruleReader) add(action, resource, effect string) {
 
 func (r *ruleReader) effect(v *hujson.Value, key string) (string, error) {
 	s, ok := stringOf(v)
-	e := expand(r.file, s)
+	e := r.expandRefs(s)
 	if msg := e.problem(); msg != "" {
 		return "", r.err(v, key, msg)
 	}
@@ -380,8 +403,20 @@ func (r *ruleReader) effect(v *hujson.Value, key string) (string, error) {
 }
 
 func (r *ruleReader) err(v *hujson.Value, key, msg string) error {
-	line := 1 + bytes.Count(r.src[:v.StartOffset], []byte("\n"))
+	line := 1 + r.lineOffset + bytes.Count(r.src[:v.StartOffset], []byte("\n"))
+	if r.prefix != "" {
+		key = r.prefix + "." + key
+	}
 	return &permission.RuleError{File: r.file, Line: line, Key: key, Msg: msg}
+}
+
+// expandRefs is s with its references put in, or as written for a literal
+// reader.
+func (r *ruleReader) expandRefs(s string) expanded {
+	if r.literal {
+		return expanded{text: s}
+	}
+	return expand(r.file, s)
 }
 
 // stricter reports whether effect a is stricter than b.
@@ -400,7 +435,7 @@ func (r *ruleReader) nameOf(m *hujson.ObjectMember, parent string) (key, name st
 
 // expand expands s, the action or resource at v.
 func (r *ruleReader) expand(v *hujson.Value, key, s string) (string, error) {
-	e := expand(r.file, s)
+	e := r.expandRefs(s)
 	if msg := e.problem(); msg != "" {
 		return "", r.err(v, key, msg)
 	}

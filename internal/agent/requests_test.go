@@ -139,7 +139,7 @@ func TestSubagentOpaqueBlocked(t *testing.T) {
 		return textReply("done")
 	}}
 	def := museDef()
-	def.Permission = map[string]string{"bash": "deny"}
+	def.Rules = []permission.Rule{{Action: "shell", Resource: "*", Effect: "deny"}}
 	r := newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
 	col := collect(t, r, nil)
 	id, err := r.Start(context.Background(), "muse", "d", "p", "", true)

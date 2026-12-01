@@ -36,6 +36,8 @@ type Request struct {
 	Model    string
 	Messages []Message
 	Tools    []ToolDef
+	// Temperature is sent as "temperature" when not nil, 0 included.
+	Temperature *float64
 }
 
 type EventKind int

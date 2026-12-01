@@ -187,7 +187,7 @@ func TestAgentBlocksAndMaxParallel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.AgentBlocks) != 2 || cfg.AgentBlocks[0]["a"] == nil || cfg.AgentBlocks[1]["b"] == nil {
+	if len(cfg.AgentBlocks) != 2 || cfg.AgentBlocks[0].Agents[0].Name != "a" || cfg.AgentBlocks[1].Agents[0].Name != "b" {
 		t.Fatalf("blocks = %v", cfg.AgentBlocks)
 	}
 	if spring.MaxParallel != 5 {

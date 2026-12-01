@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -21,10 +22,10 @@ type Config struct {
 	MCP         map[string]MCPServer
 	Permissions permission.Set
 	Keybinds    map[string]string
-	// AgentBlocks holds the raw `agent` and `agents` blocks (name to agent
-	// object), one per config file in file order, the older `agent` block
-	// before `agents` within a file. internal/agents parses them.
-	AgentBlocks []map[string]json.RawMessage
+	// AgentBlocks holds the `agent` and `agents` blocks of the config files
+	// in file order, the older `agent` block before `agents` within a file.
+	// internal/agents reads them.
+	AgentBlocks []AgentBlock
 	// Notes say what was skipped or is not applied.
 	Notes []string
 	// modelWritten is Model as written when a {file:} reference made it.
@@ -112,7 +113,7 @@ func buildConfig(docs []*doc) *Config {
 			cfg.Model, cfg.Variant, cfg.modelWritten = d.model.ref, d.model.variant, d.model.written
 		}
 		// Agents replace by name, so the files are kept apart rather than merged.
-		cfg.AgentBlocks = append(cfg.AgentBlocks, agentBlocks(d.tree)...)
+		cfg.AgentBlocks = append(cfg.AgentBlocks, d.agentBlocks()...)
 	}
 	markMCP(cfg, docs)
 	return cfg
@@ -371,23 +372,83 @@ func normalize(tree map[string]any) *Config {
 	return cfg
 }
 
-// agentBlocks returns the `agent` and `agents` blocks of one file's tree,
-// the older `agent` first so `agents` wins.
-func agentBlocks(tree map[string]any) []map[string]json.RawMessage {
-	var out []map[string]json.RawMessage
+// AgentBlock is one `agent` or `agents` block of a config file, kept as
+// written: nothing in it is expanded, so that internal/agents expands the
+// rules of an agent once, as one object.
+type AgentBlock struct {
+	File   string // the config file
+	Key    string // "agent" or "agents"
+	Agents []AgentEntry
+}
+
+// AgentEntry is one agent of a block.
+type AgentEntry struct {
+	Name string
+	// Raw is the agent's value as plain JSON, as written otherwise: the
+	// order of its keys is the file's.
+	Raw []byte
+	// Line is the line of the file Raw starts at.
+	Line int
+}
+
+// agentBlocks returns the `agent` and `agents` blocks of d, the older
+// `agent` first so `agents` wins. A block of the wrong type was dropped by
+// check.
+func (d *doc) agentBlocks() []AgentBlock {
+	var out []AgentBlock
 	for _, key := range []string{"agent", "agents"} {
-		m, ok := tree[key].(map[string]any)
-		if !ok {
+		if _, ok := d.raw[key].(map[string]any); !ok {
 			continue
 		}
-		block := map[string]json.RawMessage{}
-		for name, v := range m {
-			if b, err := json.Marshal(v); err == nil {
-				block[name] = b
+		for _, raw := range membersOf(d.std, key) {
+			if b := d.agentBlock(key, raw); len(b.Agents) > 0 {
+				out = append(out, b)
 			}
 		}
-		if len(block) > 0 {
-			out = append(out, block)
+	}
+	return out
+}
+
+func (d *doc) agentBlock(key string, block member) AgentBlock {
+	b := AgentBlock{File: d.path, Key: key}
+	if !bytes.HasPrefix(block.value, []byte("{")) {
+		return b
+	}
+	for _, m := range membersOf(block.value, "") {
+		line := 1 + bytes.Count(d.std[:block.at+m.at], []byte("\n"))
+		b.Agents = append(b.Agents, AgentEntry{Name: m.name, Raw: m.value, Line: line})
+	}
+	return b
+}
+
+// member is one entry of a JSON object: its key, its value, and the offset
+// of the value.
+type member struct {
+	name  string
+	value []byte
+	at    int
+}
+
+// membersOf is the entries of the JSON object std, in order; with a key, only
+// those with it.
+func membersOf(std []byte, key string) []member {
+	dec := json.NewDecoder(bytes.NewReader(std))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil
+	}
+	var out []member
+	for dec.More() {
+		t, err := dec.Token()
+		name, ok := t.(string)
+		if err != nil || !ok {
+			return out
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return out
+		}
+		if key == "" || name == key {
+			out = append(out, member{name, raw, int(dec.InputOffset()) - len(raw)})
 		}
 	}
 	return out

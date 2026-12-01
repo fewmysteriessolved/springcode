@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -585,8 +586,10 @@ func (a *app) toggleBar() tea.Cmd {
 }
 
 // rule is an action's effect: a change waiting for the turn to end, else the
-// agent's rules. file names the config file that keeps its switch from
-// deciding it, if one does: a project file, or the list in the switches' own.
+// main agent's rules, those of the agent whose settings are applied included.
+// file says what keeps the switch from deciding it, if anything does: the
+// agent's own rule ("agent NAME"), a project file, or the file whose rule
+// stops the springcode file's switch from working.
 func (a *app) rule(action string) (effect, file string) {
 	if d, ok := a.pendingRules[action]; ok {
 		return d, ""
@@ -595,7 +598,11 @@ func (a *app) rule(action string) (effect, file string) {
 	if a.deps.Agent != nil {
 		rules = a.deps.Agent.Rules
 	}
-	effect, source := rules.Switch(action)
+	by := rules.Deciding(action)
+	effect, source := by.Effect, by.Source
+	if d := a.curDef(); d != nil && slices.Contains(d.Rules, by) {
+		return effect, "agent " + d.Name
+	}
 	if a.deps.Config == nil {
 		return effect, ""
 	}
@@ -606,10 +613,7 @@ func (a *app) rule(action string) (effect, file string) {
 		}
 	}
 	if r, ok := set.Locked[action]; ok {
-		if source == "" {
-			source = r.Source
-		}
-		return effect, filepath.Base(source)
+		return effect, filepath.Base(r.Source)
 	}
 	return effect, ""
 }
@@ -778,12 +782,15 @@ func (a *app) applySkills() {
 		}
 		return tool.NewRegistry(ts...)
 	}
-	if d, ok := a.primary(a.applied); ok {
-		a.base.tools = replace(a.base.tools)
-		a.syncRunnerBase()
-		a.filterAgentTools(d)
-	} else {
+	if !a.pinned && !a.entered { // the main agent is the plain setup
 		ag.Tools = replace(ag.Tools)
+	} else {
+		a.plain.tools = replace(a.plain.tools)
+		ag.Tools, ag.Extra = a.toolsOf(a.curDef())
+		if a.entered {
+			a.saved.tools, a.saved.extra = a.toolsOf(a.buildDef())
+		}
+		a.syncRunnerBase()
 	}
 	a.usage = a.estimateUsage()
 }

@@ -1,13 +1,13 @@
 package agents
 
 import (
-	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
@@ -34,11 +34,30 @@ type dirs struct{ oc, sp, proj string }
 
 func newDirs(t *testing.T) dirs {
 	d := t.TempDir()
-	return dirs{oc: filepath.Join(d, "oc"), sp: filepath.Join(d, "sp"), proj: filepath.Join(d, "proj")}
+	proj := filepath.Join(d, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dirs{oc: filepath.Join(d, "oc"), sp: filepath.Join(d, "sp"), proj: proj}
 }
 
 func (d dirs) opts(src string) LoadOptions {
-	return LoadOptions{OpencodeGlobal: d.oc, SpringGlobal: d.sp, ProjectDir: d.proj, Source: src}
+	return LoadOptions{OpencodeGlobal: d.oc, SpringGlobal: d.sp, ProjectDirs: []string{d.proj}, Source: src}
+}
+
+// withConfig writes the opencode config file of the global folder, loads the
+// config as main does and returns the options with its agent blocks.
+func (d dirs) withConfig(t *testing.T, json string) LoadOptions {
+	t.Helper()
+	file := filepath.Join(d.oc, "opencode.json")
+	write(t, file, json)
+	cfg, _, err := config.LoadAll(config.LoadOptions{OpencodeGlobal: file, SpringGlobal: filepath.Join(d.sp, "springcode.json"), ProjectDir: d.proj})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := d.opts("")
+	o.Blocks = cfg.AgentBlocks
+	return o
 }
 
 func find(defs []Def, name string) *Def {
@@ -50,13 +69,22 @@ func find(defs []Def, name string) *Def {
 	return nil
 }
 
-func block(t *testing.T, s string) map[string]json.RawMessage {
-	t.Helper()
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(s), &m); err != nil {
-		t.Fatal(err)
+func rules(rs []permission.Rule) string {
+	var out []string
+	for _, r := range rs {
+		out = append(out, r.Action+"|"+r.Resource+"|"+r.Effect)
 	}
-	return m
+	return strings.Join(out, " ")
+}
+
+func ruleErr(errs []error) *permission.RuleError {
+	for _, e := range errs {
+		var re *permission.RuleError
+		if errors.As(e, &re) {
+			return re
+		}
+	}
+	return nil
 }
 
 func TestLoadMarkdown(t *testing.T) {
@@ -107,7 +135,7 @@ body`)
 	}
 	a, b := find(defs, "a"), find(defs, "b")
 	if a.Steps != 7 || a.Temperature == nil || *a.Temperature != 0.2 || !a.Hidden ||
-		a.Tools["edit"] || !a.Tools["grep"] || a.Permission["bash"] != "ask" {
+		a.Tools["edit"] || !a.Tools["grep"] || rules(a.Rules) != "shell|*|ask edit|*|deny" {
 		t.Fatalf("a = %+v", a)
 	}
 	if a.IsPrimary() || !a.IsSub() {
@@ -128,25 +156,248 @@ func TestPrecedence(t *testing.T) {
 	write(t, filepath.Join(d.proj, ".opencode", "agents", "x.md"), "---\ndescription: project\n---\nP")
 	write(t, filepath.Join(d.oc, "agents", "y.md"), "---\ndescription: y global\n---\nG")
 	write(t, filepath.Join(d.proj, ".opencode", "agents", "y.md"), "---\ndescription: y project\n---\nP")
-	opts := d.opts("")
-	defs, _ := Load(opts)
-	if x := find(defs, "x"); x.Description != "project" {
+	defs, _ := Load(d.opts(""))
+	if x := find(defs, "x"); x.Description != "project" || x.Prompt != "P" {
 		t.Fatalf("project file should beat globals: %+v", x)
 	}
-	opts.Blocks = []map[string]json.RawMessage{
-		block(t, `{"x": {"description": "block one", "prompt": "B1"}}`),
-		block(t, `{"x": {"description": "block two", "prompt": "B2"}}`),
-	}
+	opts := d.withConfig(t, `{"agent": {"x": {"description": "block one", "prompt": "B1"}},
+		"agents": {"x": {"description": "block two", "prompt": "B2"}}}`)
 	defs, errs := Load(opts)
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}
 	x := find(defs, "x")
-	if x.Description != "block two" || x.Prompt != "B2" || x.Source != "config" {
-		t.Fatalf("config block should win, later block last: %+v", x)
+	if x.Description != "block two" || x.Prompt != "B2" || x.Source != filepath.Join(d.oc, "opencode.json") {
+		t.Fatalf("config block should win, `agents` last: %+v", x)
 	}
 	if y := find(defs, "y"); y.Description != "y project" {
 		t.Fatalf("y = %+v", y)
+	}
+}
+
+// A field that is set replaces; the others stay.
+func TestMergeFields(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "muse.md"), `---
+description: global
+mode: primary
+model: p/m#high
+steps: 9
+temperature: 0.5
+tools:
+  edit: false
+  grep: true
+---
+global prompt`)
+	write(t, filepath.Join(d.proj, ".opencode", "agent", "muse.md"), "---\ntools:\n  grep: false\n  read: true\nhidden: true\n---\n")
+	opts := d.withConfig(t, `{"agent": {"muse": {"steps": 3, "model": {"providerID": "q", "model": "n"}}}}`)
+	defs, errs := Load(opts)
+	m := find(defs, "muse")
+	if m == nil {
+		t.Fatal(errs)
+	}
+	if m.Description != "global" || m.Mode != "primary" || m.Prompt != "global prompt" || m.Steps != 3 ||
+		m.Model != "q/n" || m.Variant != "" || *m.Temperature != 0.5 || !m.Hidden {
+		t.Errorf("muse = %+v", m)
+	}
+	if len(m.Tools) != 3 || m.Tools["edit"] || m.Tools["grep"] || !m.Tools["read"] {
+		t.Errorf("tools merge per key: %v", m.Tools)
+	}
+}
+
+// A later file that sets only the model leaves the earlier deny.
+func TestMergeKeepsDeny(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "muse.md"), "---\ndescription: d\npermission:\n  bash:\n    \"rm *\": deny\n---\n")
+	write(t, filepath.Join(d.proj, ".opencode", "agents", "muse.md"), "---\nmodel: p/m\npermission:\n  bash: allow\n---\n")
+	opts := d.withConfig(t, `{"agent": {"muse": {"model": "q/n"}}}`)
+	defs, _ := Load(opts)
+	m := find(defs, "muse")
+	if m.Model != "q/n" || rules(m.Rules) != "shell|rm *|deny shell|*|allow" {
+		t.Fatalf("muse = %+v", m)
+	}
+	if m.Rules[0].Source != filepath.Join(d.oc, "agents", "muse.md") {
+		t.Errorf("source %q", m.Rules[0].Source)
+	}
+}
+
+func TestDisabledThenRedefined(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "x.md"), "---\ndescription: old\nmodel: p/m\npermission:\n  bash: deny\n---\nold")
+	write(t, filepath.Join(d.proj, ".opencode", "agents", "x.md"), "---\ndisabled: true\n---\n")
+	defs, errs := Load(d.opts(""))
+	if len(errs) != 0 || len(defs) != 0 {
+		t.Fatalf("%v %+v", errs, defs)
+	}
+	opts := d.withConfig(t, `{"agents": {"x": {"description": "new"}}}`)
+	defs, _ = Load(opts)
+	x := find(defs, "x")
+	if x == nil || x.Description != "new" || x.Model != "" || x.Prompt != "" || len(x.Rules) != 0 {
+		t.Fatalf("a later file defines it afresh: %+v", x)
+	}
+	// disabled: false is a field like another.
+	write(t, filepath.Join(d.proj, ".opencode", "agents", "x.md"), "---\ndisabled: false\n---\n")
+	defs, _ = Load(d.opts(""))
+	if x := find(defs, "x"); x == nil || x.Description != "old" || len(x.Rules) != 1 {
+		t.Fatalf("x = %+v", x)
+	}
+}
+
+func TestNestedAndSingularFolders(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agent", "one.md"), "---\ndescription: one\n---\n")
+	write(t, filepath.Join(d.oc, "agents", "team", "rev.md"), "---\ndescription: rev\n---\n")
+	write(t, filepath.Join(d.oc, "agents", "team", "deep", "x.md"), "---\ndescription: x\n---\n")
+	write(t, filepath.Join(d.oc, "agents", "named.md"), "---\nname: other/name\ndescription: n\n---\n")
+	write(t, filepath.Join(d.oc, "agents", "spaced.md"), "---\nname: two words\ndescription: n\n---\n")
+	write(t, filepath.Join(d.oc, "agents", "not-md.txt"), "x")
+	defs, errs := Load(d.opts(""))
+	var names []string
+	for _, def := range defs {
+		names = append(names, def.Name)
+	}
+	if got := strings.Join(names, ","); got != "one,other/name,team/deep/x,team/rev" {
+		t.Errorf("names %s", got)
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "spaced.md") || !strings.Contains(errs[0].Error(), "no spaces") {
+		t.Errorf("errs %v", errs)
+	}
+}
+
+// Spec case 9: permissions, system, disabled and a model object.
+func TestV2Keys(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "v2.md"), `---
+description: v2
+model: {providerID: p, model: m, variant: high}
+permissions:
+  - {action: bash, resource: "rm *", effect: deny}
+  - {action: read, resource: "~/x", effect: ask}
+system: be v2
+---
+`)
+	write(t, filepath.Join(d.oc, "agents", "gone.md"), "---\ndescription: d\n---\n")
+	opts := d.withConfig(t, `{"agents": {
+		"gone": {"disabled": true},
+		"blk": {"description": "b", "system": "sys", "variant": "low", "model": "a/b",
+			"permissions": [{"action": "write", "resource": "*", "effect": "deny"}]}}}`)
+	defs, errs := Load(opts)
+	v := find(defs, "v2")
+	if v == nil || v.Model != "p/m" || v.Variant != "high" || v.Prompt != "be v2" ||
+		rules(v.Rules) != "shell|rm *|deny read|"+os.Getenv("HOME")+"/x|ask" {
+		t.Fatalf("v2 = %+v (%v)", v, errs)
+	}
+	b := find(defs, "blk")
+	if b == nil || b.Prompt != "sys" || b.Variant != "low" || rules(b.Rules) != "edit|*|deny" || find(defs, "gone") != nil {
+		t.Fatalf("blk = %+v", b)
+	}
+}
+
+// The order of a map in front matter is the order of the rules.
+func TestRuleOrderYAML(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "o.md"), "---\ndescription: d\npermission:\n  bash:\n    \"*\": ask\n    \"rm *\": deny\n    \"git *\": allow\n---\n")
+	defs, errs := Load(d.opts(""))
+	if len(errs) != 0 || rules(find(defs, "o").Rules) != "shell|*|ask shell|rm *|deny shell|git *|allow" {
+		t.Fatalf("%v %v", errs, rules(find(defs, "o").Rules))
+	}
+}
+
+func TestBadAgentRuleFatal(t *testing.T) {
+	t.Setenv("EMPTY", "")
+	t.Setenv("SPRINGCODE_UNSET", "")
+	os.Unsetenv("SPRINGCODE_UNSET")
+	for _, c := range []struct{ json, key, msg string }{
+		{`{"agent": {"g": {"permission": {"{file:act}": "deny"}}}}`, "agent.g.permission.{file:act}", "cannot read act"},
+		{`{"agent": {"g": {"tools": {"{env:SPRINGCODE_UNSET}": false}}}}`, "agent.g.tools.{env:SPRINGCODE_UNSET}", "SPRINGCODE_UNSET is not set"},
+		{`{"agents": {"g": {"permission": {"bash": "{env:EMPTY}"}}}}`, "agents.g.permission.bash", `must be "allow", "ask" or "deny"`},
+		{`{"agents": {"g": {"permission": {"bash": {"{env:EMPTY}": "deny"}}}}}`, "agents.g.permission.bash.{env:EMPTY}", "must not be empty"},
+		{`{"agents": {"g": {"permission": {"bash": "maybe"}}}}`, "agents.g.permission.bash", `must be "allow", "ask" or "deny"`},
+		{"{\n\"agents\": {\n\"g\": {\"permissions\": [{\"action\": \"x\", \"resource\": \"\", \"effect\": \"deny\"}]}}}", "agents.g.permissions[0].resource", "must not be empty"},
+	} {
+		d := newDirs(t)
+		_, errs := Load(d.withConfig(t, c.json))
+		re := ruleErr(errs)
+		if re == nil || re.Key != c.key || re.Msg != c.msg || re.File != filepath.Join(d.oc, "opencode.json") {
+			t.Errorf("%s: %v", c.json, errs)
+		}
+	}
+	// A line in a multi-line block.
+	d := newDirs(t)
+	_, errs := Load(d.withConfig(t, "{\n\"agents\": {\n\"g\": {\"permissions\": [{\"action\": \"x\", \"resource\": \"\", \"effect\": \"deny\"}]}}}"))
+	if re := ruleErr(errs); re == nil || re.Line != 3 {
+		t.Errorf("%v", errs)
+	}
+	// Front matter: literal, but still a rule error when malformed.
+	d = newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "f.md"), "---\ndescription: d\npermission:\n  bash: maybe\n---\n")
+	_, errs = Load(d.opts(""))
+	if re := ruleErr(errs); re == nil || re.Key != "permission.bash" || re.Line != 4 {
+		t.Errorf("%v", errs)
+	}
+	d = newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "f.md"), "---\ndescription: d\npermission:\n  read:\n    \"{env:HOME}/x\": deny\n---\n")
+	defs, errs := Load(d.opts(""))
+	if len(errs) != 0 || find(defs, "f").Rules[0].Resource != "{env:HOME}/x" {
+		t.Errorf("front matter stays literal: %v", errs)
+	}
+}
+
+// A reference in a rule is expanded once, relative to its config file.
+func TestRuleRefsExpandOnce(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "act"), "bash")
+	write(t, filepath.Join(d.oc, "pat"), "{file:act}")
+	defs, errs := Load(d.withConfig(t, `{"agent": {"g": {"permission": {"{file:act}": {"{file:pat}": "deny"}}}}}`))
+	if len(errs) != 0 || rules(find(defs, "g").Rules) != "shell|{file:act}|deny" {
+		t.Fatalf("%v %v", errs, find(defs, "g"))
+	}
+}
+
+// A bad non-rule value drops its field with a note, not the agent.
+func TestBadValueSkipsField(t *testing.T) {
+	d := newDirs(t)
+	opts := d.withConfig(t, `{"agent": {"g": {"description": "ok", "steps": "many", "temperature": "hot",
+		"mode": "bogus", "model": 3, "hidden": "yes", "Description": "wrong case"}, "n": 5}}`)
+	defs, errs := Load(opts)
+	g := find(defs, "g")
+	if g == nil || g.Description != "ok" || g.Steps != DefaultSteps || g.Temperature != nil || g.Mode != ModeAll || g.Model != "" || g.Hidden {
+		t.Fatalf("g = %+v", g)
+	}
+	if find(defs, "n") != nil || len(errs) != 6 {
+		t.Fatalf("%d errors: %v", len(errs), errs)
+	}
+	for _, e := range errs {
+		if strings.Contains(e.Error(), "many") || strings.Contains(e.Error(), "hot") {
+			t.Errorf("value in note: %v", e)
+		}
+	}
+	if !strings.Contains(errs[0].Error(), "agent g: skipped hidden") && !strings.Contains(errs[0].Error(), "agent g") {
+		t.Errorf("%v", errs[0])
+	}
+}
+
+func TestFilePrompt(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "p.txt"), "from file\n")
+	write(t, filepath.Join(d.oc, "agents", "f.md"), "---\ndescription: d\nprompt: \"{file:./p.txt}\"\n---\n")
+	write(t, filepath.Join(d.oc, "q.txt"), "from block\n")
+	opts := d.withConfig(t, `{"agent": {"g": {"description": "d {file:q.txt}", "prompt": "says {file:./q.txt}"},
+		"h": {"prompt": "{file:./nope.txt}", "description": "kept"}}}`)
+	defs, errs := Load(opts)
+	if p := find(defs, "f").Prompt; p != "from file" {
+		t.Fatalf("f prompt = %q", p)
+	}
+	if g := find(defs, "g"); g.Prompt != "says from block" || g.Description != "d from block" {
+		t.Fatalf("g = %+v", g)
+	}
+	if h := find(defs, "h"); h == nil || h.Prompt != "" || h.Description != "kept" || len(errs) != 1 || !strings.Contains(errs[0].Error(), "agent h: skipped prompt: cannot read ./nope.txt") {
+		t.Fatalf("h = %+v %v", h, errs)
+	}
+	write(t, filepath.Join(d.oc, "agents", "m.md"), "---\ndescription: d\nprompt: \"{file:./nope.txt}\"\n---\n")
+	defs, errs = Load(d.opts(""))
+	if len(errs) != 1 || find(defs, "m") != nil {
+		t.Fatalf("missing prompt file should skip: %v", errs)
 	}
 }
 
@@ -175,29 +426,25 @@ func TestConfigSourceFilters(t *testing.T) {
 	}
 }
 
-func TestFilePrompt(t *testing.T) {
+func TestProjectDirsFarthestFirst(t *testing.T) {
 	d := newDirs(t)
-	write(t, filepath.Join(d.oc, "agents", "p.txt"), "from file\n")
-	write(t, filepath.Join(d.oc, "agents", "f.md"),
-		"---\ndescription: d\nprompt: \"{file:./p.txt}\"\n---\n")
-	opts := d.opts("")
-	opts.Blocks = []map[string]json.RawMessage{
-		block(t, `{"g": {"description": "d", "prompt": "says {file:./q.txt}"}}`)}
-	defs, errs := Load(opts)
+	far, near := filepath.Join(d.proj, "far"), filepath.Join(d.proj, "far", "near")
+	write(t, filepath.Join(far, ".opencode", "agents", "x.md"), "---\ndescription: far\n---\n")
+	write(t, filepath.Join(near, ".opencode", "agents", "x.md"), "---\ndescription: near\n---\n")
+	o := d.opts("")
+	o.ProjectDirs = []string{far, near}
+	if x := find(mustLoad(t, o), "x"); x.Description != "near" {
+		t.Errorf("%+v", x)
+	}
+}
+
+func mustLoad(t *testing.T, o LoadOptions) []Def {
+	t.Helper()
+	defs, errs := Load(o)
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	if p := find(defs, "f").Prompt; p != "from file" {
-		t.Fatalf("f prompt = %q", p)
-	}
-	if p := find(defs, "g").Prompt; p != "says {file:./q.txt}" {
-		t.Fatalf("g prompt = %q (the config loader has expanded blocks)", p)
-	}
-	write(t, filepath.Join(d.oc, "agents", "m.md"), "---\ndescription: d\nprompt: \"{file:./nope.txt}\"\n---\n")
-	defs, errs = Load(d.opts(""))
-	if len(errs) != 1 || find(defs, "m") != nil {
-		t.Fatalf("missing prompt file should skip: %v", errs)
-	}
+	return defs
 }
 
 func TestBadYAMLSkipped(t *testing.T) {
@@ -224,38 +471,26 @@ func TestMissingDescriptionSubagentSkipped(t *testing.T) {
 	if find(defs, "s") != nil || find(defs, "ok") == nil {
 		t.Fatalf("defs = %+v", defs)
 	}
-}
-
-func TestDisableDrops(t *testing.T) {
-	d := newDirs(t)
-	write(t, filepath.Join(d.oc, "agents", "x.md"), "---\ndescription: d\n---\n")
-	write(t, filepath.Join(d.oc, "agents", "z.md"), "---\ndescription: d\n---\n")
-	write(t, filepath.Join(d.proj, ".opencode", "agents", "z.md"), "---\ndescription: d\ndisable: true\n---\n")
-	opts := d.opts("")
-	opts.Blocks = []map[string]json.RawMessage{block(t, `{"x": {"disable": true}}`)}
-	defs, errs := Load(opts)
-	if len(errs) != 0 {
-		t.Fatal(errs)
-	}
-	if len(defs) != 0 {
-		t.Fatalf("defs = %+v", defs)
+	// Checked after merging: a later file may give the description.
+	write(t, filepath.Join(d.proj, ".opencode", "agents", "s.md"), "---\ndescription: now\n---\n")
+	defs, errs = Load(d.opts(""))
+	if len(errs) != 0 || find(defs, "s") == nil {
+		t.Fatalf("%v %+v", errs, defs)
 	}
 }
 
 func TestV1AgentBlock(t *testing.T) {
 	// opencode's older block: maxSteps, tools and a bare-string permission.
 	d := newDirs(t)
-	opts := d.opts("")
-	opts.Blocks = []map[string]json.RawMessage{block(t, `{
+	defs, errs := Load(d.withConfig(t, `{"agent": {
 	  "review": {"description": "reviews", "mode": "subagent", "model": "p/m",
 	    "prompt": "Review.", "maxSteps": 4, "tools": {"write": false},
-	    "permission": {"edit": "deny"}, "temperature": 0}}`)}
-	defs, errs := Load(opts)
+	    "permission": {"edit": "deny"}, "temperature": 0}}}`))
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}
 	r := find(defs, "review")
-	if r == nil || r.Steps != 4 || r.Tools["write"] || r.Permission["edit"] != "deny" ||
+	if r == nil || r.Steps != 4 || r.Tools["write"] || rules(r.Rules) != "edit|*|deny" ||
 		r.Temperature == nil || *r.Temperature != 0 || r.Model != "p/m" || r.IsPrimary() {
 		t.Fatalf("review = %+v", r)
 	}
@@ -264,21 +499,43 @@ func TestV1AgentBlock(t *testing.T) {
 func TestNoDescriptionNotSub(t *testing.T) {
 	d := newDirs(t)
 	write(t, filepath.Join(d.oc, "agents", "n.md"), "---\nmode: all\n---\nbody")
-	defs, errs := Load(d.opts(""))
-	if len(errs) != 0 {
-		t.Fatal(errs)
-	}
-	n := find(defs, "n")
+	n := find(mustLoad(t, d.opts("")), "n")
 	if n == nil || n.IsSub() || !n.IsPrimary() {
 		t.Fatalf("n = %+v", n)
 	}
 }
 
-func TestPermissionRules(t *testing.T) {
-	got := Def{Permission: map[string]string{"read": "bogus", "bash": "deny", "*": "allow", "edit": "deny", "write": "allow"}}.PermissionRules()
-	want := []permission.Rule{{Action: "*", Resource: "*", Effect: "allow"},
-		{Action: "shell", Resource: "*", Effect: "deny"}, {Action: "edit", Resource: "*", Effect: "deny"}}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("got %v", got)
+// build and plan: settings apply to the modes, never offered, no step limit.
+func TestBuiltinAgents(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "Build.md"), "---\nmode: subagent\nhidden: true\ndisabled: true\nmodel: p/m\npermission:\n  bash: ask\n---\nbuild prompt")
+	opts := d.withConfig(t, `{"agent": {"PLAN": {"steps": 4, "temperature": 0.1}, "build": {"steps": 6}}}`)
+	defs, errs := Load(opts)
+	b, p := find(defs, "build"), find(defs, "plan")
+	if b == nil || p == nil || len(defs) != 2 {
+		t.Fatalf("%+v", defs)
+	}
+	if b.Model != "p/m" || b.Prompt != "build prompt" || b.Steps != 6 || rules(b.Rules) != "shell|*|ask" || b.Hidden {
+		t.Errorf("build = %+v", b)
+	}
+	if p.Steps != 4 || *p.Temperature != 0.1 || b.IsPrimary() || b.IsSub() || p.IsSub() || !b.IsBuiltin() {
+		t.Errorf("plan = %+v", p)
+	}
+	notes := 0
+	for _, e := range errs {
+		if strings.Contains(e.Error(), "ignored for BUILD and PLAN") {
+			notes++
+		}
+	}
+	if notes != 3 {
+		t.Errorf("%d notes: %v", notes, errs)
+	}
+	write(t, filepath.Join(d.oc, "agents", "plain.md"), "---\ndescription: d\n---\n")
+	defs, _ = Load(d.opts(""))
+	if x := find(defs, "plain"); x.Steps != DefaultSteps {
+		t.Errorf("%+v", x)
+	}
+	if b := find(defs, "build"); b.Steps != 0 {
+		t.Errorf("no limit unless set: %+v", b)
 	}
 }

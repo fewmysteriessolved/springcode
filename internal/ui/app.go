@@ -78,14 +78,18 @@ type app struct {
 	cancel    context.CancelFunc
 	events    chan agent.Event
 
-	mode          string // modeBuild, modePlan or a primary agent's name
-	applied       string // the mode the agent was last set up for
-	base          baseAgent
-	agentRef      string // model ref a primary agent switched to; "" none
-	sidebarHidden bool   // /sidebar toggle, this run only
-	statusbarOff  bool   // /statusbar toggle, this run only
-	slashSel      int    // selected row of the slash list
-	slashOff      string // input text for which esc closed the slash list
+	mode          string      // modeBuild, modePlan or a primary agent's name
+	applied       string      // the mode the agent was last set up for
+	plain         baseAgent   // the setup before any agent's settings, see plainSetup
+	saved         baseAgent   // the setup to restore when the entered agent is left
+	entered       bool        // an agent's settings are applied over plain (not BUILD's)
+	entry         *agents.Def // that agent
+	pinned        bool        // the Runner was given plain at startup (BUILD has settings)
+	agentRef      string      // model ref an agent switched to; "" none
+	sidebarHidden bool        // /sidebar toggle, this run only
+	statusbarOff  bool        // /statusbar toggle, this run only
+	slashSel      int         // selected row of the slash list
+	slashOff      string      // input text for which esc closed the slash list
 	menu          *cmdMenu
 	exitArmed     bool // first idle ctrl+c pressed
 	exitSeq       int  // counts armings, so a stale timer is ignored
@@ -161,6 +165,14 @@ func New(d Deps) tea.Model {
 		now:          time.Now,
 	}
 	a.chat.now = func() time.Time { return a.now() }
+	if d.Runner != nil {
+		// main gives the Runner the plain setup when `build` has settings of
+		// its own, which Agent then has applied.
+		if b := d.Runner.Base(); b != nil {
+			a.pinned = true
+			a.plain = baseAgent{tools: b.Tools, extra: b.Extra, rules: b.Rules}
+		}
+	}
 	if d.StartTracker == nil {
 		a.filesErr = errNoTracker
 	}

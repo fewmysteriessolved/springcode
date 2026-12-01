@@ -191,13 +191,15 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 		Provider: prov,
 		Model:    model,
 		Tools:    tool.NewRegistry(filterTools(tools.List(), allowed)...),
-		Rules:    rules.With(d.PermissionRules()),
+		Rules:    rules.With(d.Rules),
 		Session:  sess,
 		Dir:      p.Dir,
 		Project:  p.Project,
 		Plan:     p.Plan,
 		Prompt:   d.Prompt,
 		Steps:    d.Steps,
+
+		Temperature: d.Temperature,
 	}
 	if extra != nil {
 		ag.Extra = func() []tool.Tool { return filterTools(extra(), allowed) }
@@ -215,8 +217,9 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 	return c.id, nil
 }
 
-// Base is the main agent's own setup (BUILD): the tools, MCP tools and
-// rules sub-agents start from, whatever primary agent runs the main chat.
+// Base is the plain setup sub-agents start from: the tools, MCP tools and
+// rules of the config, whatever agent (BUILD with settings of its own, PLAN
+// or a primary agent) runs the main chat.
 type Base struct {
 	Tools *tool.Registry
 	Extra func() []tool.Tool
@@ -229,6 +232,13 @@ func (r *Runner) SetBase(b *Base) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.base = b
+}
+
+// Base is the setup set by SetBase, nil when there is none.
+func (r *Runner) Base() *Base {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.base
 }
 
 var errClosed = errors.New("sub-agents are shut down")

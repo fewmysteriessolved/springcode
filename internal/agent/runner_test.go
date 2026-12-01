@@ -720,7 +720,7 @@ func TestChildPermissionsOverlay(t *testing.T) {
 		return textReply("done")
 	}}
 	def := museDef()
-	def.Permission = map[string]string{"bash": "allow", "grep": "deny"}
+	def.Rules = []permission.Rule{{Action: "shell", Resource: "*", Effect: "allow"}, {Action: "grep", Resource: "*", Effect: "deny"}}
 	var r *Runner
 	var asked atomic.Int32
 	var bad atomic.Value
@@ -1153,5 +1153,74 @@ func TestAlwaysUnknownSubagent(t *testing.T) {
 	r := newRunner(t, a, nil, nil, 1, nil)
 	if r.Always("nosuch", []permission.Request{{Action: "edit"}}) == nil {
 		t.Error("no error")
+	}
+}
+
+// Sub-agents start from the plain config rules, never from agents.build's.
+func TestSubagentIgnoresBuildRules(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	plain := Base{Tools: a.Tools, Rules: a.Rules}
+	a.Rules = a.Rules.With([]permission.Rule{{Action: "shell", Resource: "*", Effect: "deny"}})
+	a.Prompt, a.Steps = "build prompt", 3
+	t05 := 0.5
+	a.Temperature = &t05
+	muse := &fakeProv{reply: func(_ context.Context, n int, _ provider.Request) []provider.Event {
+		if n == 0 {
+			return callsReply(provider.ToolCall{ID: "s1", Name: "shell", Args: `{"command":"echo hi"}`})
+		}
+		return textReply("done")
+	}}
+	def := museDef()
+	def.Rules = []permission.Rule{{Action: "shell", Resource: "*", Effect: "allow"}}
+	r := newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	r.SetBase(&plain)
+	col := collect(t, r, nil)
+	id, err := r.Start(context.Background(), "muse", "d", "p", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.waitDone(t, id)
+	ag := r.children[id].ag
+	if ag.Prompt != "You are muse." || ag.Steps != agents.DefaultSteps || ag.Temperature != nil {
+		t.Errorf("prompt %q steps %d temperature %v", ag.Prompt, ag.Steps, ag.Temperature)
+	}
+	if got := toolResult(muse.requests()[1], "s1"); !strings.Contains(got, "hi") {
+		t.Errorf("shell result = %q", got)
+	}
+	if r.Base() != &plain {
+		t.Error("Base")
+	}
+}
+
+func TestTemperatureInRequests(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	main := &fakeProv{reply: func(context.Context, int, provider.Request) []provider.Event { return textReply("ok") }}
+	a.Provider = main
+	t07 := 0.7
+	a.Temperature = &t07
+	for range run(context.Background(), a, "hi") {
+	}
+	a.Temperature = nil
+	for range run(context.Background(), a, "again") {
+	}
+	reqs := main.requests()
+	if len(reqs) != 2 || reqs[0].Temperature == nil || *reqs[0].Temperature != 0.7 || reqs[1].Temperature != nil {
+		t.Fatalf("%+v", reqs)
+	}
+	// A sub-agent uses its own definition's.
+	muse := &fakeProv{reply: func(context.Context, int, provider.Request) []provider.Event { return textReply("done") }}
+	def := museDef()
+	t0 := 0.0
+	def.Temperature = &t0
+	a.Temperature = &t07
+	r := newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, nil)
+	id, err := r.Start(context.Background(), "muse", "d", "p", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.waitDone(t, id)
+	if got := muse.requests()[0].Temperature; got == nil || *got != 0 {
+		t.Errorf("sub-agent temperature %v", got)
 	}
 }
