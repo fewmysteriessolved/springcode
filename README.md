@@ -115,9 +115,9 @@ of opencode or its `permissions` list. The last matching rule wins:
 ```
 
 - A malformed rule stops startup (exit 2) and names the file and key.
-- When you have a `shell` deny rule, a command springcode can't analyse
-  (`eval`, a variable as the command name) is refused, and the model is told to
-  rewrite it.
+- When you have a `shell` or `external_directory` deny rule, a command
+  springcode can't analyse (for example `eval`, `source`, `... | sh`, or a
+  variable as the command name) is refused, and the model is told to rewrite it.
 - A `/config` row decided by a project file, an agent or a locked rule shows
   `(set by <file>)` and can't be changed there; change it in that file. A row
   you switch to deny does not cancel a more specific `allow` (`"git *": "allow"`)
@@ -126,6 +126,29 @@ of opencode or its `permissions` list. The last matching rule wins:
   switch.
 - Config files are also found in parent folders, and `{file:path}` works where
   `{env:NAME}` does.
+
+### What a project can change
+
+A project's config files win over your global ones, so a project you open can
+set rules, start MCP servers, point providers somewhere else and read files
+through `{file:path}`. Open only projects you trust. Approval is the exception:
+a project's `springcode.json` can set `"manual"`, but its `"auto"` is ignored
+when your global file says manual (with a note).
+
+### Upgrading from v0.1.0
+
+- Edits, shell commands and MCP tools run without asking by default, and `--print` runs them.
+- Patterned and list rules that were ignored are now enforced.
+- Reading `.env` files asks (`--print` refuses).
+- An unset `{env:}` or an unreadable `{file:}` in a rule stops startup.
+- `write` is governed by `edit`.
+- Manual mode asks for folders outside the project.
+- Session answers end at `/new`.
+- `a` on a shell command saves its prefix.
+- Agents of the same name merge; nested files and `mode` folders are agents.
+- `temperature` is sent; `agents.build` and `agents.plan` apply.
+- Other bad values are skipped with notes.
+- Commands that can't be analysed are refused when a deny rule needs them checked.
 
 Rules guard against mistakes; they are not a sandbox. Limits to know: `grep`
 over a folder can print lines from a denied file inside it; a `read` or
