@@ -149,11 +149,30 @@ func (r *Runner) Events() <-chan SubEvent { return r.events }
 // launches by the main model: CancelFromModel stops those. ctx only lends
 // its values; its cancellation does not stop the sub-agent.
 func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID string, fromModel bool) (string, error) {
+	return r.StartWith(ctx, def, description, prompt, sessionID, fromModel, nil)
+}
+
+// StartWith is Start for a launch that begins a step of the parent session
+// (an @name launch). begin is called once everything that can fail before
+// the sub-agent exists has been resolved (agent, model, session), and its
+// step is the one the sub-agent's report belongs to; a launch that fails
+// before that leaves no step and begins nothing. nil begin: the step the
+// launch happens in (the running turn's for the model, else the newest).
+func (r *Runner) StartWith(ctx context.Context, def, description, prompt, sessionID string, fromModel bool, begin func() (int, error)) (string, error) {
 	if r.isClosed() {
 		return "", errClosed
 	}
-	step := r.launchStep(fromModel)
 	if sessionID != "" {
+		step := r.launchStep(fromModel)
+		if begin != nil {
+			if !r.hasChild(sessionID) {
+				return "", fmt.Errorf("unknown sub-agent session %q", sessionID)
+			}
+			var err error
+			if step, err = begin(); err != nil {
+				return "", err
+			}
+		}
 		return r.followUp(sessionID, prompt, fromModel, step)
 	}
 	d, ok := r.defs[def]
@@ -179,9 +198,25 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 	if p.Session != nil {
 		parentID = p.Session.Meta.ID
 	}
+	step := 0
+	if begin == nil {
+		step = r.launchStep(fromModel)
+	} else if p.Session != nil {
+		step = p.Session.NextStep()
+	}
 	sess, err := r.opts.Store.NewChildOf(p.Dir, model, parentID, description, step)
 	if err != nil {
 		return "", err
+	}
+	if begin != nil {
+		n, err := begin()
+		if err == nil && n != step {
+			err = errors.New("the session changed while the sub-agent started")
+		}
+		if err != nil {
+			r.opts.Store.Remove(sess.Meta.ID)
+			return "", err
+		}
 	}
 	tools, extra, rules := p.Tools, p.Extra, p.Rules
 	r.mu.Lock()
@@ -272,6 +307,13 @@ func (r *Runner) launchStep(fromModel bool) int {
 		return p.Session.Step()
 	}
 	return 0
+}
+
+func (r *Runner) hasChild(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.children[id]
+	return ok
 }
 
 func (r *Runner) followUp(id, prompt string, fromModel bool, step int) (string, error) {

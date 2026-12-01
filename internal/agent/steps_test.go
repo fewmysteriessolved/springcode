@@ -213,3 +213,164 @@ func TestSteeringJoinsRunningStep(t *testing.T) {
 		t.Fatalf("%+v", a.Session.History())
 	}
 }
+
+func TestAutoTurnOnHiddenReportsIsQuiet(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	gate := make(chan struct{})
+	parent := &fakeProv{reply: func(_ context.Context, n int, _ provider.Request) []provider.Event {
+		if n == 0 {
+			return callsReply(provider.ToolCall{ID: "c1", Name: "subagent", Args: `{"agent":"muse","description":"d","prompt":"p"}`})
+		}
+		return textReply("ok")
+	}}
+	a.Provider = parent
+	muse := &fakeProv{reply: func(ctx context.Context, _ int, _ provider.Request) []provider.Event {
+		waitCtx(ctx, gate)
+		return textReply("rep")
+	}}
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, nil)
+	drain(t, run(context.Background(), a, "one"))
+	reqs := len(parent.requests())
+	if err := a.Session.Undo(session.Undone{From: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Session.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	col.waitDone(t, "")
+	evs := drain(t, run(context.Background(), a, ""))
+	if len(evs) != 1 || lastDone(t, evs).Err != nil {
+		t.Fatalf("events %+v", evs)
+	}
+	if len(parent.requests()) != reqs {
+		t.Fatal("a request answered a report of an undone step")
+	}
+	if len(a.Session.Messages) != 0 {
+		t.Fatalf("view %+v", a.Session.Messages)
+	}
+}
+
+func TestAutoTurnBelongsToReportStepNotCurrent(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	gate := make(chan struct{})
+	a.Provider = &fakeProv{reply: func(_ context.Context, n int, _ provider.Request) []provider.Event {
+		if n == 0 {
+			return callsReply(provider.ToolCall{ID: "c1", Name: "subagent", Args: `{"agent":"muse","description":"d","prompt":"p"}`})
+		}
+		return textReply("ok-" + string(rune('0'+n)))
+	}}
+	muse := &fakeProv{reply: func(ctx context.Context, _ int, _ provider.Request) []provider.Event {
+		waitCtx(ctx, gate)
+		return textReply("rep")
+	}}
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, nil)
+	drain(t, run(context.Background(), a, "one"))
+	drain(t, run(context.Background(), a, "two")) // step 2, no launch
+	close(gate)
+	col.waitDone(t, "")
+	drain(t, run(context.Background(), a, ""))
+	if a.Session.Step() != 2 {
+		t.Fatal("current step")
+	}
+	h := a.Session.History()
+	last := h[len(h)-1]
+	if last.Message.Role != provider.Assistant || last.Step != 1 {
+		t.Fatalf("the answer to a step 1 report belongs to step 1: %+v", last)
+	}
+}
+
+func TestModelLaunchUsesTurnStep(t *testing.T) {
+	a, dir := newAgent(t, testutil.NewMock(t), nil)
+	a.Provider = &fakeProv{reply: func(_ context.Context, n int, _ provider.Request) []provider.Event {
+		if n == 0 {
+			a.Session.BeginStep("@other", "@other") // an @ launch begins a newer step meanwhile
+			return callsReply(provider.ToolCall{ID: "c1", Name: "subagent", Args: `{"agent":"muse","description":"d","prompt":"p"}`})
+		}
+		return textReply("ok")
+	}}
+	muse := &fakeProv{reply: func(context.Context, int, provider.Request) []provider.Event { return textReply("rep") }}
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, nil)
+	drain(t, run(context.Background(), a, "one"))
+	id := col.waitDone(t, "").ID
+	c, _ := session.Store{Root: filepath.Join(dir, ".sessions")}.Open(id)
+	if c.Meta.ParentStep != 1 {
+		t.Fatalf("launched in the turn's step 1, got %d", c.Meta.ParentStep)
+	}
+	// The report may already be in the session (taken by the turn's next
+	// request) or still waiting; either way it carries step 1.
+	for _, it := range a.Session.History() {
+		if strings.HasPrefix(it.Message.Content, "<background-result") && it.Step != 1 {
+			t.Fatalf("report in step %d", it.Step)
+		}
+	}
+	for _, rep := range r.TakeReports() {
+		if rep.Step != 1 {
+			t.Fatalf("%+v", rep)
+		}
+	}
+}
+
+func TestFollowUpSteps(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	gate := make(chan struct{})
+	muse := &fakeProv{reply: func(ctx context.Context, n int, _ provider.Request) []provider.Event {
+		if n == 0 {
+			waitCtx(ctx, gate)
+		}
+		return textReply("r")
+	}}
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, nil)
+	a.Session.BeginStep("one", "")
+	id, _ := r.Start(context.Background(), "muse", "d", "first", "", false)
+	waitN(t, muse, 1)
+	a.Session.BeginStep("two", "")
+	r.Start(context.Background(), "muse", "", "mid", id, false) // while it runs
+	close(gate)
+	col.waitDone(t, id)
+	if reps := r.TakeReports(); len(reps) != 1 || reps[0].Step != 2 {
+		t.Fatalf("a follow-up while running moves the report to its step: %+v", reps)
+	}
+	a.Session.BeginStep("three", "")
+	r.Start(context.Background(), "muse", "", "again", id, false) // after it finished
+	col.waitFor(t, "second done", func(e SubEvent) bool {
+		d, ok := e.Ev.(SubDoneEvent)
+		return ok && d.ID == id && len(col.dones(id)) == 2
+	})
+	if reps := r.TakeReports(); len(reps) != 1 || reps[0].Step != 3 {
+		t.Fatalf("%+v", reps)
+	}
+}
+
+func TestStartWithBeginsAfterResolving(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	muse := &fakeProv{reply: func(context.Context, int, provider.Request) []provider.Event { return textReply("rep") }}
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, nil)
+	called := 0
+	begin := func() (int, error) { called++; return a.Session.BeginStep("@muse x", "@muse") }
+	if _, err := r.StartWith(context.Background(), "nope", "d", "p", "", false, begin); err == nil || called != 0 {
+		t.Fatalf("unknown agent: err %v, begin called %d times", err, called)
+	}
+	bad := museDef()
+	bad.Name, bad.Model = "bad", "local/missing"
+	r2 := newRunner(t, a, []agents.Def{bad}, map[string]provider.Provider{}, 3, nil)
+	if _, err := r2.StartWith(context.Background(), "bad", "d", "p", "", false, begin); err == nil || called != 0 {
+		t.Fatalf("unresolvable model: err %v, begin called %d times", err, called)
+	}
+	if len(a.Session.Steps()) != 0 {
+		t.Fatal("a failed launch left a step")
+	}
+	id, err := r.StartWith(context.Background(), "muse", "d", "p", "", false, begin)
+	if err != nil || called != 1 {
+		t.Fatal(err, called)
+	}
+	col.waitDone(t, id)
+	if reps := r.TakeReports(); len(reps) != 1 || reps[0].Step != 1 {
+		t.Fatalf("%+v", reps)
+	}
+}

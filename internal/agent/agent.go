@@ -343,10 +343,16 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 			}
 			a.turnStep.Store(int64(step))
 		}
+		hidden := len(pend) > 0
 		for _, p := range pend {
 			if err := a.Session.AppendStep(p.msg, p.step); err != nil {
 				return err, false
 			}
+			hidden = hidden && !a.Session.StepVisible(p.step)
+		}
+		if hidden && userText == "" && rounds == 0 {
+			// Reports of undone steps only: nothing to answer.
+			return nil, false
 		}
 		final := a.Steps > 0 && rounds >= a.Steps
 		if final && !asked {

@@ -82,19 +82,16 @@ type redoRec struct {
 	From int `json:"from"`
 }
 
-// ent is a message or a compaction in file order. hid is the id of the undo
-// that hid it, 0 while it is visible.
+// ent is a message or a compaction in file order. Whether it is hidden
+// depends only on its step: undoing a step hides everything of that step,
+// whenever it was written.
 type ent struct {
 	n, step int
 	msg     provider.Message
 	comp    *Compaction
-	hid     int
 }
 
-type stepEnt struct {
-	Step
-	hid int
-}
+type stepEnt struct{ Step }
 
 type undoEnt struct {
 	id int
@@ -108,86 +105,81 @@ type state struct {
 	steps    []*stepEnt
 	snaps    []Snap
 	lastN    int
-	lastStep int
-	seenStep bool // a step line exists: steps are no longer inferred
+	lastStep int // the highest step number any line mentions
+	seenStep bool
+	hidStep  map[int]int // step -> id of the undo that hid it
 	stack    []undoEnt
 	undoSeq  int
-	pending  bool // the last undo or redo has no finish line yet
+	pendKind string // "undo" or "redo" until its finish (or a commit)
+	pendU    Undone
 	markers  bool // a compaction or an undo exists: the view needs work
 }
+
+func (s *state) hidden(step int) bool { return step > 0 && s.hidStep[step] != 0 }
 
 // cur is the newest step not undone, 0 if none.
 func (s *state) cur() int {
 	for i := len(s.steps) - 1; i >= 0; i-- {
-		if s.steps[i].hid == 0 {
+		if !s.hidden(s.steps[i].N) {
 			return s.steps[i].N
 		}
 	}
 	return 0
 }
 
-func isReportOrRequest(m provider.Message) bool {
-	return strings.HasPrefix(m.Content, "<background-result") || m.Content == prompts.AgentReport()
-}
+// legacyAgentReport is the request the agent loop appended when its steps
+// ran out, as old versions wrote it. It is frozen here: old files must keep
+// their steps even if the prompt changes.
+const legacyAgentReport = "You have used all your steps. Stop calling tools and write your final report now: what you did, what you found, what is left."
 
-// hideLate hides what is appended for a step an undo has already taken back.
-func (s *state) hideLate(step int) int {
-	if step <= 0 {
-		return 0
-	}
-	for i := len(s.stack) - 1; i >= 0; i-- {
-		if step >= s.stack[i].u.From {
-			return s.stack[i].id
-		}
-	}
-	return 0
+func isReportOrRequest(m provider.Message) bool {
+	return strings.HasPrefix(m.Content, "<background-result") || m.Content == legacyAgentReport || m.Content == prompts.AgentReport()
 }
 
 func (s *state) applyMsg(m provider.Message, n, step int) {
-	if n <= 0 {
-		n = s.lastN + 1
-	}
-	s.lastN = max(s.lastN, n)
-	if !s.seenStep && step == 0 {
-		// An old file: a user message that is not a report or the report
-		// request starts a step; the rest joins the latest one.
+	infer := n <= 0 && step == 0 // a line of a version without steps
+	n = max(n, s.lastN+1)
+	s.lastN = n
+	if infer {
+		// A user message that is not a report or the report request starts
+		// a step; the rest joins the newest one.
 		if m.Role == provider.User && !isReportOrRequest(m) {
-			s.lastStep++
-			s.steps = append(s.steps, &stepEnt{Step: Step{N: s.lastStep, Text: m.Content}})
+			s.applyStep(stepRec{N: s.lastStep + 1, Text: m.Content})
 		}
 		step = s.cur()
 	}
-	e := &ent{n: n, step: step, msg: m, hid: s.hideLate(step)}
-	s.ents = append(s.ents, e)
-	s.markers = s.markers || e.hid != 0
+	s.lastStep = max(s.lastStep, step)
+	s.ents = append(s.ents, &ent{n: n, step: step, msg: m})
 }
 
+// applyStep: a step begins only when nothing is undone, so a step line
+// makes pending undos final.
 func (s *state) applyStep(r stepRec) {
 	s.seenStep = true
 	s.lastStep = max(s.lastStep, r.N)
-	s.steps = append(s.steps, &stepEnt{Step: Step{N: r.N, Text: r.Text, Agent: r.Agent, Started: r.Started}})
+	s.steps = append(s.steps, &stepEnt{Step{N: r.N, Text: r.Text, Agent: r.Agent, Started: r.Started}})
+	s.stack = nil
 }
 
 func (s *state) applyCompact(r compactRec) {
 	c := Compaction{r.Summary, r.Keep, r.Before, r.After, r.Request, r.Auto, r.Step}
-	s.ents = append(s.ents, &ent{step: c.Step, comp: &c, hid: s.hideLate(c.Step)})
+	s.lastStep = max(s.lastStep, c.Step)
+	s.ents = append(s.ents, &ent{step: c.Step, comp: &c})
 	s.markers = true
 }
 
 func (s *state) applyUndo(u Undone) {
 	s.undoSeq++
 	s.stack = append(s.stack, undoEnt{s.undoSeq, u})
-	for _, e := range s.ents {
-		if e.hid == 0 && e.step >= u.From {
-			e.hid = s.undoSeq
+	if s.hidStep == nil {
+		s.hidStep = map[int]int{}
+	}
+	for n := max(u.From, 1); n <= s.lastStep; n++ {
+		if s.hidStep[n] == 0 {
+			s.hidStep[n] = s.undoSeq
 		}
 	}
-	for _, e := range s.steps {
-		if e.hid == 0 && e.N >= u.From {
-			e.hid = s.undoSeq
-		}
-	}
-	s.pending = true
+	s.pendKind, s.pendU = "undo", u
 	s.markers = true
 }
 
@@ -195,19 +187,14 @@ func (s *state) applyRedo() {
 	if len(s.stack) == 0 {
 		return
 	}
-	id := s.stack[len(s.stack)-1].id
+	top := s.stack[len(s.stack)-1]
 	s.stack = s.stack[:len(s.stack)-1]
-	for _, e := range s.ents {
-		if e.hid == id {
-			e.hid = 0
+	for n, id := range s.hidStep {
+		if id == top.id {
+			delete(s.hidStep, n)
 		}
 	}
-	for _, e := range s.steps {
-		if e.hid == id {
-			e.hid = 0
-		}
-	}
-	s.pending = true
+	s.pendKind, s.pendU = "redo", top.u
 }
 
 // replay applies one line read from the file. Lines of unknown kinds do
@@ -225,11 +212,13 @@ func (s *state) replay(l line) {
 	case l.Redo != nil:
 		s.applyRedo()
 	case l.Finish != nil:
-		s.pending = false
+		s.pendKind = ""
 	case l.Commit != nil:
 		s.stack = nil
+		s.pendKind = ""
 	case l.Snap != nil:
 		s.snaps = append(s.snaps, *l.Snap)
+		s.lastStep = max(s.lastStep, l.Snap.Step)
 	}
 }
 
@@ -241,7 +230,7 @@ func (s *state) replay(l line) {
 func (s *state) view() []provider.Message {
 	var comp *Compaction
 	for _, e := range s.ents {
-		if e.hid == 0 && e.comp != nil {
+		if e.comp != nil && !s.hidden(e.step) {
 			comp = e.comp
 		}
 	}
@@ -253,7 +242,7 @@ func (s *state) view() []provider.Message {
 			Content: "<conversation-checkpoint>\n<summary>\n" + comp.Summary + "\n</summary>\n</conversation-checkpoint>"})
 	}
 	for _, e := range s.ents {
-		if e.hid == 0 && e.comp == nil && e.n >= keep {
+		if e.comp == nil && !s.hidden(e.step) && e.n >= keep {
 			out = append(out, e.msg)
 		}
 	}
@@ -314,9 +303,8 @@ func (x *Session) appendMsgLocked(m provider.Message, step int) error {
 	if err := x.appendLocked(line{Msg: &rec}); err != nil {
 		return err
 	}
-	before := x.st.markers
 	x.st.applyMsg(m, rec.N, step)
-	if !x.st.markers && !before {
+	if !x.st.markers {
 		x.Messages = append(x.Messages, m)
 	} else {
 		x.Messages = x.st.view()
@@ -339,6 +327,17 @@ func (x *Session) AppendStep(m provider.Message, step int) error {
 func (x *Session) BeginStep(text, agent string) (int, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	return x.beginLocked(text, agent)
+}
+
+// NextStep is the number the next BeginStep will get.
+func (x *Session) NextStep() int {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.st.lastStep + 1
+}
+
+func (x *Session) beginLocked(text, agent string) (int, error) {
 	if len(x.st.stack) > 0 {
 		return 0, errors.New("session: undone steps are pending; commit first")
 	}
@@ -368,6 +367,13 @@ func (x *Session) Compact(c Compaction) error {
 	if c.Step == 0 {
 		c.Step = x.st.cur()
 	}
+	// The summary stands for the messages before Keep: undoing any of their
+	// steps takes it back too.
+	for _, e := range x.st.ents {
+		if e.comp == nil && e.n < c.Keep && !x.st.hidden(e.step) {
+			c.Step = max(c.Step, e.step)
+		}
+	}
 	r := compactRec{c.Summary, c.Keep, c.Before, c.After, c.Request, c.Auto, c.Step}
 	if err := x.appendLocked(line{Compact: &r}); err != nil {
 		return err
@@ -383,8 +389,8 @@ func (x *Session) Compact(c Compaction) error {
 func (x *Session) Undo(u Undone) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if u.From < 1 {
-		return errors.New("session: undo from step 1 at least")
+	if u.From < 1 || u.From > x.st.cur() {
+		return errors.New("session: nothing to undo from that step")
 	}
 	if err := x.appendLocked(line{Undo: &undoRec{u.From, u.Saved, u.Files}}); err != nil {
 		return err
@@ -417,13 +423,13 @@ func (x *Session) Redo() (Undone, bool, error) {
 func (x *Session) FinishUndo() error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if !x.st.pending {
+	if x.st.pendKind == "" {
 		return nil
 	}
 	if err := x.appendLocked(line{Finish: &struct{}{}}); err != nil {
 		return err
 	}
-	x.st.pending = false
+	x.st.pendKind = ""
 	return nil
 }
 
@@ -431,7 +437,23 @@ func (x *Session) FinishUndo() error {
 func (x *Session) UndoPending() bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	return x.st.pending
+	return x.st.pendKind != ""
+}
+
+// PendingOp is the undo or redo ("undo" or "redo") whose files are not
+// restored yet, with the Undone it was made from.
+func (x *Session) PendingOp() (string, Undone, bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.st.pendKind, x.st.pendU, x.st.pendKind != ""
+}
+
+// StepVisible reports whether step has not been undone (step 0, which
+// belongs to no step, always is).
+func (x *Session) StepVisible(step int) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return !x.st.hidden(step)
 }
 
 // Commit makes pending undos final: what they hid stays hidden and Redo
@@ -439,13 +461,14 @@ func (x *Session) UndoPending() bool {
 func (x *Session) Commit() error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if len(x.st.stack) == 0 {
+	if len(x.st.stack) == 0 && x.st.pendKind == "" {
 		return nil
 	}
 	if err := x.appendLocked(line{Commit: &struct{}{}}); err != nil {
 		return err
 	}
 	x.st.stack = nil
+	x.st.pendKind = ""
 	return nil
 }
 
@@ -457,6 +480,7 @@ func (x *Session) AddSnap(s Snap) error {
 		return err
 	}
 	x.st.snaps = append(x.st.snaps, s)
+	x.st.lastStep = max(x.st.lastStep, s.Step)
 	return nil
 }
 
@@ -473,7 +497,7 @@ func (x *Session) Steps() []Step {
 	defer x.mu.Unlock()
 	var out []Step
 	for _, e := range x.st.steps {
-		if e.hid == 0 {
+		if !x.st.hidden(e.N) {
 			out = append(out, e.Step)
 		}
 	}
@@ -487,7 +511,7 @@ func (x *Session) History() []Item {
 	defer x.mu.Unlock()
 	var out []Item
 	for _, e := range x.st.ents {
-		if e.hid != 0 {
+		if x.st.hidden(e.step) {
 			continue
 		}
 		it := Item{N: e.n, Step: e.step, Message: e.msg}

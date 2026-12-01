@@ -444,18 +444,18 @@ func (a *app) launchAt(text string) {
 		a.note("@" + name + " needs a task")
 		return
 	}
+	var begin func() (int, error)
 	if ag := a.deps.Agent; ag != nil && ag.Session != nil {
 		// The launch is its own undo step; a new message makes undos final.
-		if err := ag.Session.Commit(); err != nil {
-			a.note("✗ " + oneLine(err.Error()))
-			return
-		}
-		if _, err := ag.Session.BeginStep(rest, "@"+name); err != nil {
-			a.note("✗ " + oneLine(err.Error()))
-			return
+		// It begins only once the launch is certain to start.
+		begin = func() (int, error) {
+			if err := ag.Session.Commit(); err != nil {
+				return 0, err
+			}
+			return ag.Session.BeginStep(rest, "@"+name)
 		}
 	}
-	id, err := a.deps.Runner.Start(context.Background(), name, describe(rest), rest, "", false)
+	id, err := a.deps.Runner.StartWith(context.Background(), name, describe(rest), rest, "", false, begin)
 	if err != nil {
 		a.note("✗ " + oneLine(err.Error()))
 		return

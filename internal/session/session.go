@@ -160,6 +160,9 @@ func (s Store) create(dir, model, parent, title string, parentStep int) (*Sessio
 	return &Session{Meta: meta, path: p}, nil
 }
 
+// Remove deletes a session's file (a launch that failed after creating it).
+func (s Store) Remove(id string) { _ = os.Remove(s.file(id)) }
+
 func metaLine(m Meta) ([]byte, error) {
 	b, err := json.Marshal(line{Meta: &m})
 	if err != nil {
@@ -169,33 +172,59 @@ func metaLine(m Meta) ([]byte, error) {
 }
 
 // Append writes one message line, in the current step, and fsyncs. It does
-// not rewrite the file.
+// not rewrite the file. A typed user message (not a report) begins a step
+// first, as BeginStep does, and fails the same way while undone steps wait.
 func (x *Session) Append(m provider.Message) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	step := 0
-	if x.st.seenStep {
-		step = x.st.cur()
+	if m.Role == provider.User && !isReportOrRequest(m) {
+		n, err := x.beginLocked(m.Content, "")
+		if err != nil {
+			return err
+		}
+		return x.appendMsgLocked(m, n)
 	}
-	return x.appendMsgLocked(m, step)
+	return x.appendMsgLocked(m, x.st.cur())
 }
 
-// appendLocked writes one record line with a single write and an fsync.
+// writeFile writes one line; tests replace it to fail.
+var writeFile = func(f *os.File, b []byte) (int, error) { return f.Write(b) }
+
+// appendLocked writes one record line with a single write and an fsync. A
+// failed or short write is cut off again, so the file never keeps a
+// fragment; a file that ends without a newline (a fragment from elsewhere)
+// is first closed with one.
 func (x *Session) appendLocked(l line) error {
 	b, err := json.Marshal(l)
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	f, err := os.OpenFile(x.path, os.O_WRONLY|os.O_APPEND, 0)
+	f, err := os.OpenFile(x.path, os.O_RDWR|os.O_APPEND, 0)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(b); err != nil {
+	st, err := f.Stat()
+	if err != nil {
 		f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	size := st.Size()
+	if size > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], size-1); err == nil && last[0] != '\n' {
+			b = append([]byte{'\n'}, b...)
+		}
+	}
+	n, err := writeFile(f, b)
+	if err == nil && n < len(b) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if err != nil {
+		_ = f.Truncate(size)
 		f.Close()
 		return err
 	}
