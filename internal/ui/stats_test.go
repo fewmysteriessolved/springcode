@@ -693,3 +693,168 @@ func TestStatsHugeCounts(t *testing.T) {
 	st := usage.Stats{Requests: 2, Models: []usage.ModelStats{{Model: "a/b", Requests: 1, Total: int(^uint(0) >> 1)}, {Model: "c/d", Requests: 1, Total: 5}}}
 	_ = renderStats(&statsView{period: usage.Year, st: st}, nil, 100, 30) // must not panic
 }
+
+// TestStatsNamesProperty draws model sets that share prefixes, suffixes,
+// both, or differ only in the middle (ASCII, wide and combining
+// characters) and renders them at every width from 20 to 200. It checks
+// that no row is wider than the terminal, that no number is clipped (the
+// numbers are parsed back from each row), and that different names never
+// render identically. The draw is deterministic (fixed seed, 9 sets per
+// width), which keeps the run near a second.
+func TestStatsNamesProperty(t *testing.T) {
+	rng := rand.New(rand.NewSource(11))
+	alphabets := [][]string{
+		{"a", "b"},
+		{"a", "b", "c", "d", "e", "f", "g", "-", ".", "/", "1", "2", "3"},
+		{"漢", "字", "a", "b"},
+		{"é", "ä", "o", "n"},
+	}
+	word := func(al []string, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = al[rng.Intn(len(al))]
+		}
+		return out
+	}
+	names := func() []string {
+		al := alphabets[rng.Intn(len(alphabets))]
+		n := 2 + rng.Intn(5)
+		shape := rng.Intn(4)
+		base := word(al, 1+rng.Intn(60))
+		seen := map[string]bool{}
+		var out []string
+		for tries := 0; len(out) < n && tries < 50; tries++ {
+			var c []string
+			switch shape {
+			case 0: // shared prefix
+				c = append(append([]string{}, base[:len(base)/2]...), word(al, 1+rng.Intn(30))...)
+			case 1: // shared suffix
+				c = append(word(al, 1+rng.Intn(30)), base[len(base)/2:]...)
+			case 2: // both
+				c = append(append(append([]string{}, base[:len(base)/3]...), word(al, 1+rng.Intn(8))...), base[len(base)/3:]...)
+			default: // differ in one place in the middle
+				c = append([]string{}, base...)
+				c[rng.Intn(len(c))] = []string{"x", "y", "z", "q"}[rng.Intn(4)]
+				if tries == 0 {
+					c = base
+				}
+			}
+			s := strings.Join(c, "")
+			if s != "" && !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	for w := 20; w <= 200; w++ {
+		for k := 0; k < 9; k++ {
+			ns := names()
+			if len(ns) < 2 {
+				continue
+			}
+			st := usage.Stats{}
+			for i, n := range ns {
+				m := usage.ModelStats{Model: n, Requests: 1 + rng.Intn(9999), Input: rng.Intn(999_000), Cached: rng.Intn(2) * rng.Intn(500), Output: rng.Intn(99_000)}
+				m.Total = m.Input + m.Output + (len(ns)-i)*1_000_000
+				st.Models = append(st.Models, m)
+				st.Requests += m.Requests
+				st.Total += m.Total
+			}
+			lines := strings.Split(plain(renderStats(&statsView{period: usage.Year, st: st}, nil, w, 60)), "\n")
+			var head []string
+			hi := -1
+			for i, l := range lines {
+				if f := strings.Fields(l); len(f) > 1 && f[0] == "model" && f[len(f)-1] == "total" {
+					head, hi = f[1:], i
+				}
+			}
+			if hi < 0 || hi+len(ns) >= len(lines) {
+				t.Fatalf("w=%d %q: no table:\n%s", w, ns, strings.Join(lines, "\n"))
+			}
+			cell := func(m usage.ModelStats, h string) string {
+				switch h {
+				case "requests":
+					return compactTokens(m.Requests)
+				case "input":
+					return compactTokens(m.Input)
+				case "cached":
+					if m.Cached == 0 {
+						return "–"
+					}
+					return compactTokens(m.Cached)
+				case "output":
+					return compactTokens(m.Output)
+				}
+				return compactTokens(m.Total)
+			}
+			shown := map[string]string{}
+			for i, m := range st.Models {
+				row := strings.TrimRight(lines[hi+1+i], " ")
+				if ansi.StringWidth(lines[hi+1+i]) > w {
+					t.Fatalf("w=%d: row wider than the terminal: %q", w, lines[hi+1+i])
+				}
+				f := strings.Fields(row)
+				if len(f) < len(head)+1 {
+					t.Fatalf("w=%d: row %q has no %v", w, row, head)
+				}
+				nums := f[len(f)-len(head):]
+				for j, h := range head {
+					if nums[j] != cell(m, h) {
+						t.Fatalf("w=%d: %s is %q, want %q in %q (names %q)", w, h, nums[j], cell(m, h), row, ns)
+					}
+				}
+				name := strings.TrimSpace(row) // the name is what is left after the numbers
+				for range head {
+					name = strings.TrimSpace(name[:strings.LastIndex(name, " ")+1])
+				}
+				if prev, dup := shown[name]; dup {
+					t.Fatalf("w=%d: %q and %q both show as %q\n%s", w, prev, m.Model, name, strings.Join(lines[hi:hi+1+len(ns)], "\n"))
+				}
+				shown[name] = m.Model
+			}
+		}
+	}
+}
+
+func TestStatsWideNameKeepsNumbers(t *testing.T) {
+	st := usage.Stats{Requests: 1, Total: 1500, Models: []usage.ModelStats{{Model: "漢漢漢漢漢漢a字", Requests: 1, Input: 1000, Output: 500, Total: 1500}}}
+	for w := 20; w <= 60; w++ {
+		lines := strings.Split(plain(renderStats(&statsView{period: usage.Year, st: st}, nil, w, 30)), "\n")
+		found := false
+		for _, l := range lines {
+			if strings.Contains(l, "漢") {
+				found = true
+				if ansi.StringWidth(l) > w || !strings.HasSuffix(strings.TrimRight(l, " "), "1.5k") {
+					t.Errorf("w=%d: %q", w, l)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("w=%d: no row", w)
+		}
+	}
+}
+
+func TestFitNamesKeepsTheDifference(t *testing.T) {
+	names := []string{"anthropic/claude-3.5-sonnet", "anthropic/claude-3.7-sonnet"}
+	for w := 8; w <= 40; w++ {
+		got := fitNames(names, w)
+		if got[0] == got[1] {
+			t.Errorf("w=%d: both %q", w, got[0])
+		}
+		for i, g := range got {
+			if ansi.StringWidth(g) > w {
+				t.Errorf("w=%d: %q is too wide", w, g)
+			}
+			if w >= 16 && !strings.Contains(g, []string{"5", "7"}[i]) {
+				t.Errorf("w=%d: %q hides the digit that differs", w, g)
+			}
+		}
+	}
+	// Identical after cleaning: numbered in table order.
+	got := fitNames([]string{"same name here", "same name here"}, 10)
+	if got[0] == got[1] || !strings.HasSuffix(got[0], " #1") || !strings.HasSuffix(got[1], " #2") {
+		t.Errorf("%q", got)
+	}
+}

@@ -438,13 +438,14 @@ func calendarRows(st usage.Stats, cw int) []string {
 
 // column sets, widest first; each drops what the one before showed:
 // bar, then cached, then requests, then input and output, then the cost.
-var statsLadder = []struct{ bar, req, cached, io, cost bool }{
-	{true, true, true, true, true},
-	{false, true, true, true, true},
-	{false, true, false, true, true},
-	{false, false, false, true, true},
-	{false, false, false, false, true},
-	{false, false, false, false, false},
+var statsLadder = []struct{ bar, req, cached, in, out, cost bool }{
+	{true, true, true, true, true, true},
+	{false, true, true, true, true, true},
+	{false, true, false, true, true, true},
+	{false, false, false, true, true, true},
+	{false, false, false, true, false, true},
+	{false, false, false, false, false, true},
+	{false, false, false, false, false, false},
 }
 
 type statsCol struct {
@@ -466,19 +467,170 @@ func padRight(s string, w int) string { return s + strings.Repeat(" ", max(w-lip
 
 const maxModelCol = 48
 
-// cutMiddle shortens s to w columns with … in the middle, so that the end of
-// a name, where models differ most, stays.
+// nameCluster is one character with the zero-width marks that follow it,
+// which is never cut apart.
+type nameCluster struct {
+	s string
+	w int
+}
+
+func nameClusters(s string) []nameCluster {
+	var out []nameCluster
+	for _, r := range s {
+		rw := ansi.StringWidth(string(r))
+		if rw == 0 && len(out) > 0 {
+			out[len(out)-1].s += string(r)
+			continue
+		}
+		out = append(out, nameCluster{string(r), rw})
+	}
+	return out
+}
+
+func clustersWidth(cl []nameCluster) int {
+	n := 0
+	for _, c := range cl {
+		n += c.w
+	}
+	return n
+}
+
+func joinClusters(cl []nameCluster) string {
+	var b strings.Builder
+	for _, c := range cl {
+		b.WriteString(c.s)
+	}
+	return b.String()
+}
+
+// cutMiddle shortens s to at most w columns with … in the middle, so that
+// the end of a name, where models differ most, stays. A wide character
+// that does not fit is left out; the result is never wider than w.
 func cutMiddle(s string, w int) string {
-	sw := lipgloss.Width(s)
-	if sw <= w {
+	cl := nameClusters(s)
+	if clustersWidth(cl) <= w {
 		return s
 	}
-	if w <= 1 {
-		return ansi.Truncate(s, max(w, 0), "")
+	if w < 1 {
+		return ""
 	}
-	right := (w - 1) / 2
-	left := w - 1 - right
-	return ansi.Truncate(s, left, "") + "…" + ansi.TruncateLeft(s, sw-right, "")
+	rightW := (w - 1) / 2
+	leftW := w - 1 - rightW
+	k, n := 0, 0
+	for k < len(cl) && n+cl[k].w <= leftW {
+		n += cl[k].w
+		k++
+	}
+	i, n := len(cl), 0
+	for i > k && n+cl[i-1].w <= rightW {
+		i--
+		n += cl[i].w
+	}
+	return joinClusters(cl[:k]) + "…" + joinClusters(cl[i:])
+}
+
+// windowCut shows s in w columns around cluster p (the first place a name
+// differs from its neighbours): … marks what is cut at either end.
+func windowCut(cl []nameCluster, p, w int) string {
+	if clustersWidth(cl) <= w {
+		return joinClusters(cl)
+	}
+	p = max(min(p, len(cl)-1), 0)
+	build := func(start int) (string, int) {
+		budget := w
+		var out []nameCluster
+		prefix := ""
+		if start > 0 {
+			prefix, budget = "…", budget-1
+		}
+		end := start
+		for end < len(cl) {
+			rest := clustersWidth(cl[end:])
+			room := budget
+			if rest > room { // something stays cut: keep a column for …
+				room--
+			}
+			if cl[end].w > room {
+				break
+			}
+			out = append(out, cl[end])
+			budget -= cl[end].w
+			end++
+		}
+		suffix := ""
+		if end < len(cl) {
+			suffix = "…"
+		}
+		return prefix + joinClusters(out) + suffix, end
+	}
+	for start := max(p-w/3, 0); start <= p; start++ {
+		if s, end := build(start); end > p {
+			return s
+		}
+	}
+	s, _ := build(p)
+	return s
+}
+
+// fitNames returns the names cut to w columns, different names showing
+// differently: a middle cut first; names that then look the same are cut
+// around the first place they differ, and any that still match end in
+// " #1", " #2" in table order.
+func fitNames(names []string, w int) []string {
+	out := make([]string, len(names))
+	cls := make([][]nameCluster, len(names))
+	for i, n := range names {
+		out[i] = cutMiddle(n, w)
+		cls[i] = nameClusters(n)
+	}
+	groups := func() [][]int {
+		by := map[string][]int{}
+		var order []string
+		for i, s := range out {
+			if _, ok := by[s]; !ok {
+				order = append(order, s)
+			}
+			by[s] = append(by[s], i)
+		}
+		var g [][]int
+		for _, s := range order {
+			if len(by[s]) > 1 {
+				g = append(g, by[s])
+			}
+		}
+		return g
+	}
+	for round := 0; round <= len(names); round++ {
+		g := groups()
+		if len(g) == 0 {
+			return out
+		}
+		for _, grp := range g {
+			p := 0
+			for ; ; p++ {
+				same := true
+				for _, i := range grp[1:] {
+					a, b := cls[grp[0]], cls[i]
+					if p >= len(a) || p >= len(b) || a[p].s != b[p].s {
+						same = false
+					}
+				}
+				if !same || p >= len(cls[grp[0]]) {
+					break
+				}
+			}
+			for _, i := range grp {
+				out[i] = windowCut(cls[i], p, w)
+			}
+		}
+	}
+	for _, grp := range groups() {
+		for k, i := range grp {
+			tag := fmt.Sprintf(" #%d", k+1)
+			out[i] = cutMiddle(names[i], max(w-len(tag), 1)) + tag
+		}
+	}
+	return out
 }
 
 // statsTable is the per-model table, and the total cost when every model
@@ -535,7 +687,7 @@ func statsTable(st usage.Stats, cfg *config.Config, cw int) []string {
 		for _, c := range []struct {
 			on  bool
 			col statsCol
-		}{{set.req, reqC}, {set.io, inC}, {set.cached, cachedC}, {set.io, outC}, {true, totalC}, {set.cost, costC}} {
+		}{{set.req, reqC}, {set.in, inC}, {set.cached, cachedC}, {set.out, outC}, {true, totalC}, {set.cost, costC}} {
 			if c.on {
 				cols = append(cols, c.col)
 			}
@@ -547,8 +699,9 @@ func statsTable(st usage.Stats, cfg *config.Config, cw int) []string {
 		avail := cw - fixed
 		last := si == len(statsLadder)-1
 		// Names keep their width while the row fits: the bar shrinks to 4
-		// cells and goes, then cached and requests go; only then is a name
-		// cut (to 16 columns at most), and input and output go last.
+		// cells and goes, then cached and requests go; then a name may be
+		// cut, but not below 24 columns before output, then input, then
+		// the cost go.
 		modelW, barW := nat, 0
 		switch {
 		case set.bar:
@@ -558,14 +711,14 @@ func statsTable(st usage.Stats, cfg *config.Config, cw int) []string {
 		case last:
 			modelW = max(min(nat, avail), 1)
 		case si >= 3:
-			if avail < min(nat, 16) {
+			if avail < min(nat, 24) {
 				continue
 			}
 			modelW = min(nat, avail)
 		case avail < nat:
 			continue
 		}
-		rows = statsRows(ms, names, cols, modelW, barW, maxTotal)
+		rows = statsRows(ms, fitNames(names, modelW), cols, modelW, barW, maxTotal)
 		break
 	}
 	if anyCost && priced == len(ms) {
@@ -594,7 +747,7 @@ func statsRows(ms []usage.ModelStats, names []string, cols []statsCol, modelW, b
 	rows := []string{styleDim.Render(strings.TrimRight(head, " "))}
 	barStyle := lipgloss.NewStyle().Foreground(colAccent)
 	for i, m := range ms {
-		line := padRight(cutMiddle(names[i], modelW), modelW)
+		line := padRight(names[i], modelW)
 		if barW > 0 {
 			n := 0
 			if maxTotal > 0 && m.Total > 0 {
