@@ -36,3 +36,16 @@ Read this first when resuming in a new session.
 - Chat tidy (collapsible thinking, grouped tool rows, row cursor): merged to main (c499cbf), on top of qwen's /statusline, mouse scrolling and esc-interrupt
 - Agents, sub-agents, skills, LM Studio model loading: merged to main (78b6a52)
 - Release flow (release.yml, install.sh, --version): v0.1.0 released 2026-11-29 — https://github.com/fewmysteriessolved/springcode/releases/tag/v0.1.0
+- Opencode parity project 1 (rules, shell checks, auto/manual mode, saved "always" answers, tolerant config loading, merged agents): done on branch `feat/opencode-parity`, not merged. Spec: `docs/superpowers/specs/2026-11-30-opencode-parity-1-3-design.md`. `cmd/spring/parity_test.go` runs the nine failed cases through the binary.
+  - Next: parity project 2 (long sessions: instructions, compaction), then project 3, then a pause.
+  - Measured against `main` (702f6b0), same machine, mock server, empty HOME, 20 runs each (median, range):
+
+    | | main | branch |
+    |---|---|---|
+    | `--version` | 28.6 ms (28.1-29.5) | 28.6 ms (28.0-29.7) |
+    | `--print` start to first request | 40.1 ms (37.7-44.3) | 41.7 ms (40.4-42.7) |
+    | first request: system prompt | 218 tokens (874 B / 4) | 218 tokens |
+    | first request: tool definitions | 1224 tokens (4898 B / 4) | 1224 tokens, byte-identical |
+    | binary | 25.9 MB | 26.7 MB (+3.0%) |
+
+    Startup to first frame needs a terminal, so it was not measured; the two rows above are what was. The whole first request body is byte-identical between the two.
