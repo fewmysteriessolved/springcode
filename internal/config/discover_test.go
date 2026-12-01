@@ -276,8 +276,8 @@ func TestParentConfig(t *testing.T) {
 	if len(set.Global) != 0 || len(set.Project) != 1 || set.Project[0].Source != filepath.Join(root, "opencode.json") {
 		t.Errorf("%+v", set)
 	}
-	if c := cfg.MCP["m"].Command[0]; c != filepath.Join(root, "srv") {
-		t.Errorf("command %q", c)
+	if c := cfg.MCP["m"]; c.Command[0] != "./srv" || c.Cwd != "" {
+		t.Errorf("%+v", c)
 	}
 	if c := cfg.MCP["c"]; c.Command[0] != "./srv" || c.Cwd != filepath.Join(root, "w") {
 		t.Errorf("%+v", c)
@@ -287,6 +287,30 @@ func TestParentConfig(t *testing.T) {
 	}
 	if !cfg.MCP["m"].FromOpencode {
 		t.Error("not from opencode")
+	}
+}
+
+// A command runs in the working directory, or its cwd: its path stays as
+// written in every file.
+func TestMCPRelativeCommand(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	const servers = `{"mcp": {"bare": {"command": ["./bin/srv", "./arg"]}, "cwd": {"command": ["../srv"], "cwd": "w"}, "tilde": {"command": ["~/srv"]}}}`
+	for _, place := range []string{"opencode global", "springcode global", "parent", "project"} {
+		o, root := nested(t, "", "")
+		file := map[string]string{"opencode global": o.OpencodeGlobal, "springcode global": o.SpringGlobal,
+			"parent": filepath.Join(root, "opencode.json"), "project": filepath.Join(o.ProjectDir, "springcode.json")}[place]
+		put(t, file, servers)
+		cfg, _ := load(t, o)
+		for name, want := range map[string]MCPServer{
+			"bare":  {Command: []string{"./bin/srv", "./arg"}},
+			"cwd":   {Command: []string{"../srv"}, Cwd: filepath.Join(filepath.Dir(file), "w")},
+			"tilde": {Command: []string{filepath.Join(home, "srv")}},
+		} {
+			if got := cfg.MCP[name]; !reflect.DeepEqual(got.Command, want.Command) || got.Cwd != want.Cwd {
+				t.Errorf("%s, %s: %+v", place, name, got)
+			}
+		}
 	}
 }
 

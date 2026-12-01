@@ -255,8 +255,7 @@ func markMCP(cfg *Config, docs []*doc) {
 
 // resolveMCPPaths fixes the paths of the MCP servers one file defines: a
 // leading ~ in cwd or command[0] becomes the home directory, and a relative
-// cwd is resolved against dir, the directory of that file. So is the path of
-// a command without a cwd; with one, it is relative to that.
+// cwd is resolved against dir, the directory of that file.
 func resolveMCPPaths(tree map[string]any, dir string) {
 	for _, e := range mcpEntries(tree) {
 		if cwd, ok := e["cwd"].(string); ok && cwd != "" {
@@ -268,11 +267,7 @@ func resolveMCPPaths(tree map[string]any, dir string) {
 		}
 		if cmd, ok := e["command"].([]any); ok && len(cmd) > 0 {
 			if c0, ok := cmd[0].(string); ok {
-				c0 = expandHome(c0)
-				if cwd, _ := e["cwd"].(string); cwd == "" && strings.Contains(c0, "/") && !filepath.IsAbs(c0) {
-					c0 = filepath.Join(dir, c0)
-				}
-				cmd[0] = c0
+				cmd[0] = expandHome(c0)
 			}
 		}
 	}
