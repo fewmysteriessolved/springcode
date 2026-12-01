@@ -714,7 +714,7 @@ func (a *app) showSession() {
 		return
 	}
 	a.syncTitle()
-	a.chat.reset(itemsFromMessages(ag.Session.Messages))
+	a.chat.reset(itemsFromHistory(ag.Session.History()))
 	a.usage = a.estimateUsage()
 	a.follow = true
 }
@@ -729,7 +729,7 @@ func (a *app) estimateUsage() tokens.Breakdown {
 	}
 	var msgs []provider.Message
 	if ag.Session != nil {
-		msgs = ag.Session.Messages
+		msgs = ag.Session.View()
 	}
 	reg := ag.Registry() // one registry for both, so defs and sources agree
 	return tokens.Measure(ag.SystemText(""), ag.LastInstructions(), ag.DefsOf(reg), reg.Source, msgs, 0)
@@ -738,35 +738,60 @@ func (a *app) estimateUsage() tokens.Breakdown {
 // itemsFromMessages rebuilds transcript items. Tool results become collapsed
 // rows titled with the tool name; diffs are not stored, so none are shown.
 func itemsFromMessages(msgs []provider.Message) []*item {
-	names := map[string]string{}
-	var out []*item
+	var b itemBuilder
 	for _, m := range msgs {
-		switch m.Role {
-		case provider.User:
-			if name, ok := backgroundResult(m.Content); ok {
-				// A sub-agent's result handed to the model, not typed.
-				out = append(out, &item{kind: itemNote, text: "◆ " + name + " result"})
-				continue
-			}
-			out = append(out, &item{kind: itemUser, text: m.Content})
-		case provider.Assistant:
-			for _, c := range m.ToolCalls {
-				names[c.ID] = c.Name
-			}
-			if strings.TrimSpace(m.Content) != "" {
-				out = append(out, &item{kind: itemAssistant, text: m.Content, final: true})
-			}
-		case provider.ToolRole:
-			name := names[m.ToolCallID]
-			if name == "" {
-				name = "tool"
-			}
-			c := chat{items: out}
-			c.addTool(&item{kind: itemTool, id: m.ToolCallID, name: name})
-			out = c.items
-		}
+		b.add(m)
 	}
-	return out
+	return b.out
+}
+
+// itemsFromHistory is itemsFromMessages for a session's History: a
+// compaction is one dim note.
+func itemsFromHistory(h []session.Item) []*item {
+	var b itemBuilder
+	for _, it := range h {
+		if it.Compaction != nil {
+			b.out = append(b.out, &item{kind: itemNote, text: "compacted"})
+			continue
+		}
+		b.add(it.Message)
+	}
+	return b.out
+}
+
+type itemBuilder struct {
+	names map[string]string
+	out   []*item
+}
+
+func (b *itemBuilder) add(m provider.Message) {
+	if b.names == nil {
+		b.names = map[string]string{}
+	}
+	switch m.Role {
+	case provider.User:
+		if name, ok := backgroundResult(m.Content); ok {
+			// A sub-agent's result handed to the model, not typed.
+			b.out = append(b.out, &item{kind: itemNote, text: "◆ " + name + " result"})
+			return
+		}
+		b.out = append(b.out, &item{kind: itemUser, text: m.Content})
+	case provider.Assistant:
+		for _, c := range m.ToolCalls {
+			b.names[c.ID] = c.Name
+		}
+		if strings.TrimSpace(m.Content) != "" {
+			b.out = append(b.out, &item{kind: itemAssistant, text: m.Content, final: true})
+		}
+	case provider.ToolRole:
+		name := b.names[m.ToolCallID]
+		if name == "" {
+			name = "tool"
+		}
+		c := chat{items: b.out}
+		c.addTool(&item{kind: itemTool, id: m.ToolCallID, name: name})
+		b.out = c.items
+	}
 }
 
 // backgroundResult reports whether a stored user message is a sub-agent's

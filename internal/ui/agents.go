@@ -444,6 +444,17 @@ func (a *app) launchAt(text string) {
 		a.note("@" + name + " needs a task")
 		return
 	}
+	if ag := a.deps.Agent; ag != nil && ag.Session != nil {
+		// The launch is its own undo step; a new message makes undos final.
+		if err := ag.Session.Commit(); err != nil {
+			a.note("✗ " + oneLine(err.Error()))
+			return
+		}
+		if _, err := ag.Session.BeginStep(rest, "@"+name); err != nil {
+			a.note("✗ " + oneLine(err.Error()))
+			return
+		}
+	}
 	id, err := a.deps.Runner.Start(context.Background(), name, describe(rest), rest, "", false)
 	if err != nil {
 		a.note("✗ " + oneLine(err.Error()))
@@ -497,8 +508,8 @@ func (a *app) subsBusy() bool {
 // "always" answers.
 func (a *app) leaveSession() {
 	if r, ag := a.deps.Runner, a.deps.Agent; r != nil && ag != nil && ag.Session != nil {
-		for _, m := range r.TakeResults() {
-			if err := ag.Session.Append(m); err != nil {
+		for _, rep := range r.TakeReports() {
+			if err := ag.Session.AppendStep(rep.Message, rep.Step); err != nil {
 				a.note("✗ " + oneLine(err.Error()))
 				break
 			}

@@ -79,7 +79,7 @@ type Runner struct {
 	children map[string]*child
 	queue    []*child
 	running  int
-	results  []provider.Message
+	results  []Report
 	idle     chan struct{} // closed while nothing runs or waits
 	isIdle   bool
 	closed   bool
@@ -106,6 +106,7 @@ type child struct {
 	base context.Context // values of the Start ctx, never its cancellation
 
 	fromModel bool
+	step      int // the parent's step that launched (or last followed up) it
 	state     string
 	next      string             // the user text of the next run
 	inbox     []string           // follow-ups that arrived while it ran
@@ -151,8 +152,9 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 	if r.isClosed() {
 		return "", errClosed
 	}
+	step := r.launchStep(fromModel)
 	if sessionID != "" {
-		return r.followUp(sessionID, prompt, fromModel)
+		return r.followUp(sessionID, prompt, fromModel, step)
 	}
 	d, ok := r.defs[def]
 	if !ok || !d.IsSub() {
@@ -177,7 +179,7 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 	if p.Session != nil {
 		parentID = p.Session.Meta.ID
 	}
-	sess, err := r.opts.Store.NewChild(p.Dir, model, parentID, description)
+	sess, err := r.opts.Store.NewChildOf(p.Dir, model, parentID, description, step)
 	if err != nil {
 		return "", err
 	}
@@ -209,7 +211,7 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 	if extra != nil {
 		ag.Extra = func() []tool.Tool { return filterTools(extra(), allowed) }
 	}
-	c := &child{id: sess.Meta.ID, def: d, ag: ag, base: context.WithoutCancel(ctx), fromModel: fromModel, next: prompt}
+	c := &child{id: sess.Meta.ID, def: d, ag: ag, base: context.WithoutCancel(ctx), fromModel: fromModel, step: step, next: prompt}
 	ag.inbox = func() []provider.Message { return r.takeInbox(c) }
 
 	r.mu.Lock()
@@ -254,7 +256,25 @@ func (r *Runner) isClosed() bool {
 	return r.closed
 }
 
-func (r *Runner) followUp(id, prompt string, fromModel bool) (string, error) {
+// launchStep is the parent's step a launch right now belongs to: the running
+// turn's when the model launches, the newest step for @name.
+func (r *Runner) launchStep(fromModel bool) int {
+	p := r.opts.Parent
+	if p == nil {
+		return 0
+	}
+	if fromModel {
+		if s := int(p.turnStep.Load()); s > 0 {
+			return s
+		}
+	}
+	if p.Session != nil {
+		return p.Session.Step()
+	}
+	return 0
+}
+
+func (r *Runner) followUp(id, prompt string, fromModel bool, step int) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -267,8 +287,9 @@ func (r *Runner) followUp(id, prompt string, fromModel bool) (string, error) {
 	switch c.state {
 	case StateQueued, StateWaiting, StateRunning:
 		c.inbox = append(c.inbox, prompt)
+		c.step = max(c.step, step)
 	default:
-		c.fromModel, c.next = fromModel, prompt
+		c.fromModel, c.step, c.next = fromModel, step, prompt
 		r.schedule(c)
 	}
 	return id, nil
@@ -376,8 +397,8 @@ func (r *Runner) turn(ctx context.Context, c *child, text string) TurnDoneEvent 
 
 // report is the final answer of the last run.
 func report(s *session.Session) string {
-	if n := len(s.Messages); n > 0 && s.Messages[n-1].Role == provider.Assistant {
-		return s.Messages[n-1].Content
+	if v := s.View(); len(v) > 0 && v[len(v)-1].Role == provider.Assistant {
+		return v[len(v)-1].Content
 	}
 	return ""
 }
@@ -410,10 +431,10 @@ func (r *Runner) finishLocked(c *child, state, rep string, err error) {
 	case StateCancelled:
 		rep = StateCancelled
 	}
-	r.results = append(r.results, provider.Message{
+	r.results = append(r.results, Report{Step: c.step, Message: provider.Message{
 		Role:    provider.User,
 		Content: `<background-result agent="` + c.def.Name + `" id="` + c.id + `">` + rep + `</background-result>`,
-	})
+	}})
 	r.setState(c, state, err)
 	if state != StateCancelled {
 		r.emit(SubEvent{ID: c.id, Agent: c.def.Name, Ev: SubDoneEvent{ID: c.id, Report: rep, FromModel: c.fromModel}})
@@ -502,6 +523,22 @@ func (r *Runner) CloseWithin(d time.Duration) bool {
 // once. Cancelled sub-agents report "cancelled", so the model is not left
 // waiting.
 func (r *Runner) TakeResults() []provider.Message {
+	var out []provider.Message
+	for _, rep := range r.TakeReports() {
+		out = append(out, rep.Message)
+	}
+	return out
+}
+
+// Report is a finished sub-agent's result and the step of the parent
+// session that launched it, which the result belongs to.
+type Report struct {
+	Message provider.Message
+	Step    int
+}
+
+// TakeReports is TakeResults with the launching step of each result.
+func (r *Runner) TakeReports() []Report {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := r.results

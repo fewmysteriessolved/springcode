@@ -1,6 +1,10 @@
 // Package session persists conversations as append-only JSONL files.
 //
-// File format: line 1 is {"meta":{...}}; every later line is {"msg":{...}}.
+// File format: line 1 is {"meta":{...}}; every later line is one record:
+// {"msg":{...}} for a message (with its number n and step), and the markers
+// {"step":..}, {"compact":..}, {"undo":..}, {"redo":..}, {"finish":..},
+// {"commit":..} and {"snap":..}. Open replays them (view.go). A line of a
+// kind this version does not know is skipped and kept as it is.
 package session
 
 import (
@@ -30,19 +34,25 @@ type Meta struct {
 	Model string `json:"model"`
 	// Parent is the ID of the session that started this one as a
 	// sub-agent; empty for a main session.
-	Parent  string    `json:"parent,omitempty"`
-	Created time.Time `json:"created"`
-	Updated time.Time `json:"updated"`
+	Parent string `json:"parent,omitempty"`
+	// ParentStep is the step of the parent session that launched this one.
+	ParentStep int       `json:"parent_step,omitempty"`
+	Created    time.Time `json:"created"`
+	Updated    time.Time `json:"updated"`
 }
 
 type Store struct{ Root string }
 
 type Session struct {
-	Meta     Meta
+	Meta Meta
+	// Messages is the model's view of the conversation (see View). It is
+	// recomputed by the session after every marker; nobody else appends.
+	// Readers that may run while a turn writes use View.
 	Messages []provider.Message
 
 	path string
 	mu   sync.Mutex
+	st   state
 }
 
 // On-disk records (provider types carry no JSON tags).
@@ -57,11 +67,20 @@ type msgRec struct {
 	Content    string        `json:"content,omitempty"`
 	ToolCalls  []toolCallRec `json:"tool_calls,omitempty"`
 	ToolCallID string        `json:"tool_call_id,omitempty"`
+	N          int           `json:"n,omitempty"`
+	Step       int           `json:"step,omitempty"`
 }
 
 type line struct {
-	Meta *Meta   `json:"meta,omitempty"`
-	Msg  *msgRec `json:"msg,omitempty"`
+	Meta    *Meta       `json:"meta,omitempty"`
+	Msg     *msgRec     `json:"msg,omitempty"`
+	Step    *stepRec    `json:"step,omitempty"`
+	Compact *compactRec `json:"compact,omitempty"`
+	Undo    *undoRec    `json:"undo,omitempty"`
+	Redo    *redoRec    `json:"redo,omitempty"`
+	Finish  *struct{}   `json:"finish,omitempty"`
+	Commit  *struct{}   `json:"commit,omitempty"`
+	Snap    *Snap       `json:"snap,omitempty"`
 }
 
 func toRec(m provider.Message) msgRec {
@@ -82,18 +101,24 @@ func fromRec(r msgRec) provider.Message {
 
 func (s Store) file(id string) string { return filepath.Join(s.Root, id+".jsonl") }
 
-func (s Store) New(dir, model string) (*Session, error) { return s.create(dir, model, "", "") }
+func (s Store) New(dir, model string) (*Session, error) { return s.create(dir, model, "", "", 0) }
 
 // NewChild creates a sub-agent's session: Meta.Parent is parent and the
 // title is set from the start. List leaves child sessions out.
 func (s Store) NewChild(dir, model, parent, title string) (*Session, error) {
+	return s.NewChildOf(dir, model, parent, title, 0)
+}
+
+// NewChildOf is NewChild for a sub-agent launched by step parentStep of the
+// parent (0: none recorded).
+func (s Store) NewChildOf(dir, model, parent, title string, parentStep int) (*Session, error) {
 	if r := []rune(title); len(r) > maxTitleRunes {
 		title = string(r[:maxTitleRunes])
 	}
-	return s.create(dir, model, parent, title)
+	return s.create(dir, model, parent, title, parentStep)
 }
 
-func (s Store) create(dir, model, parent, title string) (*Session, error) {
+func (s Store) create(dir, model, parent, title string, parentStep int) (*Session, error) {
 	if err := os.MkdirAll(s.Root, 0o755); err != nil {
 		return nil, err
 	}
@@ -103,13 +128,14 @@ func (s Store) create(dir, model, parent, title string) (*Session, error) {
 	}
 	now := time.Now()
 	meta := Meta{
-		ID:      now.Format("20060102-150405") + hex.EncodeToString(rnd[:]),
-		Dir:     dir,
-		Model:   model,
-		Parent:  parent,
-		Title:   title,
-		Created: now,
-		Updated: now,
+		ID:         now.Format("20060102-150405") + hex.EncodeToString(rnd[:]),
+		Dir:        dir,
+		Model:      model,
+		Parent:     parent,
+		ParentStep: parentStep,
+		Title:      title,
+		Created:    now,
+		Updated:    now,
 	}
 	b, err := metaLine(meta)
 	if err != nil {
@@ -142,15 +168,25 @@ func metaLine(m Meta) ([]byte, error) {
 	return append(b, '\n'), nil
 }
 
-// Append writes one message line and fsyncs. It does not rewrite the file.
+// Append writes one message line, in the current step, and fsyncs. It does
+// not rewrite the file.
 func (x *Session) Append(m provider.Message) error {
-	b, err := json.Marshal(line{Msg: ptr(toRec(m))})
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	step := 0
+	if x.st.seenStep {
+		step = x.st.cur()
+	}
+	return x.appendMsgLocked(m, step)
+}
+
+// appendLocked writes one record line with a single write and an fsync.
+func (x *Session) appendLocked(l line) error {
+	b, err := json.Marshal(l)
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	x.mu.Lock()
-	defer x.mu.Unlock()
 	f, err := os.OpenFile(x.path, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
 		return err
@@ -163,12 +199,7 @@ func (x *Session) Append(m provider.Message) error {
 		f.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	x.Messages = append(x.Messages, m)
-	x.Meta.Updated = time.Now()
-	return nil
+	return f.Close()
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -300,8 +331,8 @@ func (s Store) Open(id string) (*Session, error) {
 		if len(b) > 0 {
 			var l line
 			complete := b[len(b)-1] == '\n'
-			if jerr := json.Unmarshal(b, &l); jerr == nil && l.Msg != nil && complete {
-				x.Messages = append(x.Messages, fromRec(*l.Msg))
+			if jerr := json.Unmarshal(b, &l); jerr == nil && complete {
+				x.st.replay(l)
 				good += int64(len(b))
 			} else if !complete {
 				torn = true
@@ -321,5 +352,6 @@ func (s Store) Open(id string) (*Session, error) {
 			return nil, err
 		}
 	}
+	x.Messages = x.st.view()
 	return x, nil
 }

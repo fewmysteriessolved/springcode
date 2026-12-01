@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/instructions"
@@ -153,6 +154,10 @@ type Agent struct {
 	// inbox returns follow-up messages queued for a sub-agent while it
 	// runs; they join the history like Runner's results.
 	inbox func() []provider.Message
+
+	// turnStep is the session step the running turn belongs to, set when
+	// Run starts (an auto-turn: from the reports it answers).
+	turnStep atomic.Int64
 
 	instrMu   sync.Mutex
 	lastInstr string // the instruction text loaded last
@@ -301,8 +306,19 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		// there is nothing to answer, so no request is sent.
 		return nil, false
 	}
+	step := 0
 	if userText != "" {
-		if err := a.Session.Append(provider.Message{Role: provider.User, Content: userText}); err != nil {
+		// A typed message makes earlier undos final and starts a step.
+		if err := a.Session.Commit(); err != nil {
+			return err, false
+		}
+		n, err := a.Session.BeginStep(userText, "")
+		if err != nil {
+			return err, false
+		}
+		step = n
+		a.turnStep.Store(int64(step))
+		if err := a.add(provider.Message{Role: provider.User, Content: userText}); err != nil {
 			return err, false
 		}
 		if a.Session.Meta.Title == "" {
@@ -315,15 +331,27 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 	system := a.SystemText(instr)
 	rounds, asked := 0, false
 	for {
-		for _, m := range a.pending() {
-			if err := a.Session.Append(m); err != nil {
+		pend := a.pending()
+		if step == 0 {
+			// An auto-turn belongs to the latest step among the reports it
+			// answers.
+			for _, p := range pend {
+				step = max(step, p.step)
+			}
+			if step == 0 {
+				step = a.Session.Step()
+			}
+			a.turnStep.Store(int64(step))
+		}
+		for _, p := range pend {
+			if err := a.Session.AppendStep(p.msg, p.step); err != nil {
 				return err, false
 			}
 		}
 		final := a.Steps > 0 && rounds >= a.Steps
 		if final && !asked {
 			asked = true
-			if err := a.Session.Append(provider.Message{Role: provider.User, Content: prompts.AgentReport()}); err != nil {
+			if err := a.add(provider.Message{Role: provider.User, Content: prompts.AgentReport()}); err != nil {
 				return err, false
 			}
 		}
@@ -332,7 +360,7 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		if final {
 			defs = nil
 		}
-		chat := append([]provider.Message(nil), a.Session.Messages...)
+		chat := a.Session.View()
 		req := provider.Request{
 			Model:    a.Model,
 			Messages: append([]provider.Message{{Role: provider.System, Content: system}}, chat...),
@@ -355,7 +383,7 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		}
 		// After the report request, tool calls are dropped: none were offered.
 		if len(calls) == 0 || final {
-			if err := a.Session.Append(provider.Message{Role: provider.Assistant, Content: text.String()}); err != nil {
+			if err := a.add(provider.Message{Role: provider.Assistant, Content: text.String()}); err != nil {
 				return err, false
 			}
 			return nil, false
@@ -522,17 +550,33 @@ stream:
 	return r
 }
 
+// add appends a message of the running turn's step.
+func (a *Agent) add(m provider.Message) error {
+	return a.Session.AppendStep(m, int(a.turnStep.Load()))
+}
+
+// stepped is a message that joins the history, with the step it belongs to.
+type stepped struct {
+	msg  provider.Message
+	step int
+}
+
 // pending is what joins the history before a request: finished sub-agent
-// reports and queued follow-ups.
-func (a *Agent) pending() []provider.Message {
-	var msgs []provider.Message
+// reports, each with the step that launched its sub-agent, and queued
+// follow-ups, which join the running turn's step.
+func (a *Agent) pending() []stepped {
+	var out []stepped
 	if a.Runner != nil {
-		msgs = a.Runner.TakeResults()
+		for _, r := range a.Runner.TakeReports() {
+			out = append(out, stepped{r.Message, r.Step})
+		}
 	}
 	if a.inbox != nil {
-		msgs = append(msgs, a.inbox()...)
+		for _, m := range a.inbox() {
+			out = append(out, stepped{m, int(a.turnStep.Load())})
+		}
 	}
-	return msgs
+	return out
 }
 
 // saveInterrupted stores the partial assistant text with an interrupted marker.
@@ -541,7 +585,7 @@ func (a *Agent) saveInterrupted(partial string) error {
 	if partial != "" {
 		msg = partial + " " + interrupted
 	}
-	return a.Session.Append(provider.Message{Role: provider.Assistant, Content: msg})
+	return a.add(provider.Message{Role: provider.Assistant, Content: msg})
 }
 
 // runTools executes calls in order. The assistant message and the tool
@@ -567,11 +611,11 @@ func (a *Agent) runTools(ctx context.Context, out chan<- Event, reg *tool.Regist
 	if stopped {
 		text = strings.TrimSpace(text + " " + interrupted)
 	}
-	if err := a.Session.Append(provider.Message{Role: provider.Assistant, Content: text, ToolCalls: ran}); err != nil {
+	if err := a.add(provider.Message{Role: provider.Assistant, Content: text, ToolCalls: ran}); err != nil {
 		return stopped, err
 	}
 	for _, r := range results {
-		if err := a.Session.Append(r); err != nil {
+		if err := a.add(r); err != nil {
 			return stopped, err
 		}
 	}
