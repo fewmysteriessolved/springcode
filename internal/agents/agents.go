@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode"
@@ -320,6 +321,38 @@ type source struct {
 	body    string // the markdown body, the prompt when not empty
 }
 
+var fileRef = regexp.MustCompile(`\{file:([^}]*)\}`)
+
+// expandText is a prompt with its references put in. In a config block both
+// {env:} and {file:} count, as everywhere in a config file. A markdown file
+// is not a config file: only {file:path} counts, relative to its folder, so a
+// file in a cloned repository can't pull an environment variable into a
+// prompt.
+func (s source) expandText(text string) (string, error) {
+	if s.key != "" {
+		return config.Expand(s.file, text)
+	}
+	var ferr error
+	out := fileRef.ReplaceAllStringFunc(text, func(m string) string {
+		p := fileRef.FindStringSubmatch(m)[1]
+		if strings.HasPrefix(p, "~/") {
+			if home, err := os.UserHomeDir(); err == nil {
+				p = filepath.Join(home, p[2:])
+			}
+		}
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(filepath.Dir(s.file), p)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			ferr = errors.New("cannot read " + fileRef.FindStringSubmatch(m)[1])
+			return ""
+		}
+		return strings.TrimSpace(string(b))
+	})
+	return out, ferr
+}
+
 // layer is what one definition sets. A nil field is not set.
 type layer struct {
 	file        string
@@ -398,7 +431,7 @@ func (l *loader) parse(s source, raw []byte) (layer, bool) {
 		if !ok {
 			continue
 		}
-		e, err := config.Expand(s.file, v)
+		e, err := s.expandText(v)
 		switch {
 		case err == nil:
 			ly.prompt = &e
@@ -410,7 +443,7 @@ func (l *loader) parse(s source, raw []byte) (layer, bool) {
 		}
 	}
 	if s.body != "" {
-		e, err := config.Expand(s.file, s.body)
+		e, err := s.expandText(s.body)
 		if err != nil {
 			l.errs = append(l.errs, fmt.Errorf("skipped %s: %v", s.shown, err))
 			return ly, false

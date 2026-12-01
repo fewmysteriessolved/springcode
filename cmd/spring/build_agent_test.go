@@ -2,9 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/fewmysteriessolved/springcode/internal/testutil"
@@ -109,5 +114,76 @@ func TestBadAgentRuleExit2(t *testing.T) {
 	_, stderr, code := runSpring(t, bin, t.TempDir(), cfg, "--print", "hi")
 	if code != 2 || !strings.HasPrefix(stderr, cfg+":") || !strings.Contains(stderr, "agents.build.permission.bash: ") {
 		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+}
+
+// With agents.build denying shell, a sub-agent still starts from the plain
+// config rules, in --print too.
+func TestPrintSubagentIgnoresBuildRules(t *testing.T) {
+	bin := build(t)
+	var mu sync.Mutex
+	var child []string
+	parentN := 0
+	sse := func(w http.ResponseWriter, payloads ...string) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, p := range payloads {
+			fmt.Fprintf(w, "data: %s\n\n", p)
+		}
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}
+	toolCall := func(name, args string) string {
+		b, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{
+			"tool_calls": []any{map[string]any{"index": 0, "id": "c1", "type": "function",
+				"function": map[string]any{"name": name, "arguments": args}}}}}}})
+		return string(b)
+	}
+	stop := `{"choices":[{"delta":{},"finish_reason":"stop"}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			Model string `json:"model"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if req.Model == "m2" {
+			child = append(child, string(body))
+			if len(child) == 1 {
+				sse(w, toolCall("shell", `{"command":"echo child-ran-it"}`))
+				return
+			}
+			sse(w, `{"choices":[{"delta":{"content":"child-end"}}]}`, stop)
+			return
+		}
+		parentN++
+		if parentN == 1 {
+			sse(w, toolCall("subagent", `{"agent":"muse","description":"d","prompt":"go"}`))
+			return
+		}
+		sse(w, `{"choices":[{"delta":{"content":"parent-done"}}]}`, stop)
+	}))
+	defer srv.Close()
+	cfg := filepath.Join(t.TempDir(), "opencode.jsonc")
+	body := `{"model": "mock/m1",
+  "provider": {"mock": {"npm": "@ai-sdk/openai-compatible", "name": "Mock",
+    "options": {"baseURL": "` + srv.URL + `", "apiKey": "k"},
+    "models": {"m1": {"name": "M1"}, "m2": {"name": "M2"}}}},
+  "agents": {"build": {"permission": {"bash": "deny"}},
+    "muse": {"description": "d", "mode": "subagent", "model": "mock/m2"}}
+}`
+	if err := os.WriteFile(cfg, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := runSpring(t, bin, t.TempDir(), cfg, "--print", "go"); code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(child) != 2 || !strings.Contains(child[1], "child-ran-it") || strings.Contains(child[1], "denied by config") {
+		t.Fatalf("the sub-agent's shell call: %v", child)
 	}
 }

@@ -539,3 +539,24 @@ func TestBuiltinAgents(t *testing.T) {
 		t.Errorf("no limit unless set: %+v", b)
 	}
 }
+
+// A markdown file expands {file:} only; {env:} stays as written.
+func TestMarkdownNeverExpandsEnv(t *testing.T) {
+	t.Setenv("SPRINGCODE_SECRET", "s3cret")
+	d := newDirs(t)
+	write(t, filepath.Join(d.oc, "agents", "p.txt"), "from file\n")
+	write(t, filepath.Join(d.oc, "agents", "a.md"),
+		"---\ndescription: \"d {env:SPRINGCODE_SECRET}\"\nmodel: \"p/{env:SPRINGCODE_SECRET}\"\nprompt: \"fm {env:SPRINGCODE_SECRET} {file:./p.txt}\"\n---\nbody {env:SPRINGCODE_SECRET} {file:./p.txt}")
+	write(t, filepath.Join(d.oc, "agents", "b.md"), "---\ndescription: d\nprompt: \"fm {env:SPRINGCODE_SECRET}\"\n---\n")
+	defs, errs := Load(d.opts(""))
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	a := find(defs, "a")
+	if a.Prompt != "body {env:SPRINGCODE_SECRET} from file" || a.Description != "d {env:SPRINGCODE_SECRET}" || a.Model != "p/{env:SPRINGCODE_SECRET}" {
+		t.Errorf("a = %+v", a)
+	}
+	if b := find(defs, "b"); b.Prompt != "fm {env:SPRINGCODE_SECRET}" {
+		t.Errorf("b = %+v", b)
+	}
+}

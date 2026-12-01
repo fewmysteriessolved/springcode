@@ -1170,9 +1170,7 @@ func TestSubagentIgnoresBuildRules(t *testing.T) {
 		}
 		return textReply("done")
 	}}
-	def := museDef()
-	def.Rules = []permission.Rule{{Action: "shell", Resource: "*", Effect: "allow"}}
-	r := newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
 	r.SetBase(&plain)
 	col := collect(t, r, nil)
 	id, err := r.Start(context.Background(), "muse", "d", "p", "", true)
@@ -1184,7 +1182,8 @@ func TestSubagentIgnoresBuildRules(t *testing.T) {
 	if ag.Prompt != "You are muse." || ag.Steps != agents.DefaultSteps || ag.Temperature != nil {
 		t.Errorf("prompt %q steps %d temperature %v", ag.Prompt, ag.Steps, ag.Temperature)
 	}
-	if got := toolResult(muse.requests()[1], "s1"); !strings.Contains(got, "hi") {
+	// Plain rules ask (and collect denies); build's deny would say so.
+	if got := toolResult(muse.requests()[1], "s1"); got != "user denied permission" {
 		t.Errorf("shell result = %q", got)
 	}
 	if r.Base() != &plain {

@@ -20,7 +20,7 @@ func f64(v float64) *float64 { return &v }
 var builtinDefs = []agents.Def{
 	{Name: "build", Mode: agents.ModePrimary, Prompt: "build prompt", Steps: 5, Temperature: f64(0.3),
 		Tools: map[string]bool{"grep": false}, Rules: []permission.Rule{rule("edit", permission.Deny)}},
-	{Name: "plan", Mode: agents.ModePrimary, Prompt: "plan prompt", Steps: 7, Temperature: f64(0.1),
+	{Name: "plan", Mode: agents.ModePrimary, Prompt: "plan prompt", Model: "lmonster/muse-glimmer", Steps: 7, Temperature: f64(0.1),
 		Rules: []permission.Rule{rule("shell", permission.Allow)}},
 	{Name: "mason", Mode: agents.ModeSubagent, Description: "builds walls"},
 }
@@ -60,6 +60,9 @@ func TestTabRestoresBuild(t *testing.T) {
 	}
 	tools := len(ag.Tools.List())
 	press(a, "tab")
+	if a.modelRef != "lmonster/muse-glimmer" || ag.Model != "meta/muse-glimmer" {
+		t.Errorf("plan's model not applied: %s %s", a.modelRef, ag.Model)
+	}
 	if a.mode != modePlan || !ag.Plan || ag.Prompt != "plan prompt" || ag.Steps != 7 || *ag.Temperature != 0.1 ||
 		decide(ag.Rules, "shell", "x") != permission.Allow || decide(ag.Rules, "edit", "x") == permission.Deny {
 		t.Fatalf("plan not applied: %q %d %v", ag.Prompt, ag.Steps, ag.Temperature)
@@ -70,6 +73,9 @@ func TestTabRestoresBuild(t *testing.T) {
 	press(a, "tab")
 	if a.mode != modeBuild || ag.Plan || ag.Prompt != "build prompt" || ag.Steps != 5 || *ag.Temperature != 0.3 {
 		t.Fatalf("build not restored: %s %q %d", a.mode, ag.Prompt, ag.Steps)
+	}
+	if a.modelRef != "lmonster/other" || ag.Model != "meta/other" {
+		t.Errorf("model not restored: %s %s", a.modelRef, ag.Model)
 	}
 	if decide(ag.Rules, "edit", "x") != permission.Deny || decide(ag.Rules, "webfetch", "x") != permission.Allow {
 		t.Error("build's rules or its always grant lost")
