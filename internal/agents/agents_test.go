@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -979,5 +980,29 @@ func TestDuplicateAgentKeyKeepsRules(t *testing.T) {
 	g, h := find(defs, "g"), find(defs, "h")
 	if g == nil || rules(g.Rules) != "edit|*|deny" || h == nil || rules(h.Rules) != "shell|*|deny" {
 		t.Fatalf("%+v %+v", g, h)
+	}
+}
+
+// M2: a FIFO as {file:} in a prompt is unreadable and does not hang.
+func TestFilePromptFifo(t *testing.T) {
+	d := newDirs(t)
+	fifo := filepath.Join(d.sp, "agents", "ff")
+	write(t, filepath.Join(d.sp, "agents", "keep"), "")
+	os.Remove(filepath.Join(d.sp, "agents", "keep"))
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skip(err)
+	}
+	write(t, filepath.Join(d.sp, "agents", "f.md"), "---\ndescription: d\n---\nbefore {file:"+fifo+"} after")
+	done := make(chan struct{})
+	var defs []Def
+	var errs []error
+	go func() { defs, errs = Load(d.opts("")); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("hangs on a FIFO")
+	}
+	if f := find(defs, "f"); f == nil || f.Prompt != "before  after" || len(errs) != 1 {
+		t.Errorf("%+v %v", f, errs)
 	}
 }

@@ -402,7 +402,7 @@ func (s source) expandText(text string) (string, error) {
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(filepath.Dir(s.file), p)
 		}
-		b, err := os.ReadFile(p)
+		b, err := config.ReadRef(p)
 		if err != nil {
 			ferr = errors.New("cannot read " + fileRef.FindStringSubmatch(m)[1])
 			return ""

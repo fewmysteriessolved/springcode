@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 	"unicode"
 
 	"github.com/tailscale/hujson"
@@ -903,5 +905,46 @@ func TestErrorsCleanControlCharacters(t *testing.T) {
 	e := (&SyntaxError{File: "a\x1b.json", Line: 2, Msg: "m\x07"}).Error()
 	if strings.ContainsFunc(e, unicode.IsControl) {
 		t.Errorf("%q", e)
+	}
+}
+
+// M2: {file:} reads regular files up to 1 MB; a FIFO or /dev/zero is
+// unreadable and never hangs.
+func TestFileRefSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skip(err)
+	}
+	big := filepath.Join(dir, "big")
+	if err := os.WriteFile(big, make([]byte, 1<<20+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	small := filepath.Join(dir, "small")
+	put(t, small, "deny\n")
+	if err := os.Symlink(small, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(fifo, filepath.Join(dir, "fifolink")); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "opencode.json")
+	for _, ref := range []string{fifo, "/dev/zero", big, "fifolink", dir} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := RulesFrom(file, []byte(`{"permission": {"bash": "{file:`+ref+`}"}}`))
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "cannot read") {
+				t.Errorf("%s: %v", ref, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: hangs", ref)
+		}
+	}
+	if rs, err := RulesFrom(file, []byte(`{"permission": {"bash": "{file:link}"}}`)); err != nil || len(rs) != 1 || rs[0].Effect != "deny" {
+		t.Errorf("a link to a file: %v %v", rs, err)
 	}
 }

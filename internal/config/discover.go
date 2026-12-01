@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -221,13 +222,42 @@ func expand(file, s string) expanded {
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(filepath.Dir(file), p)
 		}
-		b, err := os.ReadFile(p)
+		b, err := ReadRef(p)
 		if err != nil {
 			e.files = append(e.files, m[2])
 		}
 		return strings.TrimSpace(string(b))
 	})
 	return e
+}
+
+// MaxRefSize is the most a {file:} reference reads.
+const MaxRefSize = 1 << 20
+
+// ReadRef reads the file of a {file:} reference: a regular file (a link is
+// followed) of at most MaxRefSize bytes. A FIFO, a device or a folder is an
+// error, and is never opened.
+func ReadRef(path string) ([]byte, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	if st.Size() > MaxRefSize {
+		return nil, errors.New("file too large")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, MaxRefSize+1))
+	if err == nil && len(b) > MaxRefSize {
+		err = errors.New("file too large")
+	}
+	return b, err
 }
 
 // Expand expands s as a string of the config file. The error names a file
