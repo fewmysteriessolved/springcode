@@ -74,18 +74,25 @@ type Loader struct {
 	mu      sync.Mutex
 	seen    map[string]bool   // notes reported
 	fetches map[string]*fetch // by URL, once started
-	flight  *flight           // the load in progress
-	last    []File            // what the last complete load found
+	last    []File            // what the newest complete load found
+	lastSeq int               // the number of the load that found it
+	seq     int               // loads started
+	stuck   int               // loads given up on that still run
 }
 
-// flight is one load, shared by the turns that ask while it runs.
-type flight struct {
-	done  chan struct{}
-	files []File
-	notes []string
+// read is one load: its files and notes, once done.
+type read struct {
+	done            chan struct{}
+	files           []File
+	notes           []string
+	finished, stuck bool // guarded by Loader.mu
 }
 
-const loadLimit = 10 * time.Second
+const (
+	loadLimit = 10 * time.Second
+	maxStuck  = 4 // loads given up on that may still run
+	maxPatLen = 4096
+)
 
 // fetch is one URL being read.
 type fetch struct {
@@ -128,64 +135,84 @@ func (l *Loader) Start(ctx context.Context) {
 //
 // A stuck disk does not stop a turn: Load returns the files of the last
 // complete load as soon as ctx is cancelled, and after 10 s in any case, with
-// a note.
+// a note. Every Load reads the files itself, after it was called (only the
+// URLs are fetched once and shared); when four reads that were given up on
+// still run, a new Load returns that text at once, with the note.
 func (l *Loader) Load(ctx context.Context) ([]File, []string) {
 	l.Start(context.WithoutCancel(ctx))
 	limit := l.limit
 	if limit <= 0 {
 		limit = loadLimit
 	}
-	fl := l.join(ctx, limit)
-	timer := time.NewTimer(limit)
-	defer timer.Stop()
-	select {
-	case <-fl.done:
-		return fl.files, l.fresh(fl.notes)
-	case <-ctx.Done():
-		return l.lastFiles(), nil
-	case <-timer.C:
-		return l.lastFiles(), l.fresh([]string{"instructions: reading took too long"})
-	}
-}
-
-// join is the load in progress, or a new one.
-func (l *Loader) join(ctx context.Context, limit time.Duration) *flight {
+	const tooLong = "instructions: reading took too long"
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.flight != nil {
-		return l.flight
+	if l.stuck >= maxStuck {
+		last := l.last
+		l.mu.Unlock()
+		return last, l.fresh([]string{tooLong})
 	}
-	fl := &flight{done: make(chan struct{})}
-	l.flight = fl
+	l.seq++
+	seq := l.seq
+	l.mu.Unlock()
+
+	rd := &read{done: make(chan struct{})}
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
 	go func() {
 		defer cancel()
-		if l.hook != nil {
-			l.hook()
-		}
-		fl.files, fl.notes = l.read(fctx)
+		rd.files, rd.notes = l.read(fctx)
 		l.mu.Lock()
-		if fctx.Err() == nil {
-			l.last = fl.files
+		if fctx.Err() == nil && seq > l.lastSeq {
+			l.last, l.lastSeq = rd.files, seq
 		}
-		if l.flight == fl {
-			l.flight = nil
+		rd.finished = true
+		if rd.stuck {
+			l.stuck--
 		}
 		l.mu.Unlock()
-		close(fl.done)
+		close(rd.done)
 	}()
-	return fl
+	giveUp := func() []File {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if !rd.finished && !rd.stuck {
+			rd.stuck = true
+			l.stuck++
+		}
+		return l.last
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-rd.done:
+		return rd.files, l.fresh(rd.notes)
+	case <-ctx.Done():
+		return giveUp(), nil
+	case <-timer.C:
+		files := giveUp()
+		return files, l.fresh([]string{tooLong})
+	}
 }
 
-func (l *Loader) lastFiles() []File {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.last
-}
-
-// read does the work of a load.
+// read does the work of a load: it waits for the URLs first, so that a slow
+// one never makes the text of the files stale.
 func (l *Loader) read(ctx context.Context) ([]File, []string) {
-	r := &run{l: l, once: map[string]bool{}}
+	l.mu.Lock()
+	fetches := make([]*fetch, 0, len(l.fetches))
+	for _, f := range l.fetches {
+		fetches = append(fetches, f)
+	}
+	l.mu.Unlock()
+	for _, f := range fetches {
+		select {
+		case <-f.done:
+		case <-ctx.Done():
+			return nil, nil
+		}
+	}
+	if l.hook != nil {
+		l.hook()
+	}
+	r := &run{l: l, once: map[string]bool{}, ls: newLister()}
 	r.root = realPath(l.Project.Root)
 
 	r.global()
@@ -217,6 +244,7 @@ func (l *Loader) fresh(notes []string) []string {
 type run struct {
 	l     *Loader
 	root  string          // the project root, links resolved
+	ls    *lister         // directory listings, for this load
 	once  map[string]bool // real files and URLs taken
 	infos []os.FileInfo   // the files taken, for those with two names
 	files []File
@@ -249,7 +277,7 @@ func (r *run) note(format string, args ...any) {
 // global takes the first of the global candidates that exists.
 func (r *run) global() {
 	for _, p := range r.l.Global {
-		if p == "" || !hasEntry(filepath.Dir(p), filepath.Base(p)) {
+		if p == "" || !r.ls.has(filepath.Dir(p), filepath.Base(p)) {
 			continue
 		}
 		r.mark(p, realPath(p))
@@ -264,7 +292,7 @@ func (r *run) global() {
 func (r *run) walk() {
 	for _, dir := range r.l.Project.Up() {
 		for _, name := range []string{"AGENTS.md", "CLAUDE.md"} {
-			if !hasEntry(dir, name) {
+			if !r.ls.has(dir, name) {
 				continue
 			}
 			r.local(filepath.Join(dir, name), filepath.Join(dir, name))
@@ -336,7 +364,11 @@ func (r *run) source(ctx context.Context, s Source) {
 		r.note("%s: only http and https URLs are supported", s.label())
 		return
 	}
-	w := newWalker(ctx)
+	if len(s.Pattern) > maxPatLen {
+		r.note("%s: pattern is too long", shorten(s.label()))
+		return
+	}
+	w := newWalker(ctx, r.ls)
 	relative := false
 	switch p := s.Pattern; {
 	case p == "":
@@ -389,6 +421,14 @@ func (r *run) source(ctx context.Context, s Source) {
 	}
 }
 
+// shorten is the start of a long entry, for a note.
+func shorten(s string) string {
+	if r := []rune(s); len(r) > 60 {
+		return string(r[:60]) + "..."
+	}
+	return s
+}
+
 // within reports whether p is dir or in it.
 func within(dir, p string) bool {
 	rel, err := filepath.Rel(dir, p)
@@ -404,25 +444,6 @@ func realPath(p string) string {
 		return r
 	}
 	return p
-}
-
-// hasEntry reports whether dir has an entry named exactly name: on a disk
-// that ignores case, agents.md is not AGENTS.md.
-func hasEntry(dir, name string) bool {
-	d, err := os.Open(dir)
-	if err != nil {
-		return false
-	}
-	defer d.Close()
-	for {
-		names, err := d.Readdirnames(256)
-		if slices.Contains(names, name) {
-			return true
-		}
-		if err != nil {
-			return false
-		}
-	}
 }
 
 type state int

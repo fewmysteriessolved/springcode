@@ -21,6 +21,7 @@ const (
 // entries, and when its context ends.
 type walker struct {
 	ctx context.Context
+	ls  *lister
 	// limit, when set, is a folder that nothing outside is visited from.
 	limit string
 
@@ -32,8 +33,8 @@ type walker struct {
 	scanned             map[string]bool // a folder and what is left to match there
 }
 
-func newWalker(ctx context.Context) *walker {
-	return &walker{ctx: ctx, have: map[string]bool{}, scanned: map[string]bool{}}
+func newWalker(ctx context.Context, ls *lister) *walker {
+	return &walker{ctx: ctx, ls: ls, have: map[string]bool{}, scanned: map[string]bool{}}
 }
 
 func (w *walker) done() bool { return w.cutFiles || w.cutVisits || w.ctx.Err() != nil }
@@ -84,7 +85,7 @@ func (w *walker) walk(dir string, segs []string) {
 	case !strings.ContainsAny(seg, `*?[\`):
 		// A name is the entry's own: on a disk that ignores case, notes.md
 		// is not Notes.md.
-		if w.visit() && hasEntry(dir, seg) {
+		if w.visit() && w.ls.has(dir, seg) {
 			w.next(filepath.Join(dir, seg), rest)
 		}
 	default:
@@ -169,4 +170,32 @@ func expandBraces(p string) ([]string, bool) {
 			return slices.Compact(out), true
 		}
 	}
+}
+
+// lister knows the names in folders, each listed once: the exact-name
+// checks of one load would else list a huge folder again and again.
+type lister struct {
+	dirs  map[string]map[string]bool
+	lists int
+}
+
+func newLister() *lister { return &lister{dirs: map[string]map[string]bool{}} }
+
+// has reports whether dir has an entry named exactly name: on a disk that
+// ignores case, agents.md is not AGENTS.md.
+func (l *lister) has(dir, name string) bool {
+	names, ok := l.dirs[dir]
+	if !ok {
+		l.lists++
+		names = map[string]bool{}
+		if d, err := os.Open(dir); err == nil {
+			all, _ := d.Readdirnames(-1)
+			d.Close()
+			for _, n := range all {
+				names[n] = true
+			}
+		}
+		l.dirs[dir] = names
+	}
+	return names[name]
 }

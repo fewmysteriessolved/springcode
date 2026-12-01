@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -596,5 +597,124 @@ func TestStuckDiskDoesNotBlock(t *testing.T) {
 	files, notes = l.Load(ctx)
 	if time.Since(start) > time.Second || len(files) != 1 || len(notes) != 0 {
 		t.Fatalf("%+v %v after %v", files, notes, time.Since(start))
+	}
+}
+
+// A turn never gets text read before it started: a slow URL, or another
+// caller's slow read, does not make the files stale.
+func TestFilesReadAfterTheCall(t *testing.T) {
+	u := serve(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(400 * time.Millisecond)
+		w.Write([]byte("remote"))
+	})
+	p := repo(t)
+	f := write(t, filepath.Join(p.Root, "AGENTS.md"), "old")
+	l := &Loader{Project: p, Sources: []Source{{Pattern: u}}}
+	l.Start(context.Background())
+	a := make(chan []File, 1)
+	go func() { files, _ := l.Load(context.Background()); a <- files }()
+	time.Sleep(100 * time.Millisecond)
+	write(t, f, "new")
+	time.Sleep(50 * time.Millisecond)
+	files, _ := load(t, l)
+	if len(files) != 2 || files[0].Content != "new" {
+		t.Fatalf("B got %+v", files)
+	}
+	if got := <-a; got[0].Content != "new" {
+		t.Fatalf("A got %+v", got)
+	}
+}
+
+func TestEditBetweenCallersOnSlowRead(t *testing.T) {
+	p := repo(t)
+	f := write(t, filepath.Join(p.Root, "AGENTS.md"), "old")
+	gate, entered := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	l := &Loader{Project: p, hook: func() {
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-gate
+		}
+	}}
+	a := make(chan []File, 1)
+	go func() { files, _ := l.Load(context.Background()); a <- files }()
+	<-entered
+	write(t, f, "new")
+	files, _ := load(t, l)
+	if len(files) != 1 || files[0].Content != "new" {
+		t.Fatalf("B got %+v", files)
+	}
+	select {
+	case <-a:
+		t.Fatal("A returned before its read was released")
+	default:
+	}
+	close(gate)
+	if got := <-a; len(got) != 1 {
+		t.Fatalf("A got %+v", got)
+	}
+}
+
+func TestStuckReadsAreBounded(t *testing.T) {
+	p := repo(t)
+	write(t, filepath.Join(p.Root, "AGENTS.md"), "known")
+	l := &Loader{Project: p, limit: 50 * time.Millisecond}
+	load(t, l)
+	block := make(chan struct{})
+	defer close(block)
+	var calls atomic.Int32
+	l.hook = func() { calls.Add(1); <-block }
+	for i := 0; i < 4; i++ {
+		l.Load(context.Background())
+	}
+	l.limit = time.Hour
+	start := time.Now()
+	files, _ := l.Load(context.Background())
+	if time.Since(start) > time.Second || len(files) != 1 || files[0].Content != "known" || calls.Load() != 4 {
+		t.Fatalf("%+v after %v, %d reads started", files, time.Since(start), calls.Load())
+	}
+}
+
+func TestCancelAffectsOnlyItsCaller(t *testing.T) {
+	p := repo(t)
+	write(t, filepath.Join(p.Root, "AGENTS.md"), "x")
+	gate := make(chan struct{})
+	var calls atomic.Int32
+	l := &Loader{Project: p, hook: func() {
+		if calls.Add(1) == 1 {
+			<-gate
+		}
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { l.Load(ctx); close(done) }()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	<-done
+	if files, _ := load(t, l); len(files) != 1 {
+		t.Fatal("another caller was affected")
+	}
+	close(gate)
+}
+
+func TestLongPattern(t *testing.T) {
+	long := strings.Repeat("a", 4097)
+	files, notes := load(t, &Loader{Project: repo(t), Sources: []Source{{Pattern: long}}})
+	if len(files) != 0 || len(notes) != 1 || !strings.Contains(notes[0], "pattern is too long") || len(notes[0]) > 200 {
+		t.Fatalf("%v %v", paths(files), notes)
+	}
+}
+
+func TestListingsAreCached(t *testing.T) {
+	d := t.TempDir()
+	write(t, filepath.Join(d, "AGENTS.md"), "x")
+	ls := newLister()
+	for i := 0; i < 3; i++ {
+		if !ls.has(d, "AGENTS.md") || ls.has(d, "agents.md") {
+			t.Fatal("wrong answer")
+		}
+	}
+	if ls.lists != 1 {
+		t.Fatalf("listed %d times", ls.lists)
 	}
 }
