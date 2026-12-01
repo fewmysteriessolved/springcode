@@ -307,7 +307,7 @@ func (l *loader) file(path, shown, name string, primary bool) {
 	front, body := fm.Front, fm.Body
 	if fm.Unclosed {
 		if key, line := frontmatter.RuleKey(front); key != "" {
-			l.errs = append(l.errs, &permission.RuleError{File: path, Line: line + 1, Key: key, Msg: "the front matter is not closed with ---"})
+			l.errs = append(l.errs, &permission.RuleError{File: path, Line: line + 1 + fm.Lead, Key: key, Msg: "the front matter is not closed with ---"})
 			return
 		}
 		l.note("skipped %s: the front matter is not closed with ---", shown)
@@ -324,11 +324,11 @@ func (l *loader) file(path, shown, name string, primary bool) {
 	if err != nil {
 		switch {
 		case errors.As(err, &fe) && slices.Contains([]string{"tools", "permission", "permissions"}, fe.key):
-			l.errs = append(l.errs, &permission.RuleError{File: path, Line: fe.line + 1, Key: fe.key, Msg: fe.msg})
+			l.errs = append(l.errs, &permission.RuleError{File: path, Line: fe.line + 1 + fm.Lead, Key: fe.key, Msg: fe.msg})
 			return
 		case !errors.As(err, &fe):
 			if key, line := frontmatter.RuleKey(front); key != "" {
-				l.errs = append(l.errs, &permission.RuleError{File: path, Line: line + 1, Key: key, Msg: "the front matter is not valid YAML"})
+				l.errs = append(l.errs, &permission.RuleError{File: path, Line: line + 1 + fm.Lead, Key: key, Msg: "the front matter is not valid YAML"})
 				return
 			}
 		}
@@ -350,7 +350,7 @@ func (l *loader) file(path, shown, name string, primary bool) {
 		return
 	}
 	// The line the front matter starts at: after the opening ---.
-	ly, ok := l.parse(source{file: path, shown: shown, name: name, line: 2, literal: true, primary: primary, body: strings.TrimSpace(body)}, raw)
+	ly, ok := l.parse(source{file: path, shown: shown, name: name, line: 2 + fm.Lead, literal: true, primary: primary, body: strings.TrimSpace(body)}, raw)
 	if ok {
 		l.merge(name, ly)
 	}

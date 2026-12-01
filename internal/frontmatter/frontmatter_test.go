@@ -58,3 +58,16 @@ func TestSanitizeLeavesRuleKeys(t *testing.T) {
 		t.Errorf("%q %d", k, l)
 	}
 }
+
+func TestSplitLeadingBlankLines(t *testing.T) {
+	r := Split("\n  \n\t\n---\na: 1\n---\nbody")
+	if !r.Has || r.Front != "a: 1" || r.Body != "body" || r.Lead != 3 {
+		t.Errorf("%+v", r)
+	}
+	if r := Split("\n\nbody\n---\na: 1\n---"); r.Has || r.Unclosed {
+		t.Errorf("a fence after text: %+v", r)
+	}
+	if r := Split("\n---\na: 1"); !r.Unclosed || r.Lead != 1 || r.Front != "a: 1" {
+		t.Errorf("unclosed: %+v", r)
+	}
+}

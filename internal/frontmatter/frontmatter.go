@@ -17,6 +17,8 @@ type Result struct {
 	// starts with an opening fence that nothing closes: Front is then all
 	// the text after the fence and Body is empty.
 	Has, Unclosed bool
+	// Lead is how many blank lines came before the opening fence.
+	Lead int
 }
 
 // fence reports whether line is a ---, with spaces or tabs after it.
@@ -24,20 +26,26 @@ func fence(line string) bool {
 	return strings.TrimRight(line, " \t") == "---" && strings.HasPrefix(line, "---")
 }
 
-// Split separates a leading ---/--- block from the body. The fences may have
+// Split separates a leading ---/--- block from the body. Blank lines may come
+// before the opening fence. The fences may have
 // trailing spaces or tabs. A file without a front matter is all body.
 func Split(s string) Result {
 	s = strings.ReplaceAll(strings.TrimPrefix(s, "\ufeff"), "\r\n", "\n")
 	lines := strings.Split(s, "\n")
-	if len(lines) == 0 || !fence(lines[0]) {
+	lead := 0
+	for lead < len(lines) && strings.TrimSpace(lines[lead]) == "" {
+		lead++
+	}
+	if lead == len(lines) || !fence(lines[lead]) {
 		return Result{Body: s}
 	}
+	lines = lines[lead:]
 	for i := 1; i < len(lines); i++ {
 		if fence(lines[i]) {
-			return Result{Front: strings.Join(lines[1:i], "\n"), Body: strings.Join(lines[i+1:], "\n"), Has: true}
+			return Result{Front: strings.Join(lines[1:i], "\n"), Body: strings.Join(lines[i+1:], "\n"), Has: true, Lead: lead}
 		}
 	}
-	return Result{Front: strings.Join(lines[1:], "\n"), Unclosed: true}
+	return Result{Front: strings.Join(lines[1:], "\n"), Unclosed: true, Lead: lead}
 }
 
 var ruleKey = regexp.MustCompile(`^(?:(permissions?|tools)|"(permissions?|tools)"|'(permissions?|tools)')[ \t]*:`)

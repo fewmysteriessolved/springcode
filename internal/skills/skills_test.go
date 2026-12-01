@@ -283,3 +283,10 @@ func TestSkillFrontMatterTolerance(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAfterBlankLines(t *testing.T) {
+	s, body, err := parse("\n\n---\nname: a\ndescription: d\n---\nbody")
+	if err != nil || s.Name != "a" || body != "body" {
+		t.Errorf("%+v %q %v", s, body, err)
+	}
+}

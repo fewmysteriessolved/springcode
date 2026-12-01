@@ -1260,3 +1260,26 @@ func TestFolderOrderAndSameFolder(t *testing.T) {
 		t.Errorf("z: %+v %v", z, errs)
 	}
 }
+
+// Residual 7: blank lines before the opening fence.
+func TestFrontAfterBlankLines(t *testing.T) {
+	d := newDirs(t)
+	write(t, filepath.Join(d.sp, "agents", "b.md"), "\n\n---\ndescription: d\npermission:\n  edit: deny\n---\nbody")
+	defs, errs := Load(d.opts(""))
+	if b := find(defs, "b"); b == nil || len(errs) != 0 || rules(b.Rules) != "edit|*|deny" || b.Prompt != "body" {
+		t.Fatalf("%+v %v", b, errs)
+	}
+	// A bad rule names its line in the file, blank lines counted.
+	d = newDirs(t)
+	write(t, filepath.Join(d.sp, "agents", "c.md"), "\n\n---\ndescription: d\npermission:\n  edit: maybe\n---\nbody")
+	_, errs = Load(d.opts(""))
+	if re := ruleErr(errs); re == nil || re.Line != 6 {
+		t.Errorf("line: %v", errs)
+	}
+	d = newDirs(t)
+	write(t, filepath.Join(d.sp, "agents", "u.md"), "\n---\ndescription: d\npermission:\n  edit: deny\nbody")
+	_, errs = Load(d.opts(""))
+	if re := ruleErr(errs); re == nil || re.Line != 4 {
+		t.Errorf("unclosed: %v", errs)
+	}
+}
