@@ -40,15 +40,15 @@ func Split(s string) Result {
 	return Result{Front: strings.Join(lines[1:], "\n"), Unclosed: true}
 }
 
-var ruleKey = regexp.MustCompile(`^(permissions?|tools)[ \t]*:`)
+var ruleKey = regexp.MustCompile(`^(?:(permissions?|tools)|"(permissions?|tools)"|'(permissions?|tools)')[ \t]*:`)
 
 // RuleKey is the first top-level key of text that carries rules (permission,
-// permissions or tools) and its line, counted from the first line of text,
-// 1-based; "" when there is none.
+// permissions or tools, quoted or not) and its line, counted from the first
+// line of text, 1-based; "" when there is none.
 func RuleKey(text string) (key string, line int) {
 	for i, l := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
 		if m := ruleKey.FindStringSubmatch(l); m != nil {
-			return m[1], i + 1
+			return m[1] + m[2] + m[3], i + 1
 		}
 	}
 	return "", 0
@@ -58,12 +58,16 @@ var entry = regexp.MustCompile(`^([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*(.*)$`)
 
 // Sanitize is front with its top-level scalar values that contain a colon
 // (and the flow collections with text after them) quoted, as opencode's
-// fallback does after a YAML error. Every line stays one line, so line
-// numbers do not move.
+// fallback does after a YAML error. A value's indented continuation lines go
+// into the quoted value as lines of it, as opencode's block scalar takes
+// them. Every line stays one line, so line numbers do not move. The lines of
+// permission, permissions and tools, and those below them, are never
+// changed: a rule that does not parse must not become text.
 func Sanitize(front string) string {
 	var flow *flowState
 	lines := strings.Split(front, "\n")
-	for i, line := range lines {
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
 		if flow != nil {
 			st, _ := scanFlow(line, *flow)
 			flow = st
@@ -77,6 +81,7 @@ func Sanitize(front string) string {
 		if m == nil {
 			continue
 		}
+		rules := ruleKey.MatchString(line)
 		value := strings.TrimSpace(m[2])
 		if value == "" || value[0] == '"' || value[0] == '\'' {
 			continue
@@ -86,18 +91,52 @@ func Sanitize(front string) string {
 			if status == open {
 				flow = st
 			}
-			if status != trailing {
+			if status != trailing || rules {
 				continue
 			}
-			lines[i] = m[1] + ": " + quote(value)
+		} else if rules || !strings.Contains(value, ":") || validYAML(line) {
 			continue
 		}
-		if !strings.Contains(value, ":") || validYAML(line) {
-			continue
-		}
-		lines[i] = m[1] + ": " + quote(value)
+		i = rewrite(lines, i, m[1], value)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// rewrite replaces the entry at lines[i] and its continuation lines by one
+// double-quoted value over the same number of lines; it returns the index
+// of the last line it took.
+func rewrite(lines []string, i int, key, value string) int {
+	end := i
+	for j := i + 1; j < len(lines); j++ {
+		if strings.HasPrefix(lines[j], "  ") && strings.TrimSpace(lines[j]) != "" {
+			end = j
+		} else if strings.TrimSpace(lines[j]) != "" {
+			break
+		}
+	}
+	if end == i {
+		lines[i] = key + ": " + quote(value)
+		return i
+	}
+	inner := func(s string) string { q := quote(s); return q[1 : len(q)-1] }
+	lines[i] = key + ": \"" + inner(value) + `\n\`
+	for j := i + 1; j <= end; j++ {
+		text := strings.TrimPrefix(lines[j], "  ")
+		if strings.TrimSpace(text) == "" {
+			text = ""
+		}
+		out := inner(text)
+		if strings.HasPrefix(out, " ") {
+			out = `\` + out
+		}
+		if j < end {
+			out += `\n\`
+		} else {
+			out += `"`
+		}
+		lines[j] = out
+	}
+	return end
 }
 
 func quote(s string) string {

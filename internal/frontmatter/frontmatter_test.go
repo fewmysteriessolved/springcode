@@ -1,6 +1,9 @@
 package frontmatter
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSplitFences(t *testing.T) {
 	for _, c := range []struct {
@@ -29,6 +32,29 @@ func TestSanitize(t *testing.T) {
 		t.Errorf("got\n%s\nwant\n%s", got, want)
 	}
 	if k, l := RuleKey("a: 1\n  permission: x\ntools:\n"); k != "tools" || l != 3 {
+		t.Errorf("%q %d", k, l)
+	}
+}
+
+func TestSanitizeLeavesRuleKeys(t *testing.T) {
+	for _, in := range []string{
+		"tools: {bash: false},\nd: a: b",
+		"permission: bash: deny\nd: a: b",
+		"permissions: &p {bash: *b}\nd: a: b",
+	} {
+		got := Sanitize(in)
+		first, _, _ := strings.Cut(in, "\n")
+		if g, _, _ := strings.Cut(got, "\n"); g != first || !strings.Contains(got, `d: "a: b"`) {
+			t.Errorf("%q -> %q", in, got)
+		}
+	}
+	for _, in := range []string{`"permission": x`, `'tools':`, "  \"permission\":", "permissions :"} {
+		wantKey := strings.HasPrefix(in, " ")
+		if k, _ := RuleKey(in); (k == "") != wantKey {
+			t.Errorf("%q: key %q", in, k)
+		}
+	}
+	if k, l := RuleKey("a: 1\n'tools': {x: 1}"); k != "tools" || l != 2 {
 		t.Errorf("%q %d", k, l)
 	}
 }

@@ -1076,3 +1076,79 @@ func TestAgentWalkCaps(t *testing.T) {
 		t.Errorf("%d %v", len(defs), errs)
 	}
 }
+
+// Residual 1: the retry never touches permission, permissions or tools, so a
+// malformed one is exit 2 or denies what it denied, never more tools.
+func TestRetryNeverLoosensRules(t *testing.T) {
+	malformed := []string{
+		"tools: {bash: false},",
+		"tools: bash: false",
+		"tools: &p {bash: *b}",
+		"tools: [bash",
+		"'tools': bash: false",
+		"permission: {bash: deny},",
+		"permission: bash: deny",
+		"permissions: {bash: deny} x",
+		"\"permission\": {bash: deny},",
+		"'permissions': bash: deny",
+	}
+	for _, v := range malformed {
+		for _, extra := range []string{"", "\ndescription: a: b"} {
+			defs, errs := loadFront(t, "mode: all"+extra+"\n"+v)
+			if ruleErr(errs) != nil {
+				continue
+			}
+			x := find(defs, "x")
+			if x == nil || !(x.Tools["bash"] == false && len(x.Tools) > 0 || strings.Contains(rules(x.Rules), "shell|*|deny")) {
+				t.Errorf("%q%q: loaded without the deny: %+v %v", v, extra, x, errs)
+			}
+		}
+	}
+}
+
+func TestUnclosedQuotedRuleKey(t *testing.T) {
+	for _, k := range []string{`"permission":`, `'tools':`, `"permissions" :`} {
+		d := newDirs(t)
+		write(t, filepath.Join(d.sp, "agents", "u.md"), "---\ndescription: d\n"+k+"\n  bash: deny\nbody")
+		_, errs := Load(d.opts(""))
+		if re := ruleErr(errs); re == nil || re.Line != 3 {
+			t.Errorf("%s: %v", k, errs)
+		}
+	}
+}
+
+// A colon value with an indented continuation line is a block scalar, as
+// opencode's retry makes it.
+func TestColonValueContinuation(t *testing.T) {
+	defs, errs := loadFront(t, "description: Use when: building\n  and testing\n    deeper\nmode: subagent")
+	x := find(defs, "x")
+	if x == nil || len(errs) != 0 || x.Description != "Use when: building\nand testing\n  deeper" {
+		t.Fatalf("%+v %v", x, errs)
+	}
+}
+
+// The YAML guards still hold when the retry runs: a colon value makes the
+// first parse fail, and the retried text is checked the same way.
+func TestGuardsHoldAfterRetry(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("description: Use when: x\nl0: &l0 [x, x, x, x, x, x, x, x, x, x]\n")
+	for i := 1; i < 12; i++ {
+		fmt.Fprintf(&b, "l%d: &l%d [", i, i)
+		for j := 0; j < 10; j++ {
+			if j > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "*l%d", i-1)
+		}
+		b.WriteString("]\n")
+	}
+	start := time.Now()
+	defs, errs := loadFront(t, b.String()+"mode: all: x")
+	if time.Since(start) > 2*time.Second || find(defs, "x") != nil || len(errs) != 1 {
+		t.Errorf("bomb: %v %v %v", time.Since(start), errs, defs)
+	}
+	defs, errs = loadFront(t, "description: Use when: x\npermission: &p {bash: *p}")
+	if ruleErr(errs) == nil || find(defs, "x") != nil {
+		t.Errorf("self reference: %v %v", errs, defs)
+	}
+}
