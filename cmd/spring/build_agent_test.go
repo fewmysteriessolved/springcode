@@ -207,3 +207,96 @@ func TestStartupErrorsHideReferences(t *testing.T) {
 		t.Errorf("exit %d, stderr %q", code, stderr)
 	}
 }
+
+// weirdCfg is a config with a provider that springcode can't talk to, and
+// one it can. extra is more JSON members, placed first.
+func weirdCfg(t *testing.T, baseURL, extra string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "opencode.jsonc")
+	body := `{` + extra + `
+  "provider": {"mock": {"npm": "@ai-sdk/openai-compatible", "name": "Mock",
+      "options": {"baseURL": "` + baseURL + `", "apiKey": "k"}, "models": {"m": {"name": "M"}}},
+    "weird": {"npm": "some-other-package", "models": {"m": {"name": "W"}}}}
+}`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// I4: a model that a reference named is never named by its value, on a
+// provider springcode doesn't support; a plain one is.
+func TestUnsupportedProviderHidesReference(t *testing.T) {
+	bin := build(t)
+	env := []string{"SPRING_TEST_MODEL=weird/m"}
+	for name, c := range map[string]struct {
+		extra        string
+		written      string
+		wantProvider bool
+	}{
+		"build agent": {`"model": "mock/m", "agents": {"build": {"model": "{env:SPRING_TEST_MODEL}"}},`, "{env:SPRING_TEST_MODEL}", false},
+		"config env":  {`"model": "{env:SPRING_TEST_MODEL}",`, "{env:SPRING_TEST_MODEL}", false},
+		"plain":       {`"model": "weird/m",`, "", true},
+	} {
+		cfg := weirdCfg(t, "http://127.0.0.1:1", c.extra)
+		_, stderr, code := runSpringEnv(t, bin, t.TempDir(), append([]string{"OPENCODE_CONFIG=" + cfg}, env...), "--print", "hi")
+		if code != 2 || !strings.Contains(stderr, "not supported") {
+			t.Errorf("%s: exit %d, stderr %q", name, code, stderr)
+		}
+		if got := strings.Contains(stderr, "weird"); got != c.wantProvider {
+			t.Errorf("%s: names the provider %v, want %v: %q", name, got, c.wantProvider, stderr)
+		}
+		if c.written != "" && !strings.Contains(stderr, c.written) {
+			t.Errorf("%s: does not name %s: %q", name, c.written, stderr)
+		}
+	}
+	// A config model written out in a {file:} reference.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "model.txt"), []byte("weird/m\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := weirdCfg(t, "http://127.0.0.1:1", `"model": "{file:`+filepath.Join(dir, "model.txt")+`}",`)
+	_, stderr, code := runSpring(t, bin, t.TempDir(), cfg, "--print", "hi")
+	if code != 2 || strings.Contains(stderr, "weird") || !strings.Contains(stderr, "model.txt") {
+		t.Errorf("file: exit %d, stderr %q", code, stderr)
+	}
+}
+
+// A sub-agent whose model a reference named, on an unsupported provider: the
+// model sees an error that does not have the value.
+func TestSubagentUnsupportedProviderHidesReference(t *testing.T) {
+	bin := build(t)
+	var mu sync.Mutex
+	var parent []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		parent = append(parent, string(body))
+		w.Header().Set("Content-Type", "text/event-stream")
+		if len(parent) == 1 {
+			call, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"delta": map[string]any{
+				"tool_calls": []any{map[string]any{"index": 0, "id": "c1", "type": "function",
+					"function": map[string]any{"name": "subagent", "arguments": `{"agent":"muse","description":"d","prompt":"go"}`}}}}}}})
+			fmt.Fprintf(w, "data: %s\n\ndata: [DONE]\n\n", call)
+			return
+		}
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"parent-done\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer srv.Close()
+	cfg := weirdCfg(t, srv.URL, `"model": "mock/m",
+  "agents": {"muse": {"description": "d", "mode": "subagent", "model": "{env:SPRING_TEST_MODEL}"}},`)
+	_, stderr, code := runSpringEnv(t, bin, t.TempDir(), []string{"OPENCODE_CONFIG=" + cfg, "SPRING_TEST_MODEL=weird/m"}, "--print", "go")
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(parent) < 2 || strings.Contains(parent[1], "weird") || !strings.Contains(parent[1], "{env:SPRING_TEST_MODEL}") {
+		t.Errorf("the model was told: %v", parent)
+	}
+}

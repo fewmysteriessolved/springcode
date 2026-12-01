@@ -165,7 +165,7 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 	prov, model := p.Provider, p.Model
 	if d.Model != "" {
 		if r.opts.Resolve == nil {
-			return "", fmt.Errorf("agent %s: cannot resolve model %s", d.Name, d.Model)
+			return "", d.ModelError(fmt.Errorf("agent %s: cannot resolve model %s", d.Name, d.Model))
 		}
 		var err error
 		if prov, model, err = r.opts.Resolve(d.Model); err != nil {

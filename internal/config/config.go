@@ -28,7 +28,7 @@ type Config struct {
 	AgentBlocks []AgentBlock
 	// Notes say what was skipped or is not applied.
 	Notes []string
-	// modelWritten is Model as written when a {file:} reference made it.
+	// modelWritten is Model as written when a {file:} or {env:} reference made it.
 	modelWritten string
 }
 
@@ -494,6 +494,11 @@ func stringValues(m map[string]any) map[string]string {
 	}
 	return out
 }
+
+// ModelWritten is the model as written in the file when a {file:} or {env:}
+// reference made it, which messages name instead of the value; "" when it was
+// written out or the -m flag gave it.
+func (c *Config) ModelWritten() string { return c.modelWritten }
 
 // Resolve splits "provider/model" on the first slash and looks both up. A
 // variant is left out.

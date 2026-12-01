@@ -181,7 +181,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if !prov.Supported {
 		printNotes(stderr, cfg.Notes)
-		fmt.Fprintf(stderr, "provider %q is not supported yet\n", prov.ID)
+		err := fmt.Errorf("provider %q is not supported yet", prov.ID)
+		if fromBuild {
+			err = buildDef.ModelError(err)
+		} else if w := cfg.ModelWritten(); w != "" && ref == cfg.Model {
+			err = fmt.Errorf("the model %s names is not supported yet", w)
+		}
+		fmt.Fprintln(stderr, err)
 		return exitConfig
 	}
 	cfg.Model = ref // the UI shows the human ref

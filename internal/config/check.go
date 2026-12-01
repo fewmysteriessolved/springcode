@@ -186,7 +186,7 @@ func (d *doc) takeModel() {
 		return
 	}
 	delete(d.tree, "model")
-	if b, err := json.Marshal(d.raw["model"]); err == nil && bytes.Contains(b, []byte("{file:")) {
+	if b, err := json.Marshal(d.raw["model"]); err == nil && (bytes.Contains(b, []byte("{file:")) || bytes.Contains(b, []byte("{env:"))) {
 		m.written = string(b)
 	}
 	d.model = &m

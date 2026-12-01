@@ -1249,3 +1249,16 @@ func TestSubagentModelErrorsHideReference(t *testing.T) {
 		t.Errorf("report %+v", res)
 	}
 }
+
+// A Runner without a way to resolve models still doesn't print a reference's value.
+func TestNoResolverErrorHidesReference(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	def := museDef()
+	def.Model, def.ModelWritten = "secretprov/secretmodel", "{env:MUSE_MODEL}"
+	r := NewRunner(RunnerOptions{Defs: []agents.Def{def}, Parent: a, Store: session.Store{Root: filepath.Join(a.Dir, ".sessions")}})
+	t.Cleanup(r.Close)
+	_, err := r.Start(context.Background(), "muse", "d", "p", "", true)
+	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "{env:MUSE_MODEL}") {
+		t.Errorf("%v", err)
+	}
+}
