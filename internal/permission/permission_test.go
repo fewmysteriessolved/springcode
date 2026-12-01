@@ -2,6 +2,7 @@ package permission
 
 import (
 	"errors"
+	"math/rand"
 	"reflect"
 	"testing"
 )
@@ -498,6 +499,70 @@ func TestAliasDenyOnly(t *testing.T) {
 		}}, nil)
 		if got := r.Decide(q).Effect; got != Ask {
 			t.Errorf("%s for the alias: %s, want ask", effect, got)
+		}
+	}
+}
+
+// M4: a deny that a later universal rule for the action overrides doesn't
+// count.
+func TestHasDenyOverridden(t *testing.T) {
+	for name, r := range map[string]Rules{
+		"star deny then bash allow": rules(rule("*", "*", Deny), rule("shell", "*", Allow)),
+		"deny then ask":             rules(rule("shell", "rm *", Deny), rule("shell", "*", Ask)),
+		"deny then pattern star":    rules(rule("shell", "rm *", Deny), rule("sh*", "*", Allow)),
+	} {
+		if r.HasDeny("shell") {
+			t.Errorf("%s: counted", name)
+		}
+	}
+	for name, r := range map[string]Rules{
+		"deny after allow":        rules(rule("shell", "*", Allow), rule("shell", "rm *", Deny)),
+		"other action's rule":     rules(rule("shell", "rm *", Deny), rule("edit", "*", Allow)),
+		"later pattern only":      rules(rule("*", "*", Deny), rule("shell", "ls *", Allow)),
+		"later universal on edit": rules(rule("shell", "rm *", Deny), rule("edit", "*", Allow)),
+	} {
+		if !r.HasDeny("shell") {
+			t.Errorf("%s: missed", name)
+		}
+	}
+}
+
+// HasDeny is true iff some resource can decide deny with the configured
+// rules, over random sets of up to four rules whose resources are literals
+// or "*". With partial globs it may count a shadowed deny but never misses
+// one.
+func TestHasDenyProperty(t *testing.T) {
+	actions := []string{"shell", "*", "sh*", "edit"}
+	effects := []string{Allow, Ask, Deny}
+	probes := []string{"", "a", "b", "ab", "aa", "bb", "aab", "abb", "ba", "aba", "bab", "bba"}
+	for name, resources := range map[string][]string{
+		"literals": {"*", "a", "ab", "b"},
+		"globs":    {"*", "a", "a*", "*b", "ab", "b"},
+	} {
+		var all []Rule
+		for _, a := range actions {
+			for _, r := range resources {
+				for _, e := range effects {
+					all = append(all, rule(a, r, e))
+				}
+			}
+		}
+		rng := rand.New(rand.NewSource(1))
+		for n := 0; n < 20000; n++ {
+			var set []Rule
+			for i := rng.Intn(5); i > 0; i-- {
+				set = append(set, all[rng.Intn(len(all))])
+			}
+			want := false
+			for _, p := range probes {
+				if by, ok := last(set, "shell", p); ok && by.Effect == Deny {
+					want = true
+				}
+			}
+			got := rules(set...).HasDeny("shell")
+			if got != want && (name == "literals" || want) {
+				t.Fatalf("%s %v: HasDeny %v, a resource decides deny: %v", name, set, got, want)
+			}
 		}
 	}
 }

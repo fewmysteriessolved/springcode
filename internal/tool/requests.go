@@ -23,6 +23,12 @@ func (e *OpaqueError) Error() string {
 	return fmt.Sprintf("This command can't be checked against your shell deny rules (%s). Rewrite it without eval or other dynamic execution.", e.Reason)
 }
 
+// ExternalMessage is what the model is told when only external_directory
+// deny rules ask for the command to be analysed.
+func (e *OpaqueError) ExternalMessage() string {
+	return fmt.Sprintf("This command can't be checked against your external_directory deny rules (%s). Rewrite it without eval or other dynamic execution.", e.Reason)
+}
+
 // place is where a path argument points. What opens a path and what asks for
 // it both use locate, so it has one meaning.
 type place struct {

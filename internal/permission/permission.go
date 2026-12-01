@@ -389,11 +389,26 @@ func (r Rules) Deciding(action string) Rule {
 	return Rule{Action: action, Resource: "*", Effect: Ask}
 }
 
-// HasDeny reports whether any configured deny can match the action.
+// HasDeny reports whether some resource of the action can be decided deny
+// by the configured rules: a deny that a later rule for all of its resources
+// (all resources of the action, or the same pattern) overrides does not
+// count. A pattern that only partly covers another is not looked at, so a
+// deny it shadows may still count (never the other way round).
 func (r Rules) HasDeny(action string) bool {
 	action = NormalizeAction(action)
-	for _, c := range r.decider(action).configured {
-		if c.Effect == Deny && Match(action, c.Action, false) {
+	rules := r.decider(action).configured
+	for i, c := range rules {
+		if c.Effect != Deny || !Match(action, c.Action, false) {
+			continue
+		}
+		overridden := false
+		for _, later := range rules[i+1:] {
+			if (Universal(later.Resource) || later.Resource == c.Resource) && Match(action, later.Action, false) {
+				overridden = true
+				break
+			}
+		}
+		if !overridden {
 			return true
 		}
 	}

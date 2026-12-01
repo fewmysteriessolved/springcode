@@ -436,6 +436,15 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 			msg := opaque.Error()
 			return finish(tool.Result{Output: msg}, nil, msg)
 		}
+		if a.Rules.HasDeny("external_directory") {
+			// A deny the call surely meets is a plain deny; any other can't
+			// be checked without the command's paths.
+			msg := opaque.ExternalMessage()
+			if a.Rules.Decide(opaque.Requests...).Effect == permission.Deny {
+				msg = "denied by config"
+			}
+			return finish(tool.Result{Output: msg}, nil, msg)
+		}
 		reqs = opaque.Requests
 	case err != nil:
 		return finish(tool.Result{}, err, tool.Cap("error: "+err.Error()))
