@@ -90,7 +90,7 @@ func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) 
 	}
 	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, streamBroke(err, o.apiKey)
 	}
 	hr.Header.Set("Content-Type", "application/json")
 	hr.Header.Set("Accept", "text/event-stream")
@@ -99,7 +99,7 @@ func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) 
 	}
 	resp, err := o.hc.Do(hr)
 	if err != nil {
-		return nil, err
+		return nil, streamBroke(err, o.apiKey) // the URL or a header may carry the key
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
@@ -185,9 +185,17 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 		}
 		var c chunk
 		if err := json.Unmarshal([]byte(data), &c); err != nil {
+			if finished { // the answer is complete: what follows is noise
+				flush()
+				return nil
+			}
 			return &Error{Msg: redact(fmt.Sprintf("bad stream chunk: %v", err), o.apiKey), Class: Retryable, Err: err}
 		}
 		if e := chunkError(c, o.apiKey); e != nil {
+			if finished {
+				flush()
+				return nil
+			}
 			return e // with or without choices: an error
 		}
 		for _, ch := range c.Choices {
@@ -231,7 +239,7 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 			return nil
 		}
 	}
-	if err := sc.Err(); err != nil {
+	if err := sc.Err(); err != nil && !finished {
 		return err
 	}
 	if !finished {

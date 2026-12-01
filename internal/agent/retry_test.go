@@ -402,3 +402,53 @@ func TestSubagentRetries(t *testing.T) {
 		}
 	}
 }
+
+func TestFinishedAnswerNotRequestedAgain(t *testing.T) {
+	for name, tail := range map[string]func(http.ResponseWriter, int){
+		"cut": func(w http.ResponseWriter, _ int) {
+			w.(http.Flusher).Flush()
+			c, _, _ := w.(http.Hijacker).Hijack()
+			c.Close()
+		},
+		"junk":  func(w http.ResponseWriter, _ int) { fmt.Fprint(w, "data: {\"choices\":[\n\n") },
+		"error": func(w http.ResponseWriter, _ int) { fmt.Fprint(w, "data: {\"error\":{\"message\":\"boom\"}}\n\n") },
+	} {
+		h := func(w http.ResponseWriter, n int) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", delta("whole answer"), finish)
+			tail(w, n)
+		}
+		srv, _, n := scripted(t, h)
+		a, s := retryAgent(t, srv)
+		evs := drain(t, run(context.Background(), a, "hi"))
+		if d := lastDone(t, evs); d.Err != nil || d.Interrupted || n.Load() != 1 || len(retries(evs)) != 0 || len(s.got()) != 0 {
+			t.Fatalf("%s: done %+v, requests %d", name, d, n.Load())
+		}
+		if m := a.Session.Messages; len(m) != 2 || m[1].Content != "whole answer" {
+			t.Fatalf("%s: session %+v", name, m)
+		}
+	}
+}
+
+func TestFinishedToolCallsRunOnce(t *testing.T) {
+	first := func(w http.ResponseWriter, _ int) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", toolCall("c1", "read", `{"path":"a.txt"}`), `{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`)
+		w.(http.Flusher).Flush()
+		c, _, _ := w.(http.Hijacker).Hijack()
+		c.Close()
+	}
+	srv, _, n := scripted(t, first, answer(delta("fin")))
+	a, _ := retryAgent(t, srv)
+	a.Rules = manualRules(map[string]string{"read": "allow"})
+	evs := drain(t, run(context.Background(), a, "hi"))
+	starts := 0
+	for _, e := range evs {
+		if _, ok := e.(ToolStartEvent); ok {
+			starts++
+		}
+	}
+	if d := lastDone(t, evs); d.Err != nil || starts != 1 || n.Load() != 2 || len(retries(evs)) != 0 {
+		t.Fatalf("done %+v, tool runs %d, requests %d", d, starts, n.Load())
+	}
+}

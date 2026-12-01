@@ -77,6 +77,7 @@ type chat struct {
 	now       func() time.Time // injectable clock; nil means time.Now
 
 	retry *retryRow // the request failed and is waiting to be sent again
+	draft []*item   // the assistant text of the request in flight: a retry takes it back
 
 	dir        string          // project dir: tool paths under it are shown relative
 	reasonBuf  strings.Builder // reasoning of the request in flight
@@ -105,21 +106,41 @@ func (r *retryRow) text(now time.Time) string {
 // clearRetry removes the retry row: the next attempt is streaming.
 func (c *chat) clearRetry() { c.retry = nil }
 
-// dropPartial takes back what the failed request showed: its text and its
-// reasoning. (Tool-call fragments are never shown.)
+// dropPartial takes back what the failed request showed: every row of its
+// text, wherever other rows landed meanwhile, and its reasoning. The other
+// rows keep their order and the cursor stays on its row. (Tool-call
+// fragments are never shown.)
 func (c *chat) dropPartial() {
-	if n := len(c.items); n > 0 && c.items[n-1].kind == itemAssistant && !c.items[n-1].final {
-		c.items = c.items[:n-1]
-		if c.sel > len(c.items) {
-			c.sel = 0
+	c.reasonBuf.Reset()
+	if len(c.draft) == 0 {
+		return
+	}
+	gone := map[*item]bool{}
+	for _, it := range c.draft {
+		gone[it] = true
+	}
+	c.draft = nil
+	var sel *item
+	if i := c.Selected(); i >= 0 {
+		sel = c.items[i]
+	}
+	kept := c.items[:0:0]
+	for _, it := range c.items {
+		if !gone[it] {
+			kept = append(kept, it)
 		}
 	}
-	c.reasonBuf.Reset()
+	c.items, c.sel = kept, 0
+	for i, it := range c.items {
+		if it == sel {
+			c.sel = i + 1
+		}
+	}
 }
 
 // reset replaces the transcript (resume, /new) and clears the cursor.
 func (c *chat) reset(items []*item) {
-	c.items, c.sel, c.waiting, c.retry = items, 0, false, nil
+	c.items, c.sel, c.waiting, c.retry, c.draft = items, 0, false, nil, nil
 	c.reasonBuf.Reset()
 }
 
@@ -140,6 +161,7 @@ func (c *chat) AddUser(text string) {
 func (c *chat) startWaiting() {
 	c.waiting, c.waitSince = true, c.clock()
 	c.reasonBuf.Reset()
+	c.draft = nil
 }
 
 // tools yields every tool item, including those inside groups.
@@ -189,11 +211,16 @@ func (c *chat) addTool(t *item) {
 
 func (c *chat) Apply(ev agent.Event) {
 	switch ev.(type) {
-	case agent.TextEvent, agent.ToolStartEvent, agent.TurnDoneEvent:
+	case agent.TextEvent:
 		c.waiting = false
 		c.retry = nil
+	case agent.ToolStartEvent, agent.TurnDoneEvent:
+		c.waiting = false
+		c.retry = nil
+		c.draft = nil // the request's text is final
 	case agent.UsageEvent:
 		c.retry = nil
+		c.draft = nil
 	case agent.ToolEndEvent:
 		defer func() {
 			if !c.toolRunning() {
@@ -213,7 +240,9 @@ func (c *chat) Apply(ev agent.Event) {
 			c.items[n-1].text += e.Text
 			return
 		}
-		c.items = append(c.items, &item{kind: itemAssistant, text: e.Text})
+		it := &item{kind: itemAssistant, text: e.Text}
+		c.items = append(c.items, it)
+		c.draft = append(c.draft, it)
 	case agent.ToolStartEvent:
 		c.finishAssistant()
 		c.addTool(&item{kind: itemTool, id: e.ID, name: e.Name, running: true})

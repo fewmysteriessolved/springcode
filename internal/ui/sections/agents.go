@@ -36,7 +36,7 @@ func AgentIcon(state string) (string, lipgloss.Style) {
 	switch {
 	case state == "running":
 		return "●", teal
-	case state == "queued", state == "waiting for model":
+	case state == "queued", state == "waiting for model", strings.HasPrefix(state, "retrying"):
 		return "◐", highlight
 	case state == "done":
 		return "✓", teal

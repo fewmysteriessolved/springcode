@@ -431,3 +431,125 @@ func TestStreamErrorNumericCode(t *testing.T) {
 		}
 	}
 }
+
+func TestFinishedAnswerEndsCleanly(t *testing.T) {
+	text := delta("done")
+	fin := `{"choices":[{"delta":{},"finish_reason":"stop"}]}`
+	cases := []struct {
+		name  string
+		lines []string
+		cut   bool
+	}{
+		{"bad chunk", []string{text, fin, `{"choices":[`}, false},
+		{"error chunk", []string{text, fin, `{"error":{"message":"boom","code":"server_error"}}`}, false},
+		{"connection cut", []string{text, fin}, true},
+		{"no DONE", []string{text, fin}, false},
+	}
+	for _, c := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, l := range c.lines {
+				fmt.Fprintf(w, "data: %s\n\n", l)
+			}
+			if c.cut {
+				w.(http.Flusher).Flush()
+				conn, _, _ := w.(http.Hijacker).Hijack()
+				conn.Close()
+			}
+		}))
+		evs, err := readAll(t, NewOpenAI(srv.URL, "", nil))
+		srv.Close()
+		if err != nil {
+			t.Errorf("%s: finished answer failed: %v", c.name, err)
+		}
+		got := ""
+		for _, ev := range evs {
+			if ev.Kind == TextDelta {
+				got += ev.Text
+			}
+		}
+		if got != "done" {
+			t.Errorf("%s: text %q", c.name, got)
+		}
+	}
+}
+
+func TestKeyNeverShown(t *testing.T) {
+	const key = "sk/ab+cd=efghij"
+	for _, body := range []string{
+		strings.Repeat("x", 190) + key + " tail",
+		"echo " + url.QueryEscape(key),
+		"echo " + url.PathEscape(key),
+	} {
+		e := newHTTPError(500, http.Header{}, []byte(body), key, time.Unix(0, 0))
+		if strings.Contains(e.Error(), "ab+cd") || strings.Contains(e.Error(), url.QueryEscape(key)) || strings.Contains(e.Error(), url.PathEscape(key)) {
+			t.Errorf("leaked: %q", e.Error())
+		}
+	}
+	// A key in the URL never shows in a transport error.
+	_, err := NewOpenAI("http://127.0.0.1:1/"+url.PathEscape(key), key, nil).Stream(context.Background(), Request{Model: "m"})
+	if err == nil || strings.Contains(err.Error(), "ab+cd") || strings.Contains(err.Error(), url.PathEscape(key)) {
+		t.Fatalf("transport error: %v", err)
+	}
+	if Classify(err) != Retryable {
+		t.Fatalf("class %v", Classify(err))
+	}
+	var pe *Error
+	if !errors.As(err, &pe) {
+		t.Fatal("not a provider.Error")
+	}
+	// Short keys are not replaced in text.
+	e := newHTTPError(500, http.Header{}, []byte("abc went wrong"), "abc", time.Unix(0, 0))
+	if !strings.Contains(e.Error(), "abc went wrong") {
+		t.Fatalf("short key replaced: %q", e.Error())
+	}
+	// Classification reads the raw text; only what is shown is redacted.
+	k2 := "maximum context length is 5 tokens"
+	e = newHTTPError(400, http.Header{}, []byte(`{"error":{"message":"`+k2+`"}}`), k2, time.Unix(0, 0))
+	if Classify(e) != Overflow || strings.Contains(e.Error(), "maximum context") {
+		t.Fatalf("%v %q", Classify(e), e.Error())
+	}
+}
+
+func TestClassifyMore(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want Class
+	}{
+		{"lm studio", httpErr(400, `{"error":{"message":"Trying to keep the first 8000 tokens ... model is loaded with context length of only 4096 tokens"}}`), Overflow},
+		{"llama.cpp", httpErr(400, `{"error":{"message":"the request exceeds the available context size","type":"exceed_context_size_error"}}`), Overflow},
+		{"context size exceeded 500", httpErr(500, `{"error":{"message":"Context size has been exceeded."}}`), Overflow},
+		{"code only 500", httpErr(500, `{"error":{"code":"exceed_context_size_error","message":"x"}}`), Overflow},
+		{"in stream", streamErrorFor(`{"error":{"message":"Context size has been exceeded."}}`), Overflow},
+		{"prompt too long 500", httpErr(500, `{"error":{"message":"prompt too long"}}`), Overflow},
+		{"throttle excluded", httpErr(500, `{"error":{"message":"rate limit: context size has been exceeded"}}`), Retryable},
+		{"anchored exclusion on the bare message", httpErr(400, `{"error":{"message":"Service Unavailable: prompt is too long"}}`), Fatal},
+		{"empty body 400", httpErr(400, ""), Overflow},
+		{"empty body 413", httpErr(413, ""), Overflow},
+		{"no body text", httpErr(400, "400 status code (no body)"), Overflow},
+		{"invalid header", &url.Error{Op: "Post", URL: "http://x", Err: errors.New(`net/http: invalid header field value for "Authorization"`)}, Fatal},
+	}
+	for _, c := range cases {
+		if got := Classify(c.err); got != c.want {
+			t.Errorf("%s: %v, want %v (%v)", c.name, got, c.want, c.err)
+		}
+	}
+}
+
+func TestTimeoutAttemptOfThree(t *testing.T) {
+	var b Backoff
+	b.Next(context.DeadlineExceeded, time.Unix(0, 0), nil)
+	b.Next(context.DeadlineExceeded, time.Unix(0, 0), nil)
+	if n, max := b.Attempt(); n != 2 || max != 3 {
+		t.Fatalf("%d/%d", n, max)
+	}
+}
+
+func TestEmptyErrorValueIsNoError(t *testing.T) {
+	for _, v := range []string{`null`, `false`, `""`, `{}`, `[]`} {
+		if err := streamErrorFor(`{"error":` + v + `,"choices":[]}`); err != nil {
+			t.Errorf("error %s: %v", v, err)
+		}
+	}
+}

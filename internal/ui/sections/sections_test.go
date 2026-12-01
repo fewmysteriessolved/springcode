@@ -291,3 +291,9 @@ func TestContextInstructionsRow(t *testing.T) {
 		t.Errorf("wraps at width 29: %d rows", n)
 	}
 }
+
+func TestAgentIconRetrying(t *testing.T) {
+	if icon, _ := AgentIcon("retrying in 4s (2/10)"); icon != "◐" {
+		t.Fatalf("icon %q", icon)
+	}
+}

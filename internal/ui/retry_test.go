@@ -133,3 +133,114 @@ func TestSubagentRetryRow(t *testing.T) {
 		t.Fatalf("state text after done %q", got)
 	}
 }
+
+func texts(c *chat) []string {
+	var out []string
+	for _, it := range c.items {
+		out = append(out, it.text)
+	}
+	return out
+}
+
+func TestRetryDropsEveryPartialRow(t *testing.T) {
+	note := func() *item { return &item{kind: itemNote, text: "NOTE"} }
+	t.Run("text on both sides of a note", func(t *testing.T) {
+		c := &chat{}
+		c.Apply(agent.TextEvent{Text: "first half"})
+		c.items = append(c.items, note())
+		c.Apply(agent.TextEvent{Text: "second half"})
+		c.Apply(agent.RetryEvent{Attempt: 1, Max: 10, Delay: time.Second})
+		if got := texts(c); len(got) != 1 || got[0] != "NOTE" {
+			t.Fatalf("items %v", got)
+		}
+		c.Apply(agent.TextEvent{Text: "fresh"})
+		if got := texts(c); len(got) != 2 || got[1] != "fresh" {
+			t.Fatalf("after: %v", got)
+		}
+	})
+	t.Run("agent row lands mid-stream", func(t *testing.T) {
+		c := &chat{}
+		c.Apply(agent.TextEvent{Text: "half"})
+		c.items = append(c.items, &item{kind: itemAgent, sub: &subAgent{name: "muse", state: agent.StateRunning}})
+		c.Apply(agent.RetryEvent{Attempt: 1, Max: 10, Delay: time.Second})
+		if len(c.items) != 1 || c.items[0].kind != itemAgent {
+			t.Fatalf("items %v", texts(c))
+		}
+	})
+	t.Run("sub-agent follow-up row", func(t *testing.T) {
+		c := &chat{}
+		c.Apply(agent.TextEvent{Text: "half"})
+		c.items = append(c.items, &item{kind: itemUser, text: "follow-up"})
+		c.Apply(agent.RetryEvent{Attempt: 1, Max: 10, Delay: time.Second})
+		if got := texts(c); len(got) != 1 || got[0] != "follow-up" {
+			t.Fatalf("items %v", got)
+		}
+	})
+	t.Run("finished requests stay", func(t *testing.T) {
+		c := &chat{}
+		c.Apply(agent.TextEvent{Text: "old answer"})
+		c.Apply(agent.ToolStartEvent{ID: "1", Name: "shell"})
+		c.Apply(agent.ToolEndEvent{ID: "1"})
+		c.AddReasoning("thinking")
+		c.Apply(agent.TextEvent{Text: "old two"})
+		c.Apply(agent.UsageEvent{})
+		c.AddThink("thought 1s")
+		c.Apply(agent.TextEvent{Text: "half"})
+		c.Apply(agent.RetryEvent{Attempt: 1, Max: 10, Delay: time.Second})
+		got := texts(c)
+		for _, w := range []string{"old answer", "old two", "thought 1s"} {
+			found := false
+			for _, g := range got {
+				found = found || g == w
+			}
+			if !found {
+				t.Fatalf("%q lost: %v", w, got)
+			}
+		}
+		for _, g := range got {
+			if g == "half" {
+				t.Fatalf("partial kept: %v", got)
+			}
+		}
+	})
+	t.Run("cursor stays on its row", func(t *testing.T) {
+		for _, below := range []bool{false, true} {
+			c := &chat{}
+			above := &item{kind: itemThink, text: "above", reasoning: "r"}
+			c.items = append(c.items, above)
+			c.Apply(agent.TextEvent{Text: "half"})
+			under := &item{kind: itemThink, text: "below", reasoning: "r"}
+			c.items = append(c.items, under)
+			want := above
+			c.sel = 1
+			if below {
+				want, c.sel = under, 3
+			}
+			c.Apply(agent.RetryEvent{Attempt: 1, Max: 10, Delay: time.Second})
+			if got := texts(c); len(got) != 2 {
+				t.Fatalf("below=%v: items %v", below, got)
+			}
+			if i := c.Selected(); i < 0 || c.items[i] != want {
+				t.Fatalf("below=%v: selected %d of %v", below, i, texts(c))
+			}
+		}
+		// A selected partial row leaves no selection.
+		c := &chat{}
+		c.Apply(agent.TextEvent{Text: "half"})
+		c.sel = 1
+		c.Apply(agent.RetryEvent{Attempt: 1, Max: 10, Delay: time.Second})
+		if c.Selected() >= 0 {
+			t.Fatal("selection on a removed row")
+		}
+	})
+}
+
+func TestThinkTimeNeverNegative(t *testing.T) {
+	a, clk := speedApp(t)
+	feed(a, retryEv(1, 10*time.Second, "r"))
+	clk.add(time.Second) // the next attempt streams before the wait was over
+	feed(a, agent.TextEvent{Text: "x"}, agent.UsageEvent{CompletionTokens: 3})
+	if v := plain(a.chat.View(80)); strings.Contains(v, "thought -") || !strings.Contains(v, "thought 0ms") {
+		t.Fatalf("footer:\n%s", v)
+	}
+}

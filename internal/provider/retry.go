@@ -85,6 +85,8 @@ func classifyTransport(err error) Class {
 	case errors.As(err, &ua), errors.As(err, &he), errors.As(err, &ce),
 		strings.Contains(msg, "tls: failed to verify certificate"), strings.Contains(msg, "x509:"):
 		return Fatal
+	case strings.Contains(msg, "invalid header field"):
+		return Fatal
 	case errors.Is(err, bufio.ErrTooLong):
 		return Fatal
 	case errors.As(err, &ue) && (ue.Op == "parse" || strings.Contains(ue.Err.Error(), "unsupported protocol scheme") ||
@@ -166,13 +168,19 @@ var (
 	payloadPatterns = compileAll(`request entity too large`, `payload too large`, `request too large`)
 	// Throttles that wear an overflow phrase.
 	overflowExclusions = compileAll(
-		`^(throttling error|service unavailable):`,
 		`rate limit`,
 		`too many requests`,
 		`max[_ ]tokens must be less than`,
 		`too many tokens(?: per day)?, please wait`,
 	)
+	// These two are anchored: they match the bare message or body, not the
+	// line shown ("HTTP 400: ...").
 	noBodyOverflow = regexp.MustCompile(`(?i)^4(?:00|13)\s*(status code)?\s*\(no body\)`)
+	anchoredExcl   = regexp.MustCompile(`(?i)^(throttling error|service unavailable):`)
+	// Local servers (LM Studio, llama.cpp) word their overflow their own way;
+	// on any 4xx and 500, and in a stream.
+	localOverflow = compileAll(`model is loaded with context length of only`, `context size has been exceeded`,
+		`exceed_context_size_error`, `prompt too long`)
 
 	quotaCodes = setOf("insufficient_quota", "usage_not_included", "billing_error", "gousagelimiterror",
 		"budgetlimiterror", "freeusagelimiterror", "creditlimitexceeded")
@@ -208,8 +216,32 @@ func anyMatch(res []*regexp.Regexp, s string) bool {
 	return false
 }
 
-func isContextOverflow(msg string) bool {
-	return !anyMatch(overflowExclusions, msg) && (anyMatch(overflowPatterns, msg) || noBodyOverflow.MatchString(msg))
+// excluded: a throttle that wears an overflow phrase.
+func excluded(text string, bare []string) bool {
+	if anyMatch(overflowExclusions, text) {
+		return true
+	}
+	for _, b := range bare {
+		if anchoredExcl.MatchString(b) {
+			return true
+		}
+	}
+	return false
+}
+
+func isContextOverflow(text string, bare []string) bool {
+	if excluded(text, bare) {
+		return false
+	}
+	if anyMatch(overflowPatterns, text) {
+		return true
+	}
+	for _, b := range bare {
+		if noBodyOverflow.MatchString(b) {
+			return true
+		}
+	}
+	return false
 }
 
 // quotaMatch is QUOTA_TEXT: account caps, but not a token or rate throttle.
@@ -254,10 +286,15 @@ func hasCode(codes []string, want ...string) bool {
 // content policy, quota, authentication, rate limit, server, other 4xx.
 // status is 0 for a failure inside a stream; codes are lower case; message
 // is the line shown and text everything the server said.
-func classifyFailure(status int, codes []string, message, text string) Class {
+func classifyFailure(status int, codes []string, message, text string, bare []string) Class {
 	clientScoped := status == 0 || (status >= 400 && status < 500)
+	throttled := status == 429 || hasCode(codes, "throttlingexception")
 	if clientScoped && (hasCode(codes, "context_length_exceeded", "model_context_window_exceeded", "request_too_large") ||
-		(status != 429 && !hasCode(codes, "throttlingexception") && isContextOverflow(text))) {
+		(!throttled && isContextOverflow(text, bare))) {
+		return Overflow
+	}
+	if (clientScoped || status == 500) && !throttled && !excluded(text, bare) &&
+		(hasCode(codes, "exceed_context_size_error") || anyMatch(localOverflow, text)) {
 		return Overflow
 	}
 	if status == 413 || anyMatch(payloadPatterns, text) {
@@ -357,33 +394,83 @@ var (
 	bearerRe     = regexp.MustCompile(`(?i)bearer\s+\S+`)
 )
 
-// redact removes the API key and any Authorization header or bearer token
-// from s.
+// redact removes the API key (as is and escaped for a URL) and any
+// Authorization header or bearer token from s. A key shorter than 8
+// characters is not looked for in text: it would hit ordinary words.
 func redact(s, key string) string {
-	if key != "" {
-		s = strings.ReplaceAll(s, key, "***")
+	if len(key) >= 8 {
+		for _, k := range []string{key, url.QueryEscape(key), url.PathEscape(key)} {
+			s = strings.ReplaceAll(s, k, "***")
+		}
 	}
 	s = authHeaderRe.ReplaceAllString(s, "***")
 	return bearerRe.ReplaceAllString(s, "***")
 }
 
-// newHTTPError is the Error for a non-200 answer.
-func newHTTPError(status int, h http.Header, body []byte, key string, now time.Time) error {
-	msg := redact(OneLine(status, body), key)
-	text := msg + "\n" + redact(string(body), key)
-	return &Error{
-		Status:     status,
-		Msg:        msg,
-		RetryAfter: ParseRetryAfter(h, now),
-		Class:      classifyFailure(status, codesOf(body, msg), msg, text),
+// bareOf are the message and the body as the server wrote them, for the
+// patterns that must match from their start.
+func bareOf(body []byte) []string {
+	out := []string{strings.TrimSpace(string(body))}
+	var v struct {
+		Message string `json:"message"`
+		Error   any    `json:"error"`
 	}
+	if json.Unmarshal(body, &v) == nil {
+		switch e := v.Error.(type) {
+		case string:
+			out = append(out, e)
+		case map[string]any:
+			if m, ok := e["message"].(string); ok {
+				out = append(out, m)
+			}
+		}
+		if v.Message != "" {
+			out = append(out, v.Message)
+		}
+	}
+	return out
+}
+
+// newHTTPError is the Error for a non-200 answer. It is classified on what
+// the server said; only what is stored and shown is redacted.
+func newHTTPError(status int, h http.Header, body []byte, key string, now time.Time) error {
+	raw := OneLine(status, body)
+	msg := OneLine(status, []byte(redact(string(body), key)))
+	class := classifyFailure(status, codesOf(body, raw), raw, raw+"\n"+string(body), bareOf(body))
+	if (status == 400 || status == 413) && len(strings.TrimSpace(string(body))) == 0 {
+		class = Overflow // opencode: a bare "400 (no body)" is an overflow
+	}
+	return &Error{Status: status, Msg: redact(msg, key), RetryAfter: ParseRetryAfter(h, now), Class: class}
+}
+
+// emptyValue is a stream chunk's "error" that says nothing: null, false,
+// "", {} or [].
+func emptyValue(raw json.RawMessage) bool {
+	var v any
+	if len(raw) == 0 || json.Unmarshal(raw, &v) != nil {
+		return len(raw) == 0
+	}
+	switch x := v.(type) {
+	case nil:
+		return true
+	case bool:
+		return !x
+	case string:
+		return strings.TrimSpace(x) == ""
+	case map[string]any:
+		return len(x) == 0
+	case []any:
+		return len(x) == 0
+	}
+	return false
 }
 
 // chunkError is the Error of a stream chunk that carries an "error" (an
-// object or a string); nil when it has none.
+// object or a string); nil when it has none. A numeric code from 400 to 599
+// is the status, as OpenRouter sends it.
 func chunkError(c chunk, key string) error {
 	raw := c.Error
-	if len(raw) == 0 || string(raw) == "null" {
+	if emptyValue(raw) {
 		return nil
 	}
 	var msg string
@@ -405,7 +492,7 @@ func chunkError(c chunk, key string) error {
 			msg = string(raw)
 		}
 	}
-	msg = strings.Join(strings.Fields(redact(msg, key)), " ")
+	msg = strings.Join(strings.Fields(msg), " ")
 	if r := []rune(msg); len(r) > 200 {
 		msg = string(r[:200])
 	}
@@ -413,11 +500,12 @@ func chunkError(c chunk, key string) error {
 		msg = "stream error"
 	}
 	codes = append(codes, codesOf(nil, msg)...)
-	return &Error{Status: status, Msg: msg, Class: classifyFailure(status, codes, msg, msg+"\n"+redact(string(raw), key))}
+	class := classifyFailure(status, codes, msg, msg+"\n"+string(raw), []string{msg})
+	return &Error{Status: status, Msg: redact(msg, key), Class: class}
 }
 
 // numericStatus is a stream error's code when it is a number (or a numeric
-// string) from 400 to 599: OpenRouter sends the HTTP status there. 0 else.
+// string) from 400 to 599. 0 else.
 func numericStatus(raw json.RawMessage) int {
 	var n int
 	if json.Unmarshal(raw, &n) != nil {
@@ -537,6 +625,9 @@ func (b *Backoff) Next(err error, now time.Time, jitter func() float64) (time.Du
 			b.timeouts++
 		}
 		b.attempt, b.limit = b.retries, maxRetries
+		if class == Timeout {
+			b.attempt, b.limit = b.timeouts, maxTimeouts
+		}
 		return d, true
 	case Unreachable:
 		if b.unreach == 0 {

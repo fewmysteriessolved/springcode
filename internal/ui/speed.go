@@ -69,7 +69,7 @@ func (s *speed) end(now time.Time, e agent.UsageEvent) string {
 	if visible.IsZero() {
 		visible = now // only reasoning, or tool args not seen streaming
 	}
-	r := panel.Speed{Has: true, Think: visible.Sub(s.start), Estimated: e.Estimated}
+	r := panel.Speed{Has: true, Think: max(visible.Sub(s.start), 0), Estimated: e.Estimated}
 	if gen := now.Sub(first); e.CompletionTokens > 0 && gen >= minGen {
 		r.TokPerSec = float64(e.CompletionTokens) / gen.Seconds()
 		s.live = int(r.TokPerSec)
