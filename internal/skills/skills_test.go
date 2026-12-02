@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
@@ -49,7 +51,7 @@ func TestDiscoverOrderAndOverride(t *testing.T) {
 	mk(t, proj, ".springcode/skills/a", sk("a", "from springcode project"))
 	mk(t, extra, "x", sk("b", "from extra"))
 	list, errs := Discover(DiscoverOptions{OpencodeGlobal: oc, SpringGlobal: filepath.Join(sp, "springcode.jsonc"),
-		ProjectDir: proj, ExtraPaths: []string{extra}})
+		ProjectDirs: []string{proj}, ExtraPaths: []string{extra}})
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}
@@ -74,7 +76,7 @@ func TestSkillsSource(t *testing.T) {
 	mk(t, sp, "skills/s", sk("s", "springcode global"))
 	mk(t, proj, ".springcode/skills/sp", sk("sp", "springcode project"))
 	names := func(src string) string {
-		l, _ := Discover(DiscoverOptions{OpencodeGlobal: oc, SpringGlobal: sp, ProjectDir: proj, Source: src})
+		l, _ := Discover(DiscoverOptions{OpencodeGlobal: oc, SpringGlobal: sp, ProjectDirs: []string{proj}, Source: src})
 		var n []string
 		for _, s := range l {
 			n = append(n, s.Name)
@@ -94,7 +96,7 @@ func TestClaudeFoldersNeverRead(t *testing.T) {
 	t.Setenv("HOME", home)
 	mk(t, home, ".claude/skills/h", sk("h", "home claude"))
 	mk(t, proj, ".claude/skills/p", sk("p", "project claude"))
-	if l, _ := Discover(DiscoverOptions{ProjectDir: proj}); len(l) != 0 {
+	if l, _ := Discover(DiscoverOptions{ProjectDirs: []string{proj}}); len(l) != 0 {
 		t.Fatalf("read .claude skills: %+v", l)
 	}
 }
@@ -148,8 +150,14 @@ func TestSkillToolRun(t *testing.T) {
 	if !strings.Contains(res.Output, "files") || !strings.Contains(res.Output, "ref.md\nscripts/run.sh") || strings.Contains(res.Output, "SKILL.md") {
 		t.Errorf("output = %q", res.Output)
 	}
-	if act, res2 := tl.Permission(json.RawMessage(`{"name":"a"}`)); act != "skill" || res2 != "a" {
-		t.Errorf("permission = %s %s", act, res2)
+	for args, want := range map[string]string{`{"name":"a"}`: "a", `{}`: "*"} {
+		reqs, err := tl.Requests(tool.Context{}, json.RawMessage(args))
+		if err != nil || !reflect.DeepEqual(reqs, []permission.Request{{Action: "skill", Resources: []string{want}}}) {
+			t.Errorf("requests of %s = %+v, %v", args, reqs, err)
+		}
+	}
+	if _, err := tl.Requests(tool.Context{}, json.RawMessage(`{"name":1}`)); err == nil {
+		t.Error("bad arguments made requests")
 	}
 }
 
@@ -175,7 +183,7 @@ func TestSkillDescriptionListsSkills(t *testing.T) {
 func TestSkillCountedUnderSkills(t *testing.T) {
 	tl := NewTool([]Skill{{Name: "a", Description: "A"}})
 	reg := tool.NewRegistry(append(tool.Builtins(), tl)...)
-	b := tokens.Measure("sys", reg.Defs(), reg.Source, nil, 0)
+	b := tokens.Measure("sys", "", reg.Defs(), reg.Source, nil, 0)
 	if b.ToolsBy["skills"] == 0 || b.ToolsBy["builtin"] == 0 {
 		t.Fatalf("ToolsBy = %v", b.ToolsBy)
 	}
@@ -233,5 +241,52 @@ func TestSkillTooLargeAndBadNames(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("errs = %v", errs)
+	}
+}
+
+// Skills of every folder upwards count, the nearest winning within a class.
+func TestParentSkills(t *testing.T) {
+	far, oc := t.TempDir(), t.TempDir()
+	near := filepath.Join(far, "a", "b")
+	mk(t, oc, "skills/x", sk("x", "global"))
+	mk(t, far, ".opencode/skills/x", sk("x", "far opencode"))
+	mk(t, near, ".opencode/skills/x", sk("x", "near opencode"))
+	mk(t, far, ".opencode/skills/up", sk("up", "far"))
+	mk(t, far, ".springcode/skills/y", sk("y", "far springcode"))
+	mk(t, near, ".springcode/skills/y", sk("y", "near springcode"))
+	mk(t, near, ".opencode/skills/z", sk("z", "near opencode"))
+	mk(t, far, ".springcode/skills/z", sk("z", "far springcode"))
+	mk(t, far, ".claude/skills/c", sk("c", "never"))
+	list, errs := Discover(DiscoverOptions{OpencodeGlobal: oc, ProjectDirs: []string{far, filepath.Dir(near), near}})
+	if len(errs) != 0 || len(list) != 4 {
+		t.Fatalf("%+v %v", list, errs)
+	}
+	for name, want := range map[string]string{"x": "near opencode", "up": "far", "y": "near springcode", "z": "far springcode"} {
+		if s, _ := find(list, name); s.Description != want {
+			t.Errorf("%s = %+v, want %s", name, s, want)
+		}
+	}
+}
+
+// Fences with trailing blanks and a colon in a description work as in agents.
+func TestSkillFrontMatterTolerance(t *testing.T) {
+	oc := t.TempDir()
+	mk(t, oc, "skills/fence", "--- \nname: fence\ndescription: d\n---\t\nbody")
+	mk(t, oc, "skills/colon", "---\nname: colon\ndescription: Use when: building\n---\nbody")
+	list, errs := Discover(DiscoverOptions{OpencodeGlobal: oc})
+	if len(list) != 2 || len(errs) != 0 {
+		t.Fatalf("%+v %v", list, errs)
+	}
+	for _, s := range list {
+		if s.Name == "colon" && s.Description != "Use when: building" {
+			t.Errorf("description %q", s.Description)
+		}
+	}
+}
+
+func TestParseAfterBlankLines(t *testing.T) {
+	s, body, err := parse("\n\n---\nname: a\ndescription: d\n---\nbody")
+	if err != nil || s.Name != "a" || body != "body" {
+		t.Errorf("%+v %q %v", s, body, err)
 	}
 }

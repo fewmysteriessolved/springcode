@@ -80,8 +80,11 @@ type subAgent struct {
 	model          string // provider/model ref, for the sidebar
 	state          string
 	err            error
-	fromModel      bool // launched by the main model (not with @)
+	fromModel      bool   // launched by the main model (not with @)
+	step           int    // the undo step of the session it belongs to; 0 none
+	callID         string // the parent's subagent tool call that launched it
 	calls, tokens  int
+	compacting     bool // writing a summary of its conversation
 	started, ended time.Time
 	chat           chat
 }
@@ -95,7 +98,17 @@ func (s *subAgent) working() bool {
 	return s.state == agent.StateRunning || s.state == agent.StateWaiting
 }
 
-func (s *subAgent) stateText() string {
+const stateCompacting = "compacting…"
+
+// stateText is the state, or the countdown while a failed request waits to
+// be sent again.
+func (s *subAgent) stateText(now time.Time) string {
+	if s.working() && s.chat.retry != nil {
+		return s.chat.retry.text(now)
+	}
+	if s.compacting && !s.finished() {
+		return stateCompacting
+	}
 	if s.state == agent.StateFailed && s.err != nil {
 		return "failed: " + oneLine(s.err.Error())
 	}
@@ -142,7 +155,7 @@ func (s *subAgent) rowParts(now time.Time) []string {
 // open, the sub-agent's transcript follows, indented by 4.
 func (c *chat) renderAgent(it *item, width int) string {
 	s := it.sub
-	state := s.stateText()
+	state := s.stateText(c.clock())
 	switch {
 	case s.state == agent.StateFailed:
 		state = styleErr.Render(state)
@@ -202,6 +215,9 @@ func (a *app) sub(id, name string) *subAgent {
 	}
 	s := &subAgent{id: id, name: name, model: model, state: agent.StateQueued, fromModel: true}
 	s.chat.now = a.chat.now
+	if ag := a.deps.Agent; ag != nil && ag.Session != nil {
+		s.step = ag.Session.Step()
+	}
 	it := &item{kind: itemAgent, sub: s}
 	if a.subs == nil {
 		a.subs = map[string]*item{}
@@ -227,6 +243,7 @@ func (a *app) onSub(e agent.SubEvent) (tea.Model, tea.Cmd) {
 	switch ev := e.Ev.(type) {
 	case agent.SubStateEvent:
 		s.state, s.err = ev.State, ev.Err
+		s.chat.clearRetry()
 		switch {
 		case s.finished():
 			s.ended = a.now()
@@ -245,7 +262,7 @@ func (a *app) onSub(e agent.SubEvent) (tea.Model, tea.Cmd) {
 		case !ev.FromModel, a.stopped:
 			// @ launches never start a turn, and after the user stopped
 			// work the result waits for the next message.
-		case a.running, a.queued, !a.trackerReady:
+		case a.running, a.queued, !a.trackerReady, a.restoring:
 			a.autoPending = true // the turn's end (or the snapshot) starts it
 		default:
 			cmds = append(cmds, a.startTurn(""))
@@ -257,12 +274,16 @@ func (a *app) onSub(e agent.SubEvent) (tea.Model, tea.Cmd) {
 		}
 		a.queuePerm(&permDialog{ev: ev, sub: e.ID, agent: e.Agent})
 	case agent.ReasoningEvent, agent.ToolArgsEvent:
-		return a, tea.Batch(cmds...) // nothing shown
+		s.chat.clearRetry()          // the next attempt is streaming
+		return a, tea.Batch(cmds...) // nothing else shown
 	case agent.ToolStartEvent:
 		s.calls++
 		s.chat.Apply(ev)
 	case agent.UsageEvent:
 		s.tokens = ev.Breakdown.Total + ev.CompletionTokens
+		s.chat.Apply(ev)
+	case agent.CompactEvent:
+		s.compacting = ev.Running
 		s.chat.Apply(ev)
 	default:
 		s.chat.Apply(ev)
@@ -310,6 +331,7 @@ func (a *app) mergeSubagentCall(e agent.ToolEndEvent) {
 	}
 	s := a.sub(id, name)
 	s.fromModel = true
+	s.callID = e.ID
 	if args.Description != "" {
 		s.desc = args.Description
 	}
@@ -437,7 +459,18 @@ func (a *app) launchAt(text string) {
 		a.note("@" + name + " needs a task")
 		return
 	}
-	id, err := a.deps.Runner.Start(context.Background(), name, describe(rest), rest, "", false)
+	var begin func() (int, error)
+	if ag := a.deps.Agent; ag != nil && ag.Session != nil {
+		// The launch is its own undo step; a new message makes undos final.
+		// It begins only once the launch is certain to start.
+		begin = func() (int, error) {
+			if err := ag.Session.Commit(); err != nil {
+				return 0, err
+			}
+			return ag.Session.BeginStep(rest, "@"+name)
+		}
+	}
+	id, err := a.deps.Runner.StartWith(context.Background(), name, describe(rest), rest, "", false, begin)
 	if err != nil {
 		a.note("✗ " + oneLine(err.Error()))
 		return
@@ -486,17 +519,19 @@ func (a *app) subsBusy() bool {
 
 // leaveSession ends the sub-agents' part in the current session before
 // another replaces it: results not yet sent are added to its history, so
-// the file stays complete, and the rows are forgotten.
+// the file stays complete, and the rows are forgotten. So are the session's
+// "always" answers.
 func (a *app) leaveSession() {
 	if r, ag := a.deps.Runner, a.deps.Agent; r != nil && ag != nil && ag.Session != nil {
-		for _, m := range r.TakeResults() {
-			if err := ag.Session.Append(m); err != nil {
+		for _, rep := range r.TakeReports() {
+			if err := ag.Session.AppendStep(rep.Message, rep.Step); err != nil {
 				a.note("✗ " + oneLine(err.Error()))
 				break
 			}
 		}
 	}
 	a.subs, a.subOrder, a.subCalls, a.autoPending = nil, nil, nil, false
+	a.clearGrants()
 }
 
 // subsWorking reports whether a sub-agent is queued, waiting or running.
@@ -513,7 +548,7 @@ func (a *app) subsWorking() bool {
 func (a *app) panelAgents() []panel.SubAgent {
 	out := make([]panel.SubAgent, 0, len(a.subOrder))
 	for _, s := range a.subOrder {
-		out = append(out, panel.SubAgent{Name: s.name, Model: s.model, State: s.stateText(), Tokens: s.tokens})
+		out = append(out, panel.SubAgent{Name: s.name, Model: s.model, State: s.stateText(a.now()), Tokens: s.tokens})
 	}
 	return out
 }
@@ -521,14 +556,12 @@ func (a *app) panelAgents() []panel.SubAgent {
 // ---- primary agents (Tab) ----
 
 // modes is the Tab cycle: BUILD, PLAN, then each primary agent that is not
-// hidden. Agents named build or plan (opencode's built-ins, often
-// configured) are left out: the built-in modes already have those pills.
+// hidden. BUILD and PLAN agents (opencode's built-ins, often configured) are
+// never primary agents here: the two modes already have their pills, and
+// the settings of such an agent apply to them.
 func (a *app) modes() []string {
 	out := []string{modeBuild, modePlan}
 	for _, d := range a.deps.Agents {
-		if n := strings.ToLower(d.Name); n == "build" || n == "plan" {
-			continue
-		}
 		if d.IsPrimary() && !d.Hidden {
 			out = append(out, d.Name)
 		}
@@ -544,30 +577,120 @@ func (a *app) primary(mode string) (agents.Def, bool) {
 	return d, ok && d.IsPrimary()
 }
 
-// baseAgent is the main agent's own setup, kept while a primary agent runs
-// the main chat and restored when Tab leaves it.
-type baseAgent struct {
-	tools  *tool.Registry
-	extra  func() []tool.Tool
-	rules  permission.Rules
-	prompt string
-	prov   provider.Provider
-	model  string
-	ref    string
-	window int
+// modeDef is the agent whose settings apply while the main chat is in mode:
+// a primary agent, or the `plan` agent for PLAN. BUILD's own are applied at
+// startup, so it has none to enter.
+func (a *app) modeDef(mode string) (agents.Def, bool) {
+	if mode == modePlan {
+		if d, ok := a.agentDef("plan"); ok {
+			return d, true
+		}
+		// Without settings of its own, PLAN is the plain config, not what
+		// `build` made of BUILD. With no `build` either, it is BUILD itself.
+		if a.buildDef() != nil {
+			return agents.Def{Name: "plan", Mode: agents.ModePrimary}, true
+		}
+		return agents.Def{}, false
+	}
+	return a.primary(mode)
 }
 
-// enterAgent applies primary agent d to the main agent: its prompt, tools,
-// permissions and model.
+// baseAgent is a setup of the main agent.
+type baseAgent struct {
+	tools       *tool.Registry
+	extra       func() []tool.Tool
+	rules       permission.Rules
+	prompt      string
+	steps       int
+	temperature *float64
+	prov        provider.Provider
+	model       string
+	ref         string
+	window      int
+	winFn       func() int
+}
+
+// capture is the main agent's setup now.
+func (a *app) capture() baseAgent {
+	ag := a.deps.Agent
+	return baseAgent{tools: ag.Tools, extra: ag.Extra, rules: ag.Rules, prompt: ag.Prompt, steps: ag.Steps,
+		temperature: ag.Temperature, prov: ag.Provider, model: ag.Model, ref: a.modelRef, window: a.deps.Window, winFn: ag.Window}
+}
+
+// ApplyDef puts the settings of agent d on the main agent: its prompt, its
+// rules (after the agent's own), its steps and temperature, and the tools it
+// leaves on. main applies the `build` agent to BUILD at startup; the UI
+// applies the others when their mode is entered.
+func ApplyDef(ag *agent.Agent, d agents.Def) {
+	ag.Prompt, ag.Steps, ag.Temperature = d.Prompt, d.Steps, d.Temperature
+	ag.Rules = ag.Rules.With(d.Rules)
+	ag.Tools, ag.Extra = filterSetup(ag.Tools, ag.Extra, d.Tools)
+}
+
+// filterSetup is a registry and its MCP tools with only the tools that on
+// leaves on.
+func filterSetup(tools *tool.Registry, extra func() []tool.Tool, on map[string]bool) (*tool.Registry, func() []tool.Tool) {
+	if tools != nil {
+		tools = tool.NewRegistry(agent.FilterTools(tools.List(), on)...)
+	}
+	if extra != nil {
+		all := extra
+		extra = func() []tool.Tool { return agent.FilterTools(all(), on) }
+	}
+	return tools, extra
+}
+
+// plainSetup is the main agent's setup before any agent's settings: what
+// the config alone gives, and what sub-agents start from. While BUILD has no
+// settings and nothing is entered, it is the main agent itself.
+func (a *app) plainSetup() *baseAgent {
+	if !a.pinned && !a.entered {
+		a.plain = a.capture()
+	}
+	return &a.plain
+}
+
+// buildDef is the agent that sets up BUILD, if there is one.
+func (a *app) buildDef() *agents.Def {
+	if d, ok := a.agentDef("build"); ok {
+		return &d
+	}
+	return nil
+}
+
+// curDef is the agent whose settings the main agent has now: the one
+// entered, else BUILD's (which PLAN without its own keeps).
+func (a *app) curDef() *agents.Def {
+	if a.entered {
+		return a.entry
+	}
+	return a.buildDef()
+}
+
+// toolsOf is the plain tools with those d leaves on; d may be nil.
+func (a *app) toolsOf(d *agents.Def) (*tool.Registry, func() []tool.Tool) {
+	p := a.plainSetup()
+	if d == nil {
+		return p.tools, p.extra
+	}
+	return filterSetup(p.tools, p.extra, d.Tools)
+}
+
+// enterAgent applies d, a primary agent or PLAN's, to the main agent over
+// the plain setup, keeping the setup it had to restore later.
 func (a *app) enterAgent(d agents.Def) tea.Cmd {
 	ag := a.deps.Agent
-	a.base = baseAgent{tools: ag.Tools, extra: ag.Extra, rules: ag.Rules, prompt: ag.Prompt,
-		prov: ag.Provider, model: ag.Model, ref: a.modelRef, window: a.deps.Window}
+	p := *a.plainSetup()
+	a.saved = a.capture()
+	a.entered, a.entry = true, &d
+	ag.Tools, ag.Extra, ag.Rules = p.tools, p.extra, p.rules
+	ApplyDef(ag, d)
 	a.syncRunnerBase()
-	ag.Prompt = d.Prompt
-	ag.Rules = ag.Rules.With(d.Permission)
-	a.filterAgentTools(d)
 	if d.Model == "" || a.deps.Config == nil {
+		return nil
+	}
+	if _, _, err := a.deps.Config.Resolve(d.Model); err != nil {
+		a.note("✗ " + d.ModelError(err).Error())
 		return nil
 	}
 	cmd := a.switchModel(d.Model)
@@ -577,50 +700,61 @@ func (a *app) enterAgent(d agents.Def) tea.Cmd {
 	return cmd
 }
 
-// filterAgentTools gives the main agent the base tools that d leaves on.
-func (a *app) filterAgentTools(d agents.Def) {
-	ag := a.deps.Agent
-	if a.base.tools != nil {
-		ag.Tools = tool.NewRegistry(agent.FilterTools(a.base.tools.List(), d.Tools)...)
-	}
-	if extra := a.base.extra; extra != nil {
-		ag.Extra = func() []tool.Tool { return agent.FilterTools(extra(), d.Tools) }
-	}
-}
-
-// leaveAgent restores the main agent's own setup. A model the user picked
-// meanwhile stays.
+// leaveAgent restores the setup the main agent had when the agent was
+// entered. A model the user picked meanwhile stays.
 func (a *app) leaveAgent() {
 	ag := a.deps.Agent
-	ag.Tools, ag.Extra, ag.Rules, ag.Prompt = a.base.tools, a.base.extra, a.base.rules, a.base.prompt
+	b := a.saved
+	ag.Tools, ag.Extra, ag.Rules, ag.Prompt = b.tools, b.extra, b.rules, b.prompt
+	ag.Steps, ag.Temperature = b.steps, b.temperature
 	if a.agentRef != "" && a.modelRef == a.agentRef {
-		ag.Provider, ag.Model = a.base.prov, a.base.model
-		a.modelRef, a.deps.Window = a.base.ref, a.base.window
+		ag.Provider, ag.Model = b.prov, b.model
+		a.modelRef, a.deps.Window = b.ref, b.window
+		ag.Window = b.winFn
 	}
 	a.agentRef = ""
-	a.base = baseAgent{}
-	if r := a.deps.Runner; r != nil {
-		r.SetBase(nil)
-	}
+	a.saved, a.entered, a.entry = baseAgent{}, false, nil
+	a.syncRunnerBase()
 }
 
-// syncRunnerBase hands the base setup to the Runner while a primary agent
-// runs the main chat: sub-agents start from BUILD's tools and rules, never
-// from the primary agent's.
+// syncRunnerBase hands the plain setup to the Runner: sub-agents start from
+// it, never from the setup of the agent that runs the main chat. Without
+// settings of any agent the Runner follows the main agent itself.
 func (a *app) syncRunnerBase() {
-	if r := a.deps.Runner; r != nil {
-		r.SetBase(&agent.Base{Tools: a.base.tools, Extra: a.base.extra, Rules: a.base.rules})
+	r := a.deps.Runner
+	if r == nil {
+		return
 	}
+	if !a.pinned && !a.entered {
+		r.SetBase(nil)
+		return
+	}
+	p := a.plain
+	r.SetBase(&agent.Base{Tools: p.tools, Extra: p.extra, Rules: p.rules})
 }
 
-// setRule changes a permission rule for the main agent and, while a primary
-// agent runs, for its rules too.
-func (a *app) setRule(key, decision string) {
+// clearGrants ends the "always" grants of the main agent and of the setups it
+// can return to.
+func (a *app) clearGrants() {
 	if a.deps.Agent == nil {
 		return
 	}
-	if _, ok := a.primary(a.applied); ok {
-		a.base.rules.Set(key, decision)
+	a.plainSetup().rules.ClearGrants()
+	if a.entered {
+		a.saved.rules.ClearGrants()
 	}
-	a.deps.Agent.Rules.Set(key, decision)
+	a.deps.Agent.Rules.ClearGrants()
+}
+
+// setRule changes an action's switch for the main agent and for the rules
+// of every setup it can return to or sub-agents start from.
+func (a *app) setRule(action, decision string) {
+	if a.deps.Agent == nil {
+		return
+	}
+	a.plainSetup().rules.SetSwitch(action, decision)
+	if a.entered {
+		a.saved.rules.SetSwitch(action, decision)
+	}
+	a.deps.Agent.Rules.SetSwitch(action, decision)
 }

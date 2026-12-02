@@ -12,6 +12,9 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/fewmysteriessolved/springcode/internal/frontmatter"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
 // Skill is one discovered skill. Dir is its folder; Source says which root
@@ -22,11 +25,12 @@ type Skill struct {
 
 // DiscoverOptions selects what Discover reads. OpencodeGlobal and
 // SpringGlobal are the global config directories (a path to a config file
-// inside one is accepted too). Source is the resolved config source; empty
-// means both. Claude turns the .claude folders on. Home is where
-// ~/.claude/skills lives; empty skips it. Disabled lists skill names to drop.
+// inside one is accepted too). Disabled lists skill names to drop.
 type DiscoverOptions struct {
-	OpencodeGlobal, SpringGlobal, ProjectDir string
+	OpencodeGlobal, SpringGlobal string
+	// ProjectDirs are the folders whose .opencode and .springcode count,
+	// farthest first.
+	ProjectDirs []string
 	// Source is skills.source: "both" (or ""), "opencode" or "springcode".
 	Source     string
 	ExtraPaths []string
@@ -35,7 +39,8 @@ type DiscoverOptions struct {
 
 // Discover reads skills in precedence order, later winning by name:
 // opencode global, opencode project (.opencode/skills), springcode global,
-// springcode project (.springcode/skills), then the extra paths. Source
+// springcode project (.springcode/skills), then the extra paths; of the
+// project's folders the nearest wins. Source
 // picks the opencode folders, the springcode folders or both; other tools'
 // folders (such as .claude) are never read. The result is sorted by name. A
 // bad skill gives one error and never stops the rest.
@@ -53,16 +58,16 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 		if opts.OpencodeGlobal != "" {
 			add(filepath.Join(configDir(opts.OpencodeGlobal), "skills"), "opencode")
 		}
-		if opts.ProjectDir != "" {
-			add(filepath.Join(opts.ProjectDir, ".opencode", "skills"), "opencode-project")
+		for _, dir := range opts.ProjectDirs {
+			add(filepath.Join(dir, ".opencode", "skills"), "opencode-project")
 		}
 	}
 	if useSpring {
 		if opts.SpringGlobal != "" {
 			add(filepath.Join(configDir(opts.SpringGlobal), "skills"), "springcode")
 		}
-		if opts.ProjectDir != "" {
-			add(filepath.Join(opts.ProjectDir, ".springcode", "skills"), "springcode-project")
+		for _, dir := range opts.ProjectDirs {
+			add(filepath.Join(dir, ".springcode", "skills"), "springcode-project")
 		}
 	}
 	for _, p := range opts.ExtraPaths {
@@ -74,7 +79,7 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 	for _, r := range roots {
 		if _, err := os.ReadDir(r.dir); err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("skipped skills %s: %v", r.dir, err))
+				errs = append(errs, fmt.Errorf("skipped skills %s: %v", permission.Clean(r.dir), permission.Clean(err.Error())))
 			}
 			continue
 		}
@@ -86,12 +91,12 @@ func Discover(opts DiscoverOptions) ([]Skill, []error) {
 				if errors.Is(err, fs.ErrNotExist) {
 					return false
 				}
-				errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
+				errs = append(errs, fmt.Errorf("skipped skill %s: %v", permission.Clean(file), permission.Clean(err.Error())))
 				return true // a broken skill folder is still a skill folder
 			}
 			s, _, err := parse(string(b))
 			if err != nil {
-				errs = append(errs, fmt.Errorf("skipped skill %s: %v", file, err))
+				errs = append(errs, fmt.Errorf("skipped skill %s: %v", permission.Clean(file), permission.Clean(err.Error())))
 				return true
 			}
 			s.Dir, s.Source = dir, r.source
@@ -179,13 +184,20 @@ func configDir(p string) string {
 // parse reads a SKILL.md: front matter name and description (both
 // required) and the markdown body.
 func parse(text string) (Skill, string, error) {
-	front, body := splitFrontMatter(text)
+	fm := frontmatter.Split(text)
+	front, body := fm.Front, fm.Body
+	if fm.Unclosed {
+		front, body = "", text
+	}
 	var meta struct {
 		Name        string `yaml:"name"`
 		Description string `yaml:"description"`
 	}
 	if err := yaml.Unmarshal([]byte(front), &meta); err != nil {
-		return Skill{}, "", err
+		meta.Name, meta.Description = "", ""
+		if err2 := yaml.Unmarshal([]byte(frontmatter.Sanitize(front)), &meta); err2 != nil {
+			return Skill{}, "", err
+		}
 	}
 	s := Skill{Name: strings.TrimSpace(meta.Name), Description: strings.TrimSpace(meta.Description)}
 	switch {
@@ -197,19 +209,4 @@ func parse(text string) (Skill, string, error) {
 		return s, "", fmt.Errorf("invalid name %q", s.Name)
 	}
 	return s, strings.TrimSpace(body), nil
-}
-
-func splitFrontMatter(s string) (front, body string) {
-	s = strings.ReplaceAll(strings.TrimPrefix(s, "\ufeff"), "\r\n", "\n")
-	rest, ok := strings.CutPrefix(s, "---\n")
-	if !ok {
-		return "", s
-	}
-	if front, body, ok := strings.Cut(rest, "\n---\n"); ok {
-		return front, body
-	}
-	if front, ok := strings.CutSuffix(rest, "\n---"); ok {
-		return front, ""
-	}
-	return "", s
 }

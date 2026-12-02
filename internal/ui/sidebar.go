@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"os/exec"
+	"sort"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -59,6 +60,11 @@ func (a *app) refreshFiles() tea.Cmd {
 	a.filesBusy = true
 	return func() tea.Msg {
 		stats, err := t.Stats()
+		// Paths are shown from the working directory: ../b/x for a sibling.
+		for i := range stats {
+			stats[i].Path = t.DisplayPath(stats[i].Path)
+		}
+		sort.Slice(stats, func(i, j int) bool { return stats[i].Path < stats[j].Path })
 		return filesMsg{stats: stats, err: err}
 	}
 }
@@ -72,15 +78,17 @@ func (a *app) statusbarVisible() bool { return !a.statusbarOff }
 // state builds the snapshot handed to sections and status items.
 func (a *app) state() panel.State {
 	s := panel.State{
-		Window:       a.deps.Window,
-		Breakdown:    a.usage,
-		Files:        a.files,
-		FilesErr:     a.filesErr,
-		FilesPending: !a.trackerReady,
-		Mode:         strings.ToUpper(a.mode),
-		Agents:       a.panelAgents(),
-		Busy:         a.running,
-		Speed:        a.speed.panel(),
+		Window:        a.deps.Window,
+		Breakdown:     a.usage,
+		Files:         a.files,
+		FilesErr:      a.filesErr,
+		FilesPending:  !a.trackerReady,
+		Mode:          strings.ToUpper(a.mode),
+		Manual:        a.manual(),
+		Agents:        a.panelAgents(),
+		Busy:          a.running,
+		Speed:         a.speed.panel(),
+		OtherRequests: a.otherReq,
 	}
 	s.ProviderName, s.ModelName = a.modelNames()
 	s.SessionTitle = a.sessionTitle

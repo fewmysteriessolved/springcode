@@ -17,16 +17,17 @@ func Estimate(s string) int { return (len(s) + 3) / 4 }
 
 // Breakdown splits a prompt's token estimate by part.
 type Breakdown struct {
-	System, Tools, Chat, Total int
-	ToolsBy                    map[string]int // by tool source: "builtin" or MCP server name
+	System, Instructions, Tools, Chat, Total int
+	ToolsBy                                  map[string]int // by tool source: "builtin" or MCP server name
 }
 
-// Measure estimates what is serialized on the wire: the system prompt, each
+// Measure estimates what is serialized on the wire: the system prompt, the
+// instruction files (counted apart: system has none of them), each
 // tool as an OpenAI function definition, and each message's content plus
 // tool-call fields. When serverPrompt > 0 the parts are scaled to sum to it,
 // with rounding error assigned to Chat.
-func Measure(system string, tools []provider.ToolDef, toolSource func(name string) string, chat []provider.Message, serverPrompt int) Breakdown {
-	b := Breakdown{System: Estimate(system), ToolsBy: map[string]int{}}
+func Measure(system, instructions string, tools []provider.ToolDef, toolSource func(name string) string, chat []provider.Message, serverPrompt int) Breakdown {
+	b := Breakdown{System: Estimate(system), Instructions: Estimate(instructions), ToolsBy: map[string]int{}}
 	for _, t := range tools {
 		n := Estimate(toolJSON(t))
 		b.Tools += n
@@ -42,7 +43,7 @@ func Measure(system string, tools []provider.ToolDef, toolSource func(name strin
 			b.Chat += Estimate(c.ID) + Estimate(c.Name) + Estimate(c.Args)
 		}
 	}
-	b.Total = b.System + b.Tools + b.Chat
+	b.Total = b.System + b.Instructions + b.Tools + b.Chat
 	if serverPrompt > 0 {
 		scale(&b, serverPrompt)
 	}
@@ -50,19 +51,32 @@ func Measure(system string, tools []provider.ToolDef, toolSource func(name strin
 }
 
 func scale(b *Breakdown, server int) {
-	sum := b.System + b.Tools + b.Chat
+	sum := b.System + b.Instructions + b.Tools + b.Chat
 	if sum == 0 {
 		b.Chat, b.Total = server, server
 		return
 	}
 	f := float64(server) / float64(sum)
 	round := func(n int) int { return int(float64(n)*f + 0.5) }
-	b.System = round(b.System)
-	b.Tools = round(b.Tools)
-	for k, v := range b.ToolsBy {
-		b.ToolsBy[k] = round(v)
+	parts := []*int{&b.System, &b.Instructions, &b.Tools}
+	for _, p := range parts {
+		*p = round(*p)
 	}
-	b.Chat = server - b.System - b.Tools
+	// Rounding up may leave the parts above the server's count: the largest
+	// give way, so that none is negative and the chat gets the rest.
+	for over := b.System + b.Instructions + b.Tools - server; over > 0; over-- {
+		big := parts[0]
+		for _, p := range parts[1:] {
+			if *p > *big {
+				big = p
+			}
+		}
+		*big--
+	}
+	for k, v := range b.ToolsBy {
+		b.ToolsBy[k] = min(round(v), b.Tools)
+	}
+	b.Chat = server - b.System - b.Instructions - b.Tools
 	b.Total = server
 }
 

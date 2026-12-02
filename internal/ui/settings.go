@@ -3,7 +3,9 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -63,7 +65,7 @@ type mcpView struct {
 const mcpEmpty = `no MCP servers configured — add them under "mcp" in springcode.jsonc`
 
 func (a *app) openMCP() {
-	a.cfgv, a.dlg, a.menu, a.skv = nil, nil, nil, nil
+	a.cfgv, a.dlg, a.menu, a.skv, a.pmv = nil, nil, nil, nil, nil
 	a.mcpv = &mcpView{}
 }
 
@@ -239,6 +241,11 @@ func (a *app) submitAuth() {
 	if !strings.Contains(val, " ") {
 		header = "Bearer " + val
 	}
+	value, err := config.Expand(a.deps.SpringPath, header)
+	if err != nil {
+		v.msg = err.Error()
+		return
+	}
 	m := a.deps.MCP
 	for _, st := range m.Statuses() {
 		if st.Name == name && st.State == mcp.StateOff {
@@ -252,7 +259,7 @@ func (a *app) submitAuth() {
 			headers[k] = x
 		}
 	}
-	headers["Authorization"] = config.ExpandEnv(header)
+	headers["Authorization"] = value
 	cfg.Headers, cfg.AuthRef = headers, header
 	m.SetConfig(name, cfg)
 	a.setMCPConfig(name, cfg)
@@ -357,7 +364,7 @@ type cfgRow struct {
 }
 
 func (a *app) openConfig() {
-	a.mcpv, a.dlg, a.menu, a.skv = nil, nil, nil, nil
+	a.mcpv, a.dlg, a.menu, a.skv, a.pmv = nil, nil, nil, nil, nil
 	a.cfgv = &configView{}
 }
 
@@ -407,9 +414,12 @@ func (a *app) configRows() []cfgRow {
 		cfgRow{"Sidebar min width", fmt.Sprint(a.deps.Spring.SidebarMinWidth), (*app).cycleMinWidth},
 		cfgRow{"Bottom bar", bar, (*app).toggleBar},
 	)
-	for _, k := range []string{"edit", "bash", "write"} {
-		k := k
-		rows = append(rows, cfgRow{"Approve " + k, a.rule(k), func(a *app) tea.Cmd { return a.cycleRule(k) }})
+	for _, action := range config.SwitchActions {
+		value, file := a.rule(action)
+		if file != "" {
+			value += " (set by " + file + ")"
+		}
+		rows = append(rows, cfgRow{"Approve " + action, value, func(a *app) tea.Cmd { return a.cycleRule(action) }})
 	}
 	rows = append(rows, cfgRow{"MCP servers", fmt.Sprintf("%d configured", len(a.mcpStatuses())),
 		func(a *app) tea.Cmd { a.openMCP(); return nil }})
@@ -462,7 +472,7 @@ func (a *app) pickDefaultModel() tea.Cmd {
 func (a *app) chooseDefault(ref string) {
 	a.pickDefault = false
 	if a.deps.Config != nil {
-		a.deps.Config.Model = ref
+		a.deps.Config.Model, a.deps.Config.Variant = ref, ""
 	}
 	a.openConfig()
 	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, ref, "model") }))
@@ -511,7 +521,7 @@ func (a *app) cycleSkillsSource() tea.Cmd {
 		}
 	}
 	a.cfgv.skills = next
-	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, next, "skills", "source") }))
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetSkills(v, next, "source") }))
 	return nil
 }
 
@@ -575,32 +585,49 @@ func (a *app) toggleBar() tea.Cmd {
 	return nil
 }
 
-// ruleAction maps a permission config key to its action.
-func ruleAction(key string) string {
-	if key == "bash" {
-		return "shell"
+// rule is an action's effect: a change waiting for the turn to end, else the
+// main agent's rules, those of the agent whose settings are applied included.
+// file says what keeps the switch from deciding it, if anything does: the
+// agent's own rule ("agent NAME"), a project file, or the file whose rule
+// stops the springcode file's switch from working.
+func (a *app) rule(action string) (effect, file string) {
+	if d, ok := a.pendingRules[action]; ok {
+		return d, ""
 	}
-	return key
-}
-
-// rule is the decision for a permission key: a change waiting for the turn
-// to end, else the agent's rules.
-func (a *app) rule(key string) string {
-	if d, ok := a.pendingRules[key]; ok {
-		return d
-	}
+	rules := permission.NewRules(new(permission.Mode), permission.Set{}, nil)
 	if a.deps.Agent != nil {
-		return a.deps.Agent.Rules.Decide(ruleAction(key), "")
+		rules = a.deps.Agent.Rules
 	}
-	return permission.NewRules(nil).Decide(ruleAction(key), "")
+	by := rules.Deciding(action)
+	effect, source := by.Effect, by.Source
+	if d := a.curDef(); d != nil && slices.Contains(d.Rules, by) {
+		return effect, "agent " + d.Name
+	}
+	if a.deps.Config == nil {
+		return effect, ""
+	}
+	set := a.deps.Config.Permissions
+	for _, r := range set.Project {
+		if source != "" && r.Source == source {
+			return effect, filepath.Base(source)
+		}
+	}
+	if r, ok := set.Locked[action]; ok {
+		return effect, filepath.Base(r.Source)
+	}
+	return effect, ""
 }
 
-// cycleRule moves a permission key to the next of allow, ask, deny. The
+// cycleRule moves an action's switch to the next of allow, ask, deny. The
 // agent reads its rules while a turn runs, so then the change waits for the
-// turn to end.
-func (a *app) cycleRule(key string) tea.Cmd {
+// turn to end. A rule that the switch could not change stays.
+func (a *app) cycleRule(action string) tea.Cmd {
 	next := ruleCycle[0]
-	cur := a.rule(key)
+	cur, file := a.rule(action)
+	if file != "" {
+		a.cfgv.msg = "set by " + file + "; not changed"
+		return nil
+	}
 	for i, d := range ruleCycle {
 		if d == cur {
 			next = ruleCycle[(i+1)%len(ruleCycle)]
@@ -610,41 +637,18 @@ func (a *app) cycleRule(key string) tea.Cmd {
 		if a.pendingRules == nil {
 			a.pendingRules = map[string]string{}
 		}
-		a.pendingRules[key] = next
+		a.pendingRules[action] = next
 	} else {
-		a.setRule(key, next)
+		a.setRule(action, next)
 	}
-	if a.deps.Config != nil {
-		if a.deps.Config.Permission == nil {
-			a.deps.Config.Permission = map[string]string{}
-		}
-		a.deps.Config.Permission[key] = next
-	}
-	// On load, edit also governs a write that has no key of its own. Pin
-	// write at its current decision so the change does not reach it after a
-	// restart.
-	pinWrite := ""
-	if key == "edit" {
-		pinWrite = a.rule("write")
-	}
-	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error {
-		if pinWrite != "" && findWrite(v) == nil {
-			if err := config.SetPermission(v, "write", pinWrite); err != nil {
-				return err
-			}
-		}
-		return config.SetPermission(v, key, next)
-	}))
+	a.cfgv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetSwitch(v, action, next) }))
 	return nil
 }
 
-// findWrite is the springcode file's permission.write, or nil.
-func findWrite(v *hujson.Value) *hujson.Value { return config.FindPath(v, "permission", "write") }
-
 // applyPendingRules hands rule changes made during a turn to the agent.
 func (a *app) applyPendingRules() {
-	for k, d := range a.pendingRules {
-		a.setRule(k, d)
+	for action, d := range a.pendingRules {
+		a.setRule(action, d)
 	}
 	a.pendingRules = nil
 }
@@ -694,7 +698,7 @@ type skillsView struct {
 const skillsEmpty = "no skills found — add a folder with a SKILL.md under .opencode/skills"
 
 func (a *app) openSkills() {
-	a.mcpv, a.cfgv, a.dlg, a.menu = nil, nil, nil, nil
+	a.mcpv, a.cfgv, a.dlg, a.menu, a.pmv = nil, nil, nil, nil, nil
 	a.skv = &skillsView{}
 }
 
@@ -738,7 +742,7 @@ func (a *app) toggleSkill(name string) {
 	sort.Strings(next)
 	a.deps.Spring.SkillsDisabled = next
 	saved := append([]string{}, next...)
-	a.skv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetPath(v, saved, "skills", "disabled") }))
+	a.skv.msg = saveErr(a.saveSpring(func(v *hujson.Value) error { return config.SetSkills(v, saved, "disabled") }))
 	if a.running {
 		a.skillsDirty = true
 		return
@@ -778,12 +782,15 @@ func (a *app) applySkills() {
 		}
 		return tool.NewRegistry(ts...)
 	}
-	if d, ok := a.primary(a.applied); ok {
-		a.base.tools = replace(a.base.tools)
-		a.syncRunnerBase()
-		a.filterAgentTools(d)
-	} else {
+	if !a.pinned && !a.entered { // the main agent is the plain setup
 		ag.Tools = replace(ag.Tools)
+	} else {
+		a.plain.tools = replace(a.plain.tools)
+		ag.Tools, ag.Extra = a.toolsOf(a.curDef())
+		if a.entered {
+			a.saved.tools, a.saved.extra = a.toolsOf(a.buildDef())
+		}
+		a.syncRunnerBase()
 	}
 	a.usage = a.estimateUsage()
 }

@@ -49,12 +49,14 @@ type State struct {
 	FilesErr                error
 	FilesPending            bool // the snapshot baseline is still being taken
 	Mode                    string
+	Manual                  bool // manual approval mode; else auto
 	Busy                    bool
 	SessionTitle            string // empty until the first message
 	Dir                     string // working directory
 	Speed                   Speed
 	MCPs                    []MCPServer
 	Agents                  []SubAgent // in launch order
+	OtherRequests           int        // tokens of the summary requests of this session's visible compactions
 }
 
 // Section is one block of the sidebar. View returns the body only; the

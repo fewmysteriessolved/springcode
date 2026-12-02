@@ -5,12 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 )
 
 type openAI struct {
@@ -77,9 +77,10 @@ func buildBody(req Request) ([]byte, error) {
 		Model         string          `json:"model"`
 		Messages      []wireMessage   `json:"messages"`
 		Tools         []tool          `json:"tools,omitempty"`
+		Temperature   *float64        `json:"temperature,omitempty"`
 		Stream        bool            `json:"stream"`
 		StreamOptions map[string]bool `json:"stream_options"`
-	}{req.Model, msgs, tools, true, map[string]bool{"include_usage": true}})
+	}{req.Model, msgs, tools, req.Temperature, true, map[string]bool{"include_usage": true}})
 }
 
 func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) {
@@ -89,7 +90,7 @@ func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) 
 	}
 	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, o.baseURL+"/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, streamBroke(err, o.apiKey)
 	}
 	hr.Header.Set("Content-Type", "application/json")
 	hr.Header.Set("Accept", "text/event-stream")
@@ -98,12 +99,12 @@ func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) 
 	}
 	resp, err := o.hc.Do(hr)
 	if err != nil {
-		return nil, err
+		return nil, streamBroke(err, o.apiKey) // the URL or a header may carry the key
 	}
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, errors.New(OneLine(resp.StatusCode, b))
+		return nil, newHTTPError(resp.StatusCode, resp.Header, b, o.apiKey, time.Now())
 	}
 	ch := make(chan Event, 16)
 	go func() {
@@ -117,7 +118,7 @@ func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) 
 				return false
 			}
 		}
-		err := o.readStream(resp.Body, send)
+		err := streamBroke(o.readStream(resp.Body, send), o.apiKey)
 		if ctx.Err() != nil {
 			return
 		}
@@ -136,9 +137,18 @@ type chunk struct {
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
+	// Error is the server's failure in the middle of a stream: an object
+	// with message, code and type, or a string.
+	Error json.RawMessage `json:"error"`
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
+		PromptTokens     *int `json:"prompt_tokens"`
+		CompletionTokens *int `json:"completion_tokens"`
+		PromptDetails    struct {
+			Cached int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+		CompletionDetails struct {
+			Reasoning int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
 	} `json:"usage"`
 }
 
@@ -175,7 +185,18 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 		}
 		var c chunk
 		if err := json.Unmarshal([]byte(data), &c); err != nil {
-			return fmt.Errorf("bad stream chunk: %w", err)
+			if finished { // the answer is complete: what follows is noise
+				flush()
+				return nil
+			}
+			return &Error{Msg: redact(fmt.Sprintf("bad stream chunk: %v", err), o.apiKey), Class: Retryable, Err: err}
+		}
+		if e := chunkError(c, o.apiKey); e != nil {
+			if finished {
+				flush()
+				return nil
+			}
+			return e // with or without choices: an error
 		}
 		for _, ch := range c.Choices {
 			r := ch.Delta.Reasoning
@@ -213,15 +234,24 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 				}
 			}
 		}
-		if c.Usage != nil && !send(Event{Kind: Usage, PromptTokens: c.Usage.PromptTokens, CompletionTokens: c.Usage.CompletionTokens}) {
-			return nil
+		if u := c.Usage; u != nil {
+			ev := Event{Kind: Usage, CachedTokens: u.PromptDetails.Cached, ReasoningTokens: u.CompletionDetails.Reasoning}
+			if u.PromptTokens != nil {
+				ev.PromptTokens, ev.HasPromptTokens = *u.PromptTokens, true
+			}
+			if u.CompletionTokens != nil {
+				ev.CompletionTokens, ev.HasCompletionTokens = *u.CompletionTokens, true
+			}
+			if !send(ev) {
+				return nil
+			}
 		}
 	}
-	if err := sc.Err(); err != nil {
+	if err := sc.Err(); err != nil && !finished {
 		return err
 	}
 	if !finished {
-		return errors.New("stream ended unexpectedly")
+		return &Error{Msg: "stream ended unexpectedly", Class: Retryable, Err: io.ErrUnexpectedEOF}
 	}
 	flush()
 	return nil

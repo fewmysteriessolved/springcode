@@ -26,11 +26,7 @@ func write(t *testing.T, path, content string) {
 
 func start(t *testing.T, proj string) *Tracker {
 	t.Helper()
-	tr, err := Start(proj, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return tr
+	return startIn(t, proj, t.TempDir())
 }
 
 func TestStatsEdit(t *testing.T) {
@@ -139,12 +135,12 @@ func TestBinaryListed(t *testing.T) {
 
 func TestFreshBaselinePerStart(t *testing.T) {
 	proj, data := t.TempDir(), t.TempDir()
-	tr1, err := Start(proj, data)
+	tr1, err := Start(pj(proj), data)
 	if err != nil {
 		t.Fatal(err)
 	}
 	write(t, filepath.Join(proj, "a.txt"), "a\n")
-	tr2, err := Start(proj, data)
+	tr2, err := Start(pj(proj), data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,25 +180,29 @@ func TestStatsConcurrent(t *testing.T) {
 	}
 }
 
-func TestIndexFileIsPerProcess(t *testing.T) {
-	tr := start(t, t.TempDir())
-	if !strings.HasSuffix(tr.indexFile(), "-"+strconv.Itoa(os.Getpid())) {
+func TestIndexFileIsPerTracker(t *testing.T) {
+	proj, data := t.TempDir(), t.TempDir()
+	tr := startIn(t, proj, data)
+	if !strings.Contains(tr.indexFile(), "-"+strconv.Itoa(os.Getpid())+"-") {
 		t.Errorf("index file %q lacks the pid", tr.indexFile())
+	}
+	if other := startIn(t, proj, data); other.indexFile() == tr.indexFile() {
+		t.Error("two trackers share an index file")
 	}
 }
 
 func TestStartRefusesHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	if _, err := Start(home, t.TempDir()); !errors.Is(err, ErrTooLarge) {
+	if _, err := Start(pj(home), t.TempDir()); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("home: err = %v, want ErrTooLarge", err)
 	}
-	if _, err := Start("/", t.TempDir()); !errors.Is(err, ErrTooLarge) {
+	if _, err := Start(pj("/"), t.TempDir()); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("/: err = %v, want ErrTooLarge", err)
 	}
 	sub := filepath.Join(home, "proj")
 	write(t, filepath.Join(sub, "a"), "x")
-	if _, err := Start(sub, t.TempDir()); err != nil {
+	if _, err := Start(pj(sub), t.TempDir()); err != nil {
 		t.Errorf("a project under home must work: %v", err)
 	}
 }
@@ -211,7 +211,7 @@ func TestStartBaselineTimeout(t *testing.T) {
 	old := baselineTimeout
 	baselineTimeout = time.Nanosecond
 	defer func() { baselineTimeout = old }()
-	if _, err := Start(t.TempDir(), t.TempDir()); !errors.Is(err, ErrTooLarge) {
+	if _, err := Start(pj(t.TempDir()), t.TempDir()); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("err = %v, want ErrTooLarge", err)
 	}
 }

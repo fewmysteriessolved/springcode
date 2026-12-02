@@ -125,7 +125,7 @@ func TestStatusItems(t *testing.T) {
 		Files: []snapshot.FileStat{{Path: "a", Added: 60, Removed: 1}, {Path: "b", Added: 7, Removed: 3}, {Path: "c"}}}
 	s.Breakdown.Total = 18874
 	got := plain(renderStatusbar(s, defaultStatusItems, 200))
-	want := "BUILD │ qwen3.8-27b │ ctx 57% │ 3 files +67 -4 │ agents 0"
+	want := "BUILD AUTO │ qwen3.8-27b │ ctx 57% │ 3 files +67 -4 │ agents 0"
 	if !strings.Contains(got, want) {
 		t.Errorf("got %q want %q", got, want)
 	}

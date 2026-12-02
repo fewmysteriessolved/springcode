@@ -3,9 +3,11 @@ package ui
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
@@ -15,6 +17,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
@@ -184,6 +187,9 @@ func (a *app) note(text string) {
 
 // dialogView renders the open dialog centred on screen, or "" when none.
 func (a *app) dialogView() string {
+	if a.stv != nil {
+		return a.statsScreen() // a whole screen, not a box
+	}
 	var box string
 	switch {
 	case a.dlg != nil:
@@ -194,6 +200,8 @@ func (a *app) dialogView() string {
 		box = a.configViewBox()
 	case a.skv != nil:
 		box = a.skillsViewBox()
+	case a.pmv != nil:
+		box = a.permissionsViewBox()
 	case a.menu != nil:
 		box = a.menuView()
 	default:
@@ -213,44 +221,131 @@ func (a *app) permView() string {
 	if a.perm == nil {
 		return ""
 	}
-	e := a.perm.ev
-	inner := max(a.chatWidth()-stylePermBox.GetHorizontalFrameSize(), 10)
-	if l := a.perm.load; l != nil {
-		rows := []string{truncate(fmt.Sprintf("load %s on %s? y/n", l.Model, l.Provider), inner), "", "[y] yes  [n] no"}
-		if !a.perm.armed {
-			rows = append(rows, styleDim.Render(unarmedLine))
-		}
-		return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
-	}
-	title := fmt.Sprintf("Allow %s: %s?", e.Action, e.Resource)
-	if a.perm.sub != "" {
-		title = fmt.Sprintf("%s wants to %s %s", a.perm.agent, e.Action, e.Resource)
-	}
-	rows := []string{truncate(title, inner)}
-	if e.Preview != "" {
-		lines := splitLines(strings.TrimRight(e.Preview, "\n"))
-		// At most 20 lines, fewer on a short terminal so the box fits and a
-		// few rows of chat stay visible.
-		limit := min(previewMaxLines, max(a.height-inputHeight-styleInputBox.GetVerticalFrameSize()-a.statusHeight()-4-6, 3))
-		hidden := 0
-		if len(lines) > limit {
-			hidden = len(lines) - limit
-			lines = lines[:limit]
-		}
-		rows = append(rows, "")
-		for _, l := range lines {
-			rows = append(rows, styleDiffLine(truncate(l, inner)))
-		}
-		if hidden > 0 {
-			rows = append(rows, styleDim.Render(fmt.Sprintf("… %d more lines", hidden)))
-		}
-	}
-	rows = append(rows, "", "[y] yes  [a] always this session  [n] no")
+	rows, _ := a.permRows()
 	if !a.perm.armed {
 		rows = append(rows, styleDim.Render(unarmedLine))
 	}
 	return stylePermBox.Width(a.chatWidth() - stylePermBox.GetHorizontalBorderSize()).Render(strings.Join(rows, "\n"))
 }
+
+// permRows is the open request's rows, and whether they offer "always".
+func (a *app) permRows() (rows []string, always bool) {
+	e := a.perm.ev
+	inner := max(a.chatWidth()-stylePermBox.GetHorizontalFrameSize(), 10)
+	if l := a.perm.load; l != nil {
+		return []string{truncate(fmt.Sprintf("load %s on %s? y/n", l.Model, l.Provider), inner), "", keysNoAlways}, false
+	}
+	resource := strings.TrimSpace(e.Resource)
+	title := fmt.Sprintf("Allow %s: %s?", e.Action, resource)
+	if a.perm.sub != "" {
+		title = fmt.Sprintf("%s wants to %s %s", a.perm.agent, e.Action, resource)
+	}
+	// At most 20 lines below the headline, fewer on a short terminal so the
+	// box fits and a few rows of chat stay visible.
+	others := e.Others()
+	keys, always := permKeys(e, inner)
+	room := a.height - inputHeight - styleInputBox.GetVerticalFrameSize() - a.statusHeight()
+	limit := min(previewMaxLines, max(room-4-6-len(others)-(len(keys)-1), 3))
+	add := func(lines []string) {
+		if n := len(lines); n > limit {
+			lines = append(lines[:limit:limit], styleDim.Render(fmt.Sprintf("… %d more lines", n-limit)))
+		}
+		rows = append(rows, lines...)
+		limit = max(limit-len(lines), 0)
+	}
+	head := hardwrap(oneLine(printable(title)), inner)
+	command := splitLines(resource)
+	if len(command) == 1 {
+		rows = append(rows, head[0])
+		add(head[1:])
+		command = nil
+	} else {
+		// The lines follow; the first too when the headline cuts it.
+		rows = append(rows, truncate(oneLine(printable(title)), inner))
+		if first, _, _ := strings.Cut(title, "\n"); ansi.StringWidth(printable(first)) < inner {
+			command = command[1:]
+		}
+	}
+	for _, q := range others {
+		rows = append(rows, truncate(oneLine(printable("also: "+q.Action+" "+strings.Join(q.Resources, "; "))), inner))
+	}
+	var lines []string
+	for _, l := range command {
+		lines = append(lines, hardwrap(printable(l), inner)...)
+	}
+	if e.Preview != "" {
+		for _, l := range splitLines(strings.TrimRight(e.Preview, "\n")) {
+			lines = append(lines, styleDiffLine(truncate(l, inner)))
+		}
+	}
+	if len(lines) > 0 {
+		rows = append(rows, "")
+		add(lines)
+	}
+	// Besides the rows: the blank, the unarmed line and one line of chat.
+	if len(keys) > 1 && len(rows)+len(keys)+stylePermBox.GetVerticalFrameSize()+3 > room {
+		keys, always = []string{keysNoAlways}, false // not all of what it saves would show
+	}
+	return append(append(rows, ""), keys...), always
+}
+
+const keysNoAlways = "[y] yes  [n] no"
+
+// permKeys is the rows that name the keys, at most width wide, and whether one
+// is "always".
+func permKeys(e agent.PermissionEvent, width int) ([]string, bool) {
+	if e.NoAlways() {
+		return []string{keysNoAlways}, false
+	}
+	always := alwaysText(e.Asks)
+	if line := "[y] yes  " + always + "  [n] no"; ansi.StringWidth(line) <= width {
+		return []string{line}, true
+	}
+	return append([]string{keysNoAlways}, splitLines(ansi.Wrap(always, width, ""))...), true
+}
+
+// alwaysText says what "always" would remember: prefixes that are saved, and
+// actions, which need no naming when there is only one.
+func alwaysText(asks []permission.Request) string {
+	var save, grant []string
+	add := func(to *[]string, text string) {
+		if text = printable(text); !slices.Contains(*to, text) {
+			*to = append(*to, text)
+		}
+	}
+	for _, q := range asks {
+		for _, p := range q.Save {
+			add(&save, p)
+		}
+		if q.Save == nil {
+			add(&grant, q.Action)
+		}
+	}
+	session := "this session: " + strings.Join(grant, ", ")
+	switch {
+	case len(save) == 0 && len(grant) == 1:
+		return "[a] always this session"
+	case len(save) == 0:
+		return "[a] always " + session
+	case len(grant) == 0:
+		return "[a] always in this project: " + strings.Join(save, ", ")
+	}
+	return "[a] always in this project: " + strings.Join(save, ", ") + "; " + session
+}
+
+// printable replaces what could hide or move text on the terminal, line breaks
+// included, with spaces.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if !unicode.IsGraphic(r) {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// hardwrap splits s into lines of at most width columns, keeping all of it.
+func hardwrap(s string, width int) []string { return splitLines(ansi.Hardwrap(s, width, true)) }
 
 // truncate cuts s to width columns.
 func truncate(s string, width int) string { return ansi.Truncate(s, width, "…") }
@@ -275,7 +370,7 @@ func (a *app) queuePerm(p *permDialog) {
 // showPerm shows p and makes room for it.
 func (a *app) showPerm(p *permDialog) {
 	// Someone is waiting: close anything else that would hide the box.
-	a.menu, a.mcpv, a.cfgv, a.skv = nil, nil, nil, nil
+	a.menu, a.mcpv, a.cfgv, a.skv, a.pmv, a.stv = nil, nil, nil, nil, nil, nil
 	a.slashOff, a.atOff = a.input.Value(), a.input.Value()
 	a.exitArmed = false
 	p.armed = a.typingIdle()
@@ -352,21 +447,18 @@ func (a *app) dropParentPerms() {
 }
 
 // answerPermission replies to the open request and shows the next one. An
-// answer to the main agent resumes reading its events.
+// answer to the main agent resumes reading its events. An "always" that can't
+// be saved allows this call only.
 func (a *app) answerPermission(allow, always bool) tea.Cmd {
 	p := a.perm
 	e := p.ev
-	switch {
-	case p.load != nil:
+	if p.load != nil {
 		p.load.Reply <- allow
-	case p.sub != "":
-		if always && a.deps.Runner != nil {
-			a.deps.Runner.Allow(p.sub, e.Action)
-		}
-		e.Reply <- allow
-	default:
-		if always && a.deps.Agent != nil {
-			a.deps.Agent.Rules.Allow(e.Action)
+	} else {
+		if always {
+			if err := a.remember(p); err != nil {
+				a.note("✗ not saved, allowed once: " + oneLine(err.Error()))
+			}
 		}
 		e.Reply <- allow
 	}
@@ -377,13 +469,24 @@ func (a *app) answerPermission(allow, always bool) tea.Cmd {
 	return a.wait(a.events)
 }
 
+// remember records "always" for all of p's asks.
+func (a *app) remember(p *permDialog) error {
+	switch {
+	case p.sub != "" && a.deps.Runner != nil:
+		return a.deps.Runner.Always(p.sub, p.ev.Asks)
+	case p.sub == "" && a.deps.Agent != nil:
+		return a.deps.Agent.Rules.Always(p.ev.Asks)
+	}
+	return nil
+}
+
 func (a *app) onPermissionKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch m.String() {
 	case "y":
 		return a, a.answerPermission(true, false)
 	case "a":
-		if a.perm.load != nil {
-			return a, nil // a load prompt is y/n
+		if _, always := a.permRows(); !always {
+			return a, nil // y/n only
 		}
 		return a, a.answerPermission(true, true)
 	case "n", "esc":
@@ -436,6 +539,9 @@ func (a *app) openPicker() {
 
 // openSessions shows this directory's sessions, or a notice when busy.
 func (a *app) openSessions() {
+	if a.restorationBusy() {
+		return
+	}
 	if a.running {
 		a.note("busy: wait for the turn to finish before resuming a session")
 		return
@@ -563,28 +669,34 @@ func (a *app) switchModel(ref string) tea.Cmd {
 		return nil
 	}
 	if ag := a.deps.Agent; ag != nil {
-		ag.Provider = provider.NewOpenAI(p.BaseURL, p.APIKey, nil)
+		ag.Provider = a.deps.Usage.Wrap(provider.NewOpenAI(p.BaseURL, p.APIKey, nil), a.deps.Config.BaseRef(ref), ag.UsageMeta("main"))
 		ag.Model = m.ModelID
+		ag.Window = a.windows.For(a.deps.Config, ref)
 	}
 	a.modelRef = ref
 	a.deps.Window = m.Context
-	return windowCmd(ref, m, p)
+	return a.windowCmd(ref, m, p)
 }
 
-// windowCmd looks the window up over HTTP, unless the config already has it.
-func windowCmd(ref string, m config.Model, p config.Provider) tea.Cmd {
+// windowCmd looks the window up over HTTP, unless the config already has it;
+// the answer is cached, so the agent's compaction reads it too.
+func (a *app) windowCmd(ref string, m config.Model, p config.Provider) tea.Cmd {
 	if m.Context > 0 {
 		return nil
 	}
-	return func() tea.Msg { return windowMsg{ref: ref, n: tokens.Window(m, p.BaseURL, p.APIKey, nil)} }
+	w := a.windows
+	return func() tea.Msg { return windowMsg{ref: ref, n: w.Lookup(ref, m, p.BaseURL, p.APIKey)} }
 }
 
 // resume loads a stored session into the agent and rebuilds the chat.
 func (a *app) resume(id string) {
+	if a.restorationBusy() {
+		return
+	}
 	if a.subsBusy() {
 		return
 	}
-	sess, err := a.deps.Store.Open(id)
+	sess, err := a.deps.Store.TryOpen(id)
 	if err != nil {
 		a.note("✗ " + err.Error())
 		return
@@ -592,13 +704,15 @@ func (a *app) resume(id string) {
 	a.leaveSession()
 	a.deps.Agent.Session = sess
 	a.showSession()
+	a.pendingNote()
+	a.undoInputs = nil
 	a.refresh()
 }
 
 // syncTitle copies the session title for the sidebar.
 func (a *app) syncTitle() {
 	if ag := a.deps.Agent; ag != nil && ag.Session != nil {
-		a.sessionTitle = ag.Session.Meta.Title
+		a.sessionTitle = ag.Session.Metadata().Title
 	}
 }
 
@@ -611,13 +725,21 @@ func (a *app) showSession() {
 		return
 	}
 	a.syncTitle()
-	a.chat.reset(itemsFromMessages(ag.Session.Messages))
+	h := ag.Session.History()
+	a.chat.reset(itemsFromHistory(h))
+	a.otherReq = 0
+	for _, it := range h {
+		if it.Compaction != nil {
+			a.otherReq += it.Compaction.Request
+		}
+	}
 	a.usage = a.estimateUsage()
 	a.follow = true
 }
 
-// estimateUsage measures the system prompt, tool definitions and history
-// locally, so the meter shows the fixed cost before any request is made.
+// estimateUsage measures the system prompt, the instructions loaded last,
+// the tool definitions and history locally, so the meter shows the fixed
+// cost before any request is made.
 func (a *app) estimateUsage() tokens.Breakdown {
 	ag := a.deps.Agent
 	if ag == nil || ag.Tools == nil {
@@ -625,44 +747,73 @@ func (a *app) estimateUsage() tokens.Breakdown {
 	}
 	var msgs []provider.Message
 	if ag.Session != nil {
-		msgs = ag.Session.Messages
+		msgs = ag.Session.View()
 	}
 	reg := ag.Registry() // one registry for both, so defs and sources agree
-	return tokens.Measure(ag.SystemText(), ag.DefsOf(reg), reg.Source, msgs, 0)
+	return tokens.Measure(ag.SystemText(""), ag.LastInstructions(), ag.DefsOf(reg), reg.Source, msgs, 0)
 }
 
 // itemsFromMessages rebuilds transcript items. Tool results become collapsed
 // rows titled with the tool name; diffs are not stored, so none are shown.
 func itemsFromMessages(msgs []provider.Message) []*item {
-	names := map[string]string{}
-	var out []*item
+	var b itemBuilder
 	for _, m := range msgs {
-		switch m.Role {
-		case provider.User:
-			if name, ok := backgroundResult(m.Content); ok {
-				// A sub-agent's result handed to the model, not typed.
-				out = append(out, &item{kind: itemNote, text: "◆ " + name + " result"})
-				continue
-			}
-			out = append(out, &item{kind: itemUser, text: m.Content})
-		case provider.Assistant:
-			for _, c := range m.ToolCalls {
-				names[c.ID] = c.Name
-			}
-			if strings.TrimSpace(m.Content) != "" {
-				out = append(out, &item{kind: itemAssistant, text: m.Content, final: true})
-			}
-		case provider.ToolRole:
-			name := names[m.ToolCallID]
-			if name == "" {
-				name = "tool"
-			}
-			c := chat{items: out}
-			c.addTool(&item{kind: itemTool, id: m.ToolCallID, name: name})
-			out = c.items
-		}
+		b.add(m)
 	}
-	return out
+	return b.out
+}
+
+// itemsFromHistory is itemsFromMessages for a session's History: a
+// compaction is one dim note.
+func itemsFromHistory(h []session.Item) []*item {
+	var b itemBuilder
+	for _, it := range h {
+		if c := it.Compaction; c != nil {
+			label := "compacted"
+			if c.Before > 0 || c.After > 0 {
+				label = tokens.CompactLabel(c.Before, c.After, c.Estimated)
+			}
+			b.out = append(b.out, &item{kind: itemCompact, text: label, summary: c.Summary})
+			continue
+		}
+		b.add(it.Message)
+	}
+	return b.out
+}
+
+type itemBuilder struct {
+	names map[string]string
+	out   []*item
+}
+
+func (b *itemBuilder) add(m provider.Message) {
+	if b.names == nil {
+		b.names = map[string]string{}
+	}
+	switch m.Role {
+	case provider.User:
+		if name, ok := backgroundResult(m.Content); ok {
+			// A sub-agent's result handed to the model, not typed.
+			b.out = append(b.out, &item{kind: itemNote, text: "◆ " + name + " result"})
+			return
+		}
+		b.out = append(b.out, &item{kind: itemUser, text: m.Content})
+	case provider.Assistant:
+		for _, c := range m.ToolCalls {
+			b.names[c.ID] = c.Name
+		}
+		if strings.TrimSpace(m.Content) != "" {
+			b.out = append(b.out, &item{kind: itemAssistant, text: m.Content, final: true})
+		}
+	case provider.ToolRole:
+		name := b.names[m.ToolCallID]
+		if name == "" {
+			name = "tool"
+		}
+		c := chat{items: b.out}
+		c.addTool(&item{kind: itemTool, id: m.ToolCallID, name: name})
+		b.out = c.items
+	}
 }
 
 // backgroundResult reports whether a stored user message is a sub-agent's

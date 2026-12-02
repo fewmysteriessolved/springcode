@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/prompts"
 )
@@ -216,9 +217,11 @@ func TestDefsMatchPrompts(t *testing.T) {
 
 type stubTool struct{ name string }
 
-func (s stubTool) Name() string                               { return s.name }
-func (stubTool) Def() provider.ToolDef                        { return provider.ToolDef{} }
-func (stubTool) Permission(json.RawMessage) (string, string)  { return "", "" }
+func (s stubTool) Name() string        { return s.name }
+func (stubTool) Def() provider.ToolDef { return provider.ToolDef{} }
+func (stubTool) Requests(Context, json.RawMessage) ([]permission.Request, error) {
+	return nil, nil
+}
 func (stubTool) Run(Context, json.RawMessage) (Result, error) { return Result{}, nil }
 
 func TestCombineDropsCollisions(t *testing.T) {
@@ -234,22 +237,6 @@ func TestCombineDropsCollisions(t *testing.T) {
 	}
 	if _, ok := r.Get("github_read"); !ok {
 		t.Fatal("mcp tool missing from registry")
-	}
-}
-
-func TestPermissionTuples(t *testing.T) {
-	r := NewRegistry(Builtins()...)
-	cases := map[string][3]string{
-		"shell": {`{"command":"ls"}`, "shell", "ls"},
-		"edit":  {`{"path":"a.go","oldString":"a","newString":"b"}`, "edit", "a.go"},
-		"read":  {`{"path":"a.go"}`, "read", "a.go"},
-	}
-	for name, c := range cases {
-		tl, _ := r.Get(name)
-		a, res := tl.Permission(json.RawMessage(c[0]))
-		if a != c[1] || res != c[2] {
-			t.Errorf("%s: %q %q", name, a, res)
-		}
 	}
 }
 

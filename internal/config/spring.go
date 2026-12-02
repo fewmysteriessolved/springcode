@@ -9,9 +9,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/tailscale/hujson"
+
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 )
 
 // Config sources: which files supply the opencode keys.
@@ -19,6 +20,12 @@ const (
 	SourceBoth       = "both"
 	SourceOpencode   = "opencode"
 	SourceSpringcode = "springcode"
+)
+
+// Approval modes: the permission defaults.
+const (
+	ApprovalAuto   = "auto"
+	ApprovalManual = "manual"
 )
 
 // Spring holds springcode-only settings.
@@ -29,6 +36,7 @@ type Spring struct {
 	StatusbarHidden bool
 	StatusbarItems  []string // statusbar.items: which items show, left to right
 	ConfigSource    string
+	Approval        string   // approval: auto or manual
 	MaxParallel     int      // subagents.maxParallel: sub-agents running at once
 	SkillPaths      []string // skills.paths: extra skill folders
 	SkillsSource    string   // skills.source: both, opencode or springcode
@@ -55,6 +63,7 @@ func defaultSpring() Spring {
 		SidebarMinWidth: 100,
 		StatusbarItems:  []string{"mode", "model", "ctx", "speed", "files", "agents", "mcp"},
 		ConfigSource:    SourceBoth,
+		Approval:        ApprovalAuto,
 		MaxParallel:     3,
 		SkillsSource:    SourceBoth,
 	}
@@ -62,23 +71,33 @@ func defaultSpring() Spring {
 
 // LoadSpring reads the UI keys from path; a missing file yields defaults.
 func LoadSpring(path string) (Spring, error) {
-	tree, err := mergeFiles([]string{path})
+	docs, err := readGlobal(nil, &doc{path: path, global: true, spring: true, uiOnly: true})
 	if err != nil {
 		return defaultSpring(), err
 	}
-	return springFromTree(tree)
+	for _, d := range docs {
+		if err := d.parse(); err != nil {
+			return defaultSpring(), err
+		}
+	}
+	s := springFrom(docs)
+	s.Approval, _, err = loadApproval(docs)
+	return s, err
 }
 
 // LoadOptions selects the files LoadAll reads. Source is empty unless the
-// --config-source flag was given.
+// --config-source flag was given, and Model unless -m was.
 type LoadOptions struct {
-	OpencodeGlobal, SpringGlobal, ProjectDir, Source string
+	OpencodeGlobal, SpringGlobal, ProjectDir, Source, Model string
 }
 
 // LoadAll loads the opencode keys and the springcode UI keys from the files
-// the config source selects. Later files win; maps merge key by key.
+// the config source selects. Later files win; maps merge key by key. From
+// lowest to highest priority they are: the global opencode and springcode
+// files, then opencode.json(c), .opencode/opencode.json(c) and
+// springcode.json(c), each of the folders above ProjectDir before its own.
 //
-//	both:       global opencode, global springcode, project opencode, project springcode
+//	both:       all of them
 //	opencode:   opencode files for the opencode keys; UI keys also from springcode files
 //	springcode: springcode files only
 func LoadAll(opts LoadOptions) (*Config, Spring, error) {
@@ -86,40 +105,35 @@ func LoadAll(opts LoadOptions) (*Config, Spring, error) {
 	if err != nil {
 		return nil, defaultSpring(), err
 	}
-	oc := opencodeFiles(opts.OpencodeGlobal, opts.ProjectDir)
-	sp := []string{opts.SpringGlobal,
-		filepath.Join(opts.ProjectDir, "springcode.json"),
-		filepath.Join(opts.ProjectDir, "springcode.jsonc")}
-	all := []string{oc[0], opts.SpringGlobal, oc[1], oc[2], sp[1], sp[2]}
-
-	var cfgFiles, uiFiles []string
-	switch src {
-	case SourceSpringcode:
-		cfgFiles, uiFiles = sp, sp
-	case SourceOpencode:
-		cfgFiles, uiFiles = oc, all
-	default:
-		cfgFiles, uiFiles = all, all
-	}
-	cfg, err := loadFiles(cfgFiles)
+	docs, notes, err := discover(opts, src)
 	if err != nil {
 		return nil, defaultSpring(), err
 	}
-	ocFiles := oc
-	if src == SourceSpringcode {
-		ocFiles = nil
+	var full []*doc // those whose opencode keys count
+	for _, d := range docs {
+		if err := d.parse(); err != nil {
+			return nil, defaultSpring(), err
+		}
+		notes = append(notes, d.notes...)
+		if !d.uiOnly {
+			full = append(full, d)
+		}
 	}
-	if err := markMCP(cfg, cfgFiles, ocFiles); err != nil {
+	cfg := buildConfig(full)
+	cfg.Notes = notes
+	if opts.Model != "" {
+		cfg.Model, cfg.Variant, cfg.modelWritten = opts.Model, "", ""
+	}
+	cfg.splitVariant()
+	if cfg.Permissions, err = loadRules(full); err != nil {
 		return nil, defaultSpring(), err
 	}
-	ui, err := mergeFiles(uiFiles)
-	if err != nil {
-		return nil, defaultSpring(), err
-	}
-	spring, err := springFromTree(ui)
-	if err != nil {
+	spring := springFrom(docs)
+	var more []string
+	if spring.Approval, more, err = loadApproval(docs); err != nil {
 		return nil, spring, err
 	}
+	cfg.Notes = append(cfg.Notes, more...)
 	spring.ConfigSource = src
 	return cfg, spring, nil
 }
@@ -162,6 +176,50 @@ func configSource(opts LoadOptions) (string, error) {
 	return val, nil
 }
 
+// loadApproval reads the approval mode of the springcode files of docs, the
+// last one winning, except that a project file can only tighten: its "auto"
+// does not replace a "manual" (a note says so). Any other value than a mode is
+// an error, also where a later one replaces it. opencode files have no such
+// key.
+func loadApproval(docs []*doc) (string, []string, error) {
+	var notes []string
+	mode := ApprovalAuto
+	for _, d := range docs {
+		if !d.spring {
+			continue
+		}
+		v, err := hujson.Parse(d.data)
+		if err != nil {
+			return mode, notes, syntaxError(d.path, err)
+		}
+		top, ok := v.Value.(*hujson.Object)
+		if !ok {
+			continue // null: an empty file
+		}
+		for i := range top.Members {
+			m := &top.Members[i]
+			if s, _ := stringOf(&m.Name); s != "approval" {
+				continue
+			}
+			line := 1 + bytes.Count(d.data[:m.Value.StartOffset], []byte("\n"))
+			s, _ := stringOf(&m.Value)
+			e := expand(d.path, s)
+			if msg := e.problem(); msg != "" {
+				return mode, notes, &permission.RuleError{File: d.path, Line: line, Key: "approval", Msg: msg}
+			}
+			if e.text != ApprovalAuto && e.text != ApprovalManual {
+				return mode, notes, &SyntaxError{File: d.path, Line: line, Msg: "approval must be auto or manual"}
+			}
+			if !d.global && mode == ApprovalManual && e.text == ApprovalAuto {
+				notes = append(notes, cleanText(fmt.Sprintf("%s: approval %q ignored; a project file can only set %q", d.path, e.text, ApprovalManual)))
+				continue
+			}
+			mode = e.text
+		}
+	}
+	return mode, notes, nil
+}
+
 // topLevelString finds a top-level key in standardized JSON and returns its
 // value as a string ("" if not a string) and the line the value ends on.
 // Standardize keeps comment bytes as spaces, so offsets match the source.
@@ -187,12 +245,9 @@ func topLevelString(std []byte, key string) (val string, line int, found bool) {
 	return "", 0, false
 }
 
-func springFromTree(tree map[string]any) (Spring, error) {
+// springFrom reads the UI keys of docs, whose values were checked.
+func springFrom(docs []*doc) Spring {
 	s := defaultSpring()
-	b, err := json.Marshal(tree)
-	if err != nil {
-		return s, err
-	}
 	var raw struct {
 		Sidebar struct {
 			Sections []string `json:"sections"`
@@ -207,13 +262,13 @@ func springFromTree(tree map[string]any) (Spring, error) {
 			MaxParallel *int `json:"maxParallel"`
 		} `json:"subagents"`
 		Skills struct {
-			Paths    []string `json:"paths"`
 			Source   *string  `json:"source"`
 			Disabled []string `json:"disabled"`
 		} `json:"skills"`
 	}
-	if err := json.Unmarshal(b, &raw); err != nil {
-		return s, fmt.Errorf("config: %s", strings.TrimPrefix(err.Error(), "json: "))
+	tree := mergeDocs(docs)
+	for _, key := range uiKeys {
+		_ = decode(map[string]any{key: tree[key]}, &raw)
 	}
 	if raw.Sidebar.Sections != nil {
 		s.SidebarSections = raw.Sidebar.Sections
@@ -227,11 +282,10 @@ func springFromTree(tree map[string]any) (Spring, error) {
 	if p := raw.Subagents.MaxParallel; p != nil && *p > 0 {
 		s.MaxParallel = *p
 	}
-	s.SkillPaths = raw.Skills.Paths
+	for _, d := range docs {
+		s.SkillPaths = append(s.SkillPaths, d.skills...)
+	}
 	if raw.Skills.Source != nil {
-		if !validSource(*raw.Skills.Source) {
-			return s, fmt.Errorf("config: skills.source must be both, opencode or springcode")
-		}
 		s.SkillsSource = *raw.Skills.Source
 	}
 	s.SkillsDisabled = raw.Skills.Disabled
@@ -239,5 +293,5 @@ func springFromTree(tree map[string]any) (Spring, error) {
 	if raw.Statusbar.Items != nil {
 		s.StatusbarItems = raw.Statusbar.Items
 	}
-	return s, nil
+	return s
 }

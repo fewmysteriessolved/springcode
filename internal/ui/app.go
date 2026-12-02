@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -16,10 +17,12 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/usage"
 )
 
 // Deps is everything the UI needs from the rest of the program.
@@ -52,9 +55,36 @@ type Deps struct {
 	// Skills are every discovered skill, disabled ones too; /skills turns
 	// them on and off.
 	Skills []skills.Skill
-	// Notes are shown in the chat at startup (skipped agent and skill files).
+	// Saved are the project's saved "always" answers; nil means none.
+	Saved *permission.Saved
+	// Notes are shown in the chat at startup (skipped agent and skill files,
+	// unreadable saved answers).
 	Notes []string
+	// StartInstructions starts fetching the URLs of the instructions; nil
+	// means none. It runs off the UI loop, after the first frame.
+	StartInstructions func()
+	// Usage is the usage log; nil records nothing. Providers the UI makes
+	// are wrapped with it, and quitting flushes it.
+	Usage *usage.Log
+	// Windows caches context windows; nil means a cache of its own.
+	Windows *tokens.Windows
+	// Compact runs a manual /compact. When nil, Agent.Compact is used. Tests
+	// fake it.
+	Compact func(ctx context.Context, out chan<- agent.Event) error
 }
+
+// StopTurn cancels the turn m is running, if any. main calls it when the
+// program ended without a quit (a signal), so the request's usage is
+// still written by the deferred flush.
+func StopTurn(m tea.Model) {
+	if a, ok := m.(*app); ok && a.cancel != nil {
+		a.cancel()
+	}
+}
+
+// NoteMsg shows its text as a note in the chat. Other goroutines send it
+// with Program.Send.
+type NoteMsg string
 
 // agentMsg carries one agent event into the Bubble Tea loop.
 type agentMsg struct{ ev agent.Event }
@@ -74,14 +104,18 @@ type app struct {
 	cancel    context.CancelFunc
 	events    chan agent.Event
 
-	mode          string // modeBuild, modePlan or a primary agent's name
-	applied       string // the mode the agent was last set up for
-	base          baseAgent
-	agentRef      string // model ref a primary agent switched to; "" none
-	sidebarHidden bool   // /sidebar toggle, this run only
-	statusbarOff  bool   // /statusbar toggle, this run only
-	slashSel      int    // selected row of the slash list
-	slashOff      string // input text for which esc closed the slash list
+	mode          string      // modeBuild, modePlan or a primary agent's name
+	applied       string      // the mode the agent was last set up for
+	plain         baseAgent   // the setup before any agent's settings, see plainSetup
+	saved         baseAgent   // the setup to restore when the entered agent is left
+	entered       bool        // an agent's settings are applied over plain (not BUILD's)
+	entry         *agents.Def // that agent
+	pinned        bool        // the Runner was given plain at startup (BUILD has settings)
+	agentRef      string      // model ref an agent switched to; "" none
+	sidebarHidden bool        // /sidebar toggle, this run only
+	statusbarOff  bool        // /statusbar toggle, this run only
+	slashSel      int         // selected row of the slash list
+	slashOff      string      // input text for which esc closed the slash list
 	menu          *cmdMenu
 	exitArmed     bool // first idle ctrl+c pressed
 	exitSeq       int  // counts armings, so a stale timer is ignored
@@ -112,6 +146,9 @@ type app struct {
 	pickDefault  bool              // the model picker chooses the default model
 	pendingRules map[string]string // /config permission changes waiting for the turn to end
 	skv          *skillsView       // open /skills box
+	pmv          *permissionsView  // open /permissions box
+	stv          *statsView        // open /stats screen
+	statsSeq     int               // counts stats reads for the whole run, so no old result matches a new screen
 	skillsDirty  bool              // a /skills change waits for the turn to end
 
 	subs        map[string]*item  // sub-agent rows by ID
@@ -125,6 +162,18 @@ type app struct {
 	lastKey     time.Time         // last key typed into the input; zero after a send
 	armTicking  bool              // an arming timer for an unarmed prompt is pending
 	armSeq      int               // counts arming timers, so a stale one is ignored
+
+	windows       *tokens.Windows
+	quitCh        chan struct{} // closed when the app quits: goroutines sending events give up
+	quitOnce      sync.Once
+	compacting    bool // the running activity is a manual compaction, not a turn
+	compactLater  bool // /compact typed during a turn: it runs when the turn ends
+	autoAfterComp bool // an auto-turn waits for the compaction that follows the turn
+	otherReq      int  // tokens of the visible compactions' own requests, for the sidebar
+
+	restoring  bool        // an undo or redo is writing files: sends wait
+	afterIdle  string      // "undo" or "redo" typed while a turn runs: it follows the turn
+	undoInputs []undoInput // what undos put in the input, newest last
 
 	// sessionTitle is copied from the agent's session on the UI goroutine
 	// (on load and on each agent event), never read from the session while a
@@ -156,6 +205,19 @@ func New(d Deps) tea.Model {
 		now:          time.Now,
 	}
 	a.chat.now = func() time.Time { return a.now() }
+	a.quitCh = make(chan struct{})
+	a.windows = d.Windows
+	if a.windows == nil {
+		a.windows = &tokens.Windows{}
+	}
+	if d.Runner != nil {
+		// main gives the Runner the plain setup when `build` has settings of
+		// its own, which Agent then has applied.
+		if b := d.Runner.Base(); b != nil {
+			a.pinned = true
+			a.plain = baseAgent{tools: b.Tools, extra: b.Extra, rules: b.Rules}
+		}
+	}
 	if d.StartTracker == nil {
 		a.filesErr = errNoTracker
 	}
@@ -163,6 +225,7 @@ func New(d Deps) tea.Model {
 	for _, n := range d.Notes {
 		a.chat.items = append(a.chat.items, &item{kind: itemNote, text: n})
 	}
+	a.pendingNote()
 	return a
 }
 
@@ -180,13 +243,33 @@ func (a *app) Init() tea.Cmd {
 		a.deps.MCP.StartAll()
 		cmds = append(cmds, a.waitMCP())
 	}
-	cmds = append(cmds, a.waitSub(), a.waitLoad())
+	cmds = append(cmds, a.waitSub(), a.waitLoad(), a.loadInstructions())
 	if a.deps.Window == 0 && a.deps.Config != nil {
 		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
-			cmds = append(cmds, windowCmd(a.modelRef, m, p))
+			cmds = append(cmds, a.windowCmd(a.modelRef, m, p))
 		}
 	}
 	return tea.Batch(cmds...)
+}
+
+// instructionsMsg says the instruction files were read at startup.
+type instructionsMsg struct{}
+
+// loadInstructions reads the instruction files off the UI loop, so the
+// sidebar counts them before the first message. It waits for the URLs (at
+// most 5 s); Update never does.
+func (a *app) loadInstructions() tea.Cmd {
+	ag, start := a.deps.Agent, a.deps.StartInstructions
+	if ag == nil || ag.Instructions == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		if start != nil {
+			start()
+		}
+		ag.LoadInstructions(context.Background())
+		return instructionsMsg{}
+	}
 }
 
 // chatWidth is the width available to the chat column.
@@ -299,13 +382,29 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.width, a.height = m.Width, m.Height
 		a.layout()
 		return a, nil
+	case NoteMsg:
+		a.note(string(m))
+		return a, nil
 	case windowMsg:
 		if m.ref == a.modelRef {
 			a.deps.Window = m.n
 		}
 		return a, nil
+	case instructionsMsg:
+		// Until a turn reports the server's count, the meter is an estimate.
+		if !a.running {
+			a.usage = a.estimateUsage()
+		}
+		return a, nil
 	case trackerMsg:
 		a.tracker, a.trackerReady = m.tracker, true
+		if m.tracker != nil && a.deps.Agent != nil {
+			// No turn runs yet: messages wait for the tracker. Sub-agents
+			// copy Snap when they start.
+			t := m.tracker
+			a.deps.Agent.Snap = func(ctx context.Context) (string, error) { return t.Take(ctx, "step") }
+			a.deps.Agent.SnapAt = func(ctx context.Context) (string, int64, int64, error) { return t.TakeAt(ctx, "step") }
+		}
 		if m.err != nil {
 			a.filesErr = fmt.Errorf("modified files unavailable: %s", trackerReason(m.err))
 		}
@@ -340,6 +439,11 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a.onAgent(m.ev)
 	case subMsg:
 		return a.onSub(m.ev)
+	case opDoneMsg:
+		return a.onOpDone(m)
+	case statsMsg:
+		a.onStatsMsg(m)
+		return a, nil
 	case loadMsg:
 		a.queuePerm(&permDialog{load: &m.ask})
 		return a, a.waitLoad()
@@ -372,7 +476,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // the event itself; follow is dropped when it leaves the bottom so new output
 // does not yank the view back down, and restored once it reaches the bottom.
 func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.menu != nil {
+	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.pmv != nil || a.stv != nil || a.menu != nil {
 		return a, nil // an open box owns the screen; the chat is not visible
 	}
 	var cmd tea.Cmd
@@ -412,8 +516,15 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.onConfigKey(m)
 	case a.skv != nil:
 		return a.onSkillsKey(m)
+	case a.pmv != nil:
+		return a.onPermissionsKey(m)
+	case a.stv != nil:
+		return a.onStatsKey(m)
 	case a.menu != nil:
 		return a.onMenuKey(m)
+	}
+	if key == "shift+tab" {
+		return a, a.setManual(!a.manual())
 	}
 	if cmds, open := a.slashCmds(); open {
 		if cmd, handled := a.onSlashKey(m, cmds); handled {
@@ -444,6 +555,11 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 	case "esc":
+		if a.restoring {
+			// Stopping half way would leave half-restored files.
+			a.note("restoring files: wait")
+			return a, nil
+		}
 		// Esc interrupts the turn: thinking and tool processing stop at once.
 		if a.running && !a.cancelled {
 			return a, a.cancelTurn()
@@ -532,6 +648,10 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 		return a, cmd
 	}
 	at := a.deps.Runner != nil && strings.HasPrefix(text, "@")
+	if a.restoring {
+		a.note("busy: restoring files")
+		return a, nil
+	}
 	if a.running && !at {
 		return a, nil
 	}
@@ -541,6 +661,9 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 			a.queued = true
 			a.note("waiting for snapshot…")
 		}
+		return a, nil
+	}
+	if !a.beforeNewWork(at) {
 		return a, nil
 	}
 	if at {
@@ -627,33 +750,48 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		a.speed.active = false
 		a.chat.Apply(e)
 		auto := a.autoPending && !a.cancelled && !a.stopped && e.Err == nil
-		a.autoPending = false
-		a.subCalls = nil // a call cancelled before its end never gets a row
-		a.running, a.cancelled = false, false
-		if a.cancel != nil {
-			a.cancel()
-			a.cancel = nil
-		}
-		a.dropParentPerms()
-		modeCmd := a.applyMode()
-		a.applyPendingRules()
-		if a.skillsDirty {
-			a.applySkills()
-		}
-		a.refresh()
-		cmds := []tea.Cmd{a.refreshFiles(), modeCmd}
-		if auto {
+		later := a.compactLater && !a.cancelled && !e.Interrupted
+		a.compactLater = false
+		cmds := a.endActivity()
+		switch {
+		case later:
+			// The /compact typed during the turn; an auto-turn follows it.
+			a.autoAfterComp = auto
+			cmds = append(cmds, a.startCompact())
+		case auto:
 			// A model-launched sub-agent finished during the turn after
 			// its last request: answer it now.
 			cmds = append(cmds, a.startTurn(""))
 		}
 		return a, tea.Batch(cmds...)
+	case agent.CompactEvent:
+		a.chat.Apply(ev)
+		if !e.Running {
+			if e.Err == nil {
+				a.otherReq += e.Request
+				a.usage = a.estimateUsage()
+			}
+			if !a.compacting {
+				a.chat.startWaiting() // the turn goes on with its request
+			}
+		}
+		a.refresh()
+		return a, a.wait(a.events)
+	case compactDoneEvent:
+		return a.onCompactDone(e)
 	case agent.ReasoningEvent:
 		a.speed.delta(a.now(), len(e.Text), false)
 		a.chat.AddReasoning(e.Text)
 		return a, a.wait(a.events) // no re-render: the spinner tick redraws
+	case agent.RetryEvent:
+		// The request starts over after the wait: its timers too.
+		a.speed.begin(a.now().Add(e.Delay))
+		a.chat.Apply(ev)
+		a.refresh()
+		return a, a.wait(a.events)
 	case agent.ToolArgsEvent:
 		// First tool args count as the first visible output.
+		a.chat.clearRetry()
 		a.speed.delta(a.now(), e.Bytes, true)
 		return a, a.wait(a.events) // no re-render: the spinner tick redraws
 	case agent.TextEvent:

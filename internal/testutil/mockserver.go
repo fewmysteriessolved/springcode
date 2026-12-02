@@ -25,7 +25,7 @@ func (m *MockServer) Requests() [][]byte {
 	return append([][]byte(nil), m.reqs...)
 }
 
-// NewMock starts a server. Each script is the list of SSE `data:` payloads
+// NewMock starts a server. Only POST requests count. Each script is the list of SSE `data:` payloads
 // served for one request, in order. Requests beyond the scripts get a 500.
 // The server is closed when the test ends.
 func NewMock(t *testing.T, script ...[]string) *MockServer {
@@ -33,6 +33,12 @@ func NewMock(t *testing.T, script ...[]string) *MockServer {
 	m := &MockServer{}
 	n := 0
 	m.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			// Not a model request: the window lookup of LM Studio's models
+			// endpoint, for one. It is neither counted nor answered.
+			http.NotFound(w, r)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		m.mu.Lock()
 		m.reqs = append(m.reqs, body)

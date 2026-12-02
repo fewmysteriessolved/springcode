@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/agents"
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/testutil"
@@ -477,12 +478,12 @@ func TestNoNestedSubagentTool(t *testing.T) {
 	}
 	req := muse.requests()[0]
 	names := reqToolNames(req)
-	for _, bad := range []string{"subagent", "write", "srv_do"} {
+	for _, bad := range []string{"subagent", "write", "edit", "srv_do"} {
 		if contains(names, bad) {
 			t.Errorf("child offered %q: %v", bad, names)
 		}
 	}
-	for _, good := range []string{"read", "edit", "other_do"} {
+	for _, good := range []string{"read", "grep", "other_do"} {
 		if !contains(names, good) {
 			t.Errorf("child lacks %q: %v", good, names)
 		}
@@ -708,7 +709,7 @@ func TestChildPermissionsOverlay(t *testing.T) {
 	a, dir := newAgent(t, testutil.NewMock(t), nil)
 	steps := [][]provider.ToolCall{
 		{{ID: "s1", Name: "shell", Args: `{"command":"echo hi"}`}},
-		{{ID: "r1", Name: "read", Args: `{"path":"a.txt"}`}},
+		{{ID: "r1", Name: "grep", Args: `{"pattern":"hello"}`}},
 		{{ID: "w1", Name: "write", Args: `{"path":"b.txt","content":"one"}`}},
 		{{ID: "w2", Name: "write", Args: `{"path":"c.txt","content":"two"}`}},
 	}
@@ -719,17 +720,19 @@ func TestChildPermissionsOverlay(t *testing.T) {
 		return textReply("done")
 	}}
 	def := museDef()
-	def.Permission = map[string]string{"bash": "allow", "read": "deny"}
+	def.Rules = []permission.Rule{{Action: "shell", Resource: "*", Effect: "allow"}, {Action: "grep", Resource: "*", Effect: "deny"}}
 	var r *Runner
 	var asked atomic.Int32
 	var bad atomic.Value
 	r = newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
 	col := collect(t, r, func(e SubEvent, p PermissionEvent) {
 		asked.Add(1)
-		if e.Agent != "muse" || p.Action != "write" || p.ID != "w1" {
+		if e.Agent != "muse" || p.Action != "edit" || p.ID != "w1" {
 			bad.Store(toJSON(e))
 		}
-		r.Allow(e.ID, p.Action) // "always", for this agent only
+		if err := r.Always(e.ID, p.Asks); err != nil { // for this agent only
+			bad.Store(err.Error())
+		}
 		p.Reply <- true
 	})
 	id, err := r.Start(context.Background(), "muse", "d", "p", "", true)
@@ -748,14 +751,14 @@ func TestChildPermissionsOverlay(t *testing.T) {
 		t.Errorf("shell result = %q", got)
 	}
 	if got := toolResult(reqs[2], "r1"); got != "denied by config" {
-		t.Errorf("read result = %q", got)
+		t.Errorf("grep result = %q", got)
 	}
 	for _, f := range []string{"b.txt", "c.txt"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
 			t.Errorf("%s not written: %v", f, err)
 		}
 	}
-	if a.Rules.Decide("shell", "") != "ask" || a.Rules.Decide("read", "") != "allow" || a.Rules.Decide("write", "") != "ask" {
+	if decide(a.Rules, "shell", "") != "ask" || decide(a.Rules, "grep", "") != "allow" || decide(a.Rules, "write", "") != "ask" {
 		t.Error("the child's rules leaked into the parent's")
 	}
 }
@@ -945,7 +948,7 @@ func TestEmptyAutoTurnSkipped(t *testing.T) {
 
 func TestChildDoesNotInheritAlways(t *testing.T) {
 	a, _ := newAgent(t, testutil.NewMock(t), nil)
-	a.Rules.Allow("shell") // "always" for the main agent
+	_ = a.Rules.Always([]permission.Request{{Action: "shell"}}) // "always" for the main agent
 	muse := &fakeProv{reply: func(_ context.Context, n int, _ provider.Request) []provider.Event {
 		if n == 0 {
 			return callsReply(provider.ToolCall{ID: "s1", Name: "shell", Args: `{"command":"echo hi"}`})
@@ -968,7 +971,7 @@ func TestChildDoesNotInheritAlways(t *testing.T) {
 	if got := toolResult(muse.requests()[1], "s1"); got != "user denied permission" {
 		t.Fatalf("shell result = %q", got)
 	}
-	if a.Rules.Decide("shell", "") != "allow" {
+	if decide(a.Rules, "shell", "") != "allow" {
 		t.Fatal("parent lost its grant")
 	}
 }
@@ -1078,5 +1081,184 @@ func TestCloseWithinBounded(t *testing.T) {
 	close(stuck)
 	if !r.CloseWithin(5 * time.Second) {
 		t.Fatal("not closed once the sub-agent let go")
+	}
+}
+
+// A sub-agent's shell answer is the project's: every agent has it. Its session
+// grants stay its own.
+func TestSubagentSharesSavedNotSession(t *testing.T) {
+	data := t.TempDir()
+	saved, err := permission.OpenSaved(data, "/p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	mode := new(permission.Mode)
+	mode.SetManual(true)
+	a.Rules = permission.NewRules(mode, permission.Set{}, saved)
+	muse := &fakeProv{reply: func(_ context.Context, n int, _ provider.Request) []provider.Event {
+		switch n {
+		case 0:
+			return callsReply(provider.ToolCall{ID: "s1", Name: "shell", Args: `{"command":"echo hi"}`},
+				provider.ToolCall{ID: "w1", Name: "write", Args: `{"path":"b.txt","content":"one"}`},
+				provider.ToolCall{ID: "w2", Name: "write", Args: `{"path":"c.txt","content":"two"}`})
+		case 2:
+			return callsReply(provider.ToolCall{ID: "s2", Name: "shell", Args: `{"command":"echo again"}`},
+				provider.ToolCall{ID: "w3", Name: "write", Args: `{"path":"d.txt","content":"three"}`})
+		}
+		return textReply("done")
+	}}
+	var r *Runner
+	var mu sync.Mutex
+	var asked []string
+	r = newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, func(e SubEvent, p PermissionEvent) {
+		mu.Lock()
+		asked = append(asked, p.ID)
+		mu.Unlock()
+		if err := r.Always(e.ID, p.Asks); err != nil {
+			t.Error(err)
+		}
+		p.Reply <- true
+	})
+	for range 2 {
+		id, err := r.Start(context.Background(), "muse", "d", "p", "", true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		col.waitDone(t, id)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if got := strings.Join(asked, " "); got != "s1 w1 w3" {
+		t.Errorf("asked %s", got)
+	}
+	if decide(a.Rules, "shell", "echo x") != "allow" || decide(a.Rules, "shell", "ls") != "ask" || decide(a.Rules, "edit", "x") != "ask" {
+		t.Error("the main agent's rules are wrong")
+	}
+	if err := saved.Remove(saved.Rules()[0]); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.children {
+		if decide(c.ag.Rules, "shell", "echo x") != "ask" {
+			t.Error("a sub-agent keeps the removed answer")
+		}
+	}
+}
+
+func TestAlwaysUnknownSubagent(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	r := newRunner(t, a, nil, nil, 1, nil)
+	if r.Always("nosuch", []permission.Request{{Action: "edit"}}) == nil {
+		t.Error("no error")
+	}
+}
+
+// Sub-agents start from the plain config rules, never from agents.build's.
+func TestSubagentIgnoresBuildRules(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	plain := Base{Tools: a.Tools, Rules: a.Rules}
+	a.Rules = a.Rules.With([]permission.Rule{{Action: "shell", Resource: "*", Effect: "deny"}})
+	a.Prompt, a.Steps = "build prompt", 3
+	t05 := 0.5
+	a.Temperature = &t05
+	muse := &fakeProv{reply: func(_ context.Context, n int, _ provider.Request) []provider.Event {
+		if n == 0 {
+			return callsReply(provider.ToolCall{ID: "s1", Name: "shell", Args: `{"command":"echo hi"}`})
+		}
+		return textReply("done")
+	}}
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	r.SetBase(&plain)
+	col := collect(t, r, nil)
+	id, err := r.Start(context.Background(), "muse", "d", "p", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.waitDone(t, id)
+	ag := r.children[id].ag
+	if ag.Prompt != "You are muse." || ag.Steps != agents.DefaultSteps || ag.Temperature != nil {
+		t.Errorf("prompt %q steps %d temperature %v", ag.Prompt, ag.Steps, ag.Temperature)
+	}
+	// Plain rules ask (and collect denies); build's deny would say so.
+	if got := toolResult(muse.requests()[1], "s1"); got != "user denied permission" {
+		t.Errorf("shell result = %q", got)
+	}
+	if r.Base() != &plain {
+		t.Error("Base")
+	}
+}
+
+func TestTemperatureInRequests(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	main := &fakeProv{reply: func(context.Context, int, provider.Request) []provider.Event { return textReply("ok") }}
+	a.Provider = main
+	t07 := 0.7
+	a.Temperature = &t07
+	for range run(context.Background(), a, "hi") {
+	}
+	a.Temperature = nil
+	for range run(context.Background(), a, "again") {
+	}
+	reqs := main.requests()
+	if len(reqs) != 2 || reqs[0].Temperature == nil || *reqs[0].Temperature != 0.7 || reqs[1].Temperature != nil {
+		t.Fatalf("%+v", reqs)
+	}
+	// A sub-agent uses its own definition's.
+	muse := &fakeProv{reply: func(context.Context, int, provider.Request) []provider.Event { return textReply("done") }}
+	def := museDef()
+	t0 := 0.0
+	def.Temperature = &t0
+	a.Temperature = &t07
+	r := newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, nil)
+	id, err := r.Start(context.Background(), "muse", "d", "p", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.waitDone(t, id)
+	if got := muse.requests()[0].Temperature; got == nil || *got != 0 {
+		t.Errorf("sub-agent temperature %v", got)
+	}
+}
+
+// I4: an error about a model made by a reference names it as written.
+func TestSubagentModelErrorsHideReference(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	def := museDef()
+	def.Model, def.ModelWritten = "secretprov/secretmodel", "{env:MUSE_MODEL}"
+	leak := errors.New(`unknown model "secretmodel" for provider "secretprov"`)
+	r := newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{}, 3, func(context.Context, string) error { return leak })
+	_, err := r.Start(context.Background(), "muse", "d", "p", "", true)
+	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "{env:MUSE_MODEL}") {
+		t.Errorf("Start: %v", err)
+	}
+	// Resolving works, loading fails.
+	r2 := newRunner(t, a, []agents.Def{def}, map[string]provider.Provider{"secretprov/secretmodel": &fakeProv{reply: func(context.Context, int, provider.Request) []provider.Event { return textReply("x") }}}, 3,
+		func(context.Context, string) error { return leak })
+	col := collect(t, r2, nil)
+	id, err := r2.Start(context.Background(), "muse", "d", "p", "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	col.waitDone(t, id)
+	res := r2.TakeResults()
+	if len(res) != 1 || strings.Contains(res[0].Content, "secret") || !strings.Contains(res[0].Content, "{env:MUSE_MODEL}") {
+		t.Errorf("report %+v", res)
+	}
+}
+
+// A Runner without a way to resolve models still doesn't print a reference's value.
+func TestNoResolverErrorHidesReference(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	def := museDef()
+	def.Model, def.ModelWritten = "secretprov/secretmodel", "{env:MUSE_MODEL}"
+	r := NewRunner(RunnerOptions{Defs: []agents.Def{def}, Parent: a, Store: session.Store{Root: filepath.Join(a.Dir, ".sessions")}})
+	t.Cleanup(r.Close)
+	_, err := r.Start(context.Background(), "muse", "d", "p", "", true)
+	if err == nil || strings.Contains(err.Error(), "secret") || !strings.Contains(err.Error(), "{env:MUSE_MODEL}") {
+		t.Errorf("%v", err)
 	}
 }

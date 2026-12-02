@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"github.com/charmbracelet/glamour"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/tokens"
 )
 
 const (
@@ -23,9 +26,11 @@ const (
 	itemAssistant
 	itemTool
 	itemNote
-	itemThink // per-request timing row; collapsible when it holds reasoning
-	itemGroup // consecutive read-only tool calls, collapsible
-	itemAgent // a sub-agent: one row, collapsible to its transcript
+	itemThink   // per-request timing row; collapsible when it holds reasoning
+	itemGroup   // consecutive read-only tool calls, collapsible
+	itemAgent   // a sub-agent: one row, collapsible to its transcript
+	itemCompact // a summary of the conversation: running, then collapsible to the summary
+	itemUndo    // an undo or redo: the label, collapsible to the files, then extra lines
 )
 
 // thinkMaxLines caps an expanded reasoning text.
@@ -58,6 +63,9 @@ type item struct {
 	reasoning string  // think row: the request's reasoning text (UI only)
 	children  []*item // group: tool calls and think rows, in order
 	sub       *subAgent
+	summary   string   // compact row: the summary, shown as markdown when open
+	files     []string // undo row: the restored paths, shown when open
+	lines     []string // undo row: lines that always show under it
 
 	// markdown render cache for assistant items
 	cacheWidth int
@@ -76,15 +84,71 @@ type chat struct {
 	waitSince time.Time
 	now       func() time.Time // injectable clock; nil means time.Now
 
+	retry *retryRow // the request failed and is waiting to be sent again
+	draft []*item   // the assistant text of the request in flight: a retry takes it back
+
 	dir        string          // project dir: tool paths under it are shown relative
 	reasonBuf  strings.Builder // reasoning of the request in flight
 	sel        int             // 1 + index of the selected collapsible row; 0 none
 	cursorLine int             // first view line of the cursor row, set by View
 }
 
+// retryRow is the wait before a failed request is sent again.
+type retryRow struct {
+	until        time.Time
+	attempt, max int
+	reason       string
+}
+
+// text is "retrying in 4s (2/10)": whole seconds, rounded up, never below
+// 0. With no fixed number of tries (no network) it is "(12)".
+func (r *retryRow) text(now time.Time) string {
+	secs := max(int((r.until.Sub(now)+time.Second-1)/time.Second), 0)
+	n := itoa(r.attempt)
+	if r.max > 0 {
+		n += "/" + itoa(r.max)
+	}
+	return fmt.Sprintf("retrying in %ds (%s)", secs, n)
+}
+
+// clearRetry removes the retry row: the next attempt is streaming.
+func (c *chat) clearRetry() { c.retry = nil }
+
+// dropPartial takes back what the failed request showed: every row of its
+// text, wherever other rows landed meanwhile, and its reasoning. The other
+// rows keep their order and the cursor stays on its row. (Tool-call
+// fragments are never shown.)
+func (c *chat) dropPartial() {
+	c.reasonBuf.Reset()
+	if len(c.draft) == 0 {
+		return
+	}
+	gone := map[*item]bool{}
+	for _, it := range c.draft {
+		gone[it] = true
+	}
+	c.draft = nil
+	var sel *item
+	if i := c.Selected(); i >= 0 {
+		sel = c.items[i]
+	}
+	kept := c.items[:0:0]
+	for _, it := range c.items {
+		if !gone[it] {
+			kept = append(kept, it)
+		}
+	}
+	c.items, c.sel = kept, 0
+	for i, it := range c.items {
+		if it == sel {
+			c.sel = i + 1
+		}
+	}
+}
+
 // reset replaces the transcript (resume, /new) and clears the cursor.
 func (c *chat) reset(items []*item) {
-	c.items, c.sel, c.waiting = items, 0, false
+	c.items, c.sel, c.waiting, c.retry, c.draft = items, 0, false, nil, nil
 	c.reasonBuf.Reset()
 }
 
@@ -105,6 +169,7 @@ func (c *chat) AddUser(text string) {
 func (c *chat) startWaiting() {
 	c.waiting, c.waitSince = true, c.clock()
 	c.reasonBuf.Reset()
+	c.draft = nil
 }
 
 // tools yields every tool item, including those inside groups.
@@ -154,8 +219,16 @@ func (c *chat) addTool(t *item) {
 
 func (c *chat) Apply(ev agent.Event) {
 	switch ev.(type) {
-	case agent.TextEvent, agent.ToolStartEvent, agent.TurnDoneEvent:
+	case agent.TextEvent:
 		c.waiting = false
+		c.retry = nil
+	case agent.ToolStartEvent, agent.TurnDoneEvent:
+		c.waiting = false
+		c.retry = nil
+		c.draft = nil // the request's text is final
+	case agent.UsageEvent:
+		c.retry = nil
+		c.draft = nil
 	case agent.ToolEndEvent:
 		defer func() {
 			if !c.toolRunning() {
@@ -164,12 +237,22 @@ func (c *chat) Apply(ev agent.Event) {
 		}()
 	}
 	switch e := ev.(type) {
+	case agent.CompactEvent:
+		c.applyCompact(e)
+	case agent.RetryEvent:
+		// The next attempt replaces this request as a whole.
+		c.dropPartial()
+		until := c.clock().Add(e.Delay)
+		c.retry = &retryRow{until: until, attempt: e.Attempt, max: e.Max, reason: oneLine(e.Reason)}
+		c.waiting, c.waitSince = true, until
 	case agent.TextEvent:
 		if n := len(c.items); n > 0 && c.items[n-1].kind == itemAssistant && !c.items[n-1].final {
 			c.items[n-1].text += e.Text
 			return
 		}
-		c.items = append(c.items, &item{kind: itemAssistant, text: e.Text})
+		it := &item{kind: itemAssistant, text: e.Text}
+		c.items = append(c.items, it)
+		c.draft = append(c.draft, it)
 	case agent.ToolStartEvent:
 		c.finishAssistant()
 		c.addTool(&item{kind: itemTool, id: e.ID, name: e.Name, running: true})
@@ -186,11 +269,78 @@ func (c *chat) Apply(ev agent.Event) {
 		})
 	case agent.TurnDoneEvent:
 		c.finishAssistant()
+		c.dropRunningCompact()
 		switch {
 		case e.Interrupted:
 			c.items = append(c.items, &item{kind: itemNote, text: "[interrupted]"})
 		case e.Err != nil:
 			c.items = append(c.items, &item{kind: itemNote, text: "✗ " + e.Err.Error()})
+		}
+	}
+}
+
+// applyCompact shows a compaction: a running row while the summary is
+// written, which then becomes the collapsible row. A failure is one dim row
+// (a cancel and a quiet failure, which the end of the turn reports, leave
+// none).
+func (c *chat) applyCompact(e agent.CompactEvent) {
+	if e.Running {
+		c.waiting, c.retry = false, nil
+		c.finishAssistant()
+		c.items = append(c.items, &item{kind: itemCompact, running: true})
+		return
+	}
+	var row *item
+	for _, it := range c.items {
+		if it.kind == itemCompact && it.running {
+			row = it
+		}
+	}
+	if e.Err == nil {
+		if row == nil {
+			row = &item{kind: itemCompact}
+			c.items = append(c.items, row)
+		}
+		row.running = false
+		row.text = tokens.CompactLabel(e.Before, e.After, e.Estimated)
+		row.summary = e.Summary
+		return
+	}
+	if row != nil {
+		c.removeItem(row)
+	}
+	if !errors.Is(e.Err, context.Canceled) && !e.Quiet {
+		c.items = append(c.items, &item{kind: itemNote, text: "compaction failed: " + agent.FailReason(e.Err)})
+	}
+}
+
+// dropRunningCompact removes a row whose compaction never reported its end
+// (the turn ended first).
+func (c *chat) dropRunningCompact() {
+	for _, it := range c.items {
+		if it.kind == itemCompact && it.running {
+			c.removeItem(it)
+			return
+		}
+	}
+}
+
+// removeItem takes a top-level row out; the cursor stays on its row.
+func (c *chat) removeItem(gone *item) {
+	var sel *item
+	if i := c.Selected(); i >= 0 {
+		sel = c.items[i]
+	}
+	kept := c.items[:0:0]
+	for _, it := range c.items {
+		if it != gone {
+			kept = append(kept, it)
+		}
+	}
+	c.items, c.sel = kept, 0
+	for i, it := range c.items {
+		if it == sel {
+			c.sel = i + 1
 		}
 	}
 }
@@ -240,7 +390,10 @@ func (c *chat) finishAssistant() {
 
 // AddReasoning collects reasoning text of the request in flight. It is shown
 // only when its think row is expanded, and never stored or sent anywhere.
-func (c *chat) AddReasoning(text string) { c.reasonBuf.WriteString(text) }
+func (c *chat) AddReasoning(text string) {
+	c.retry = nil
+	c.reasonBuf.WriteString(text)
+}
 
 // AddThink adds the request's timing row and attaches its reasoning. A
 // request that produced no text lands inside a trailing tool group, so a run
@@ -279,6 +432,10 @@ func (c *chat) collapsible(it *item) bool {
 		return it.reasoning != ""
 	case itemAgent:
 		return true
+	case itemCompact:
+		return !it.running && it.summary != ""
+	case itemUndo:
+		return len(it.files) > 0
 	}
 	return false
 }
@@ -362,11 +519,15 @@ func (c *chat) View(width int) string {
 		b.WriteString(row)
 		lines += strings.Count(row, "\n")
 	}
-	if c.waiting {
+	if c.waiting || c.retry != nil {
 		if len(c.items) > 0 {
 			b.WriteString("\n\n")
 		}
-		b.WriteString(c.thinkingRow())
+		if c.retry != nil {
+			b.WriteString(c.retryRow(width))
+		} else {
+			b.WriteString(c.thinkingRow())
+		}
 	}
 	return b.String()
 }
@@ -379,6 +540,17 @@ func (c *chat) thinkingRow() string {
 		text += fmt.Sprintf(" %ds", s)
 	}
 	return "  " + styleSpin.Render(c.frame) + " " + styleDim.Render(text)
+}
+
+// retryRow is "  ⠋ retrying in 4s (2/10): reason". The countdown comes from
+// the clock at each redraw, so it only costs anything while it is visible.
+func (c *chat) retryRow(width int) string {
+	r := c.retry
+	text := r.text(c.clock())
+	if r.reason != "" {
+		text += ": " + r.reason
+	}
+	return "  " + styleSpin.Render(c.frame) + " " + styleDim.Render(truncate(text, max(width-4, 10)))
 }
 
 func (c *chat) render(it *item, width int) string {
@@ -395,8 +567,55 @@ func (c *chat) render(it *item, width int) string {
 		return c.renderGroup(it, width)
 	case itemAgent:
 		return c.renderAgent(it, width)
+	case itemCompact:
+		return c.renderCompact(it, width)
+	case itemUndo:
+		return c.renderUndo(it, width)
 	}
 	return c.renderTool(it, width, "  ")
+}
+
+// renderCompact is "compacting…" with the spinner while it runs, then the
+// row with its label; open, the summary follows as markdown under a dim
+// label.
+func (c *chat) renderCompact(it *item, width int) string {
+	if it.running {
+		return "  " + styleSpin.Render(c.frame) + " " + styleDim.Render("compacting…")
+	}
+	row := "  " + styleDim.Render(marker(it.summary != "", it.open)+it.text)
+	if !it.open || it.summary == "" {
+		return row
+	}
+	w := max(width-6, 10)
+	if it.cacheOut == "" || it.cacheWidth != w || it.cacheText != it.summary {
+		out := wrap(it.summary, w)
+		if md, err := renderMarkdown(it.summary, w); err == nil {
+			out = strings.Trim(md, "\n")
+		}
+		it.cacheWidth, it.cacheText, it.cacheOut = w, it.summary, out
+	}
+	out := []string{row, "    " + styleDim.Render("summary")}
+	for _, l := range splitLines(it.cacheOut) {
+		out = append(out, "    "+l)
+	}
+	return joinLines(out)
+}
+
+// renderUndo is the undo row: "▸ undone: 3 files restored"; open, the files
+// follow. The extra lines (what was not restored, why only messages) always
+// show.
+func (c *chat) renderUndo(it *item, width int) string {
+	w := max(width-6, 10)
+	out := []string{"  " + styleDim.Render(truncate(marker(len(it.files) > 0, it.open)+it.text, max(width-4, 10)))}
+	if it.open {
+		for _, f := range it.files {
+			out = append(out, "    "+styleDim.Render(truncate(f, w)))
+		}
+	}
+	for _, l := range it.lines {
+		out = append(out, "    "+styleDim.Render(truncate(l, w)))
+	}
+	return joinLines(out)
 }
 
 // marker is ▸ / ▾ for a collapsible row, or nothing.

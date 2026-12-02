@@ -36,14 +36,14 @@ func TestMeasureScales(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 	// Through Measure.
-	m := Measure("abcdefgh", nil, nil, []provider.Message{{Content: "abcdefgh"}}, 100)
+	m := Measure("abcdefgh", "", nil, nil, []provider.Message{{Content: "abcdefgh"}}, 100)
 	if m.Total != 100 || m.System+m.Tools+m.Chat != 100 {
 		t.Fatalf("%+v", m)
 	}
 }
 
 func TestMeasureNoServer(t *testing.T) {
-	b := Measure("abcd", nil, nil, []provider.Message{
+	b := Measure("abcd", "", nil, nil, []provider.Message{
 		{Role: provider.Assistant, Content: "abcdefgh", ToolCalls: []provider.ToolCall{{ID: "1", Name: "bash", Args: `{"c":1}`}}},
 	}, 0)
 	if b.Total != b.System+b.Tools+b.Chat || b.System != 1 || b.Chat < 2+2 {
@@ -62,7 +62,7 @@ func TestMeasureToolsBy(t *testing.T) {
 		}
 		return "srv"
 	}
-	b := Measure("", tools, src, nil, 0)
+	b := Measure("", "", tools, src, nil, 0)
 	if b.ToolsBy["builtin"] == 0 || b.ToolsBy["srv"] == 0 || b.ToolsBy["builtin"]+b.ToolsBy["srv"] != b.Tools {
 		t.Fatalf("%+v", b)
 	}
@@ -129,6 +129,48 @@ func TestFmt(t *testing.T) {
 	for n, want := range map[int]string{950: "950", 1100: "1.1k", 18400: "18.4k", 32768: "32.8k", 0: "0"} {
 		if got := Fmt(n); got != want {
 			t.Errorf("Fmt(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+func TestMeasureInstructions(t *testing.T) {
+	chat := []provider.Message{{Content: "abcdefghijkl"}}
+	b := Measure("abcdefgh", "abcdefghijklmnop", nil, nil, chat, 0)
+	if b.System != 2 || b.Instructions != 4 || b.Chat != 3 || b.Total != 9 {
+		t.Fatalf("estimate %+v", b)
+	}
+	// Scaled to the server's count, the parts still sum to it.
+	for _, server := range []int{9, 10, 37, 1000, 5} {
+		s := Measure("abcdefgh", "abcdefghijklmnop", nil, nil, chat, server)
+		if s.Total != server || s.System+s.Instructions+s.Tools+s.Chat != server {
+			t.Fatalf("server %d: %+v", server, s)
+		}
+	}
+	s := Measure("abcdefgh", "abcdefghijklmnop", nil, nil, chat, 900)
+	if s.Instructions != 400 || s.System != 200 {
+		t.Fatalf("%+v", s)
+	}
+	// Without instructions nothing changes.
+	if n := Measure("abcdefgh", "", nil, nil, chat, 0); n.Instructions != 0 || n.Total != 5 {
+		t.Fatalf("%+v", n)
+	}
+}
+
+func TestScaleNeverNegative(t *testing.T) {
+	for s := 0; s <= 6; s++ {
+		for i := 0; i <= 6; i++ {
+			for tl := 0; tl <= 6; tl++ {
+				for c := 0; c <= 6; c++ {
+					for server := 1; server <= 12; server++ {
+						b := Breakdown{System: s, Instructions: i, Tools: tl, Chat: c, ToolsBy: map[string]int{"builtin": tl}}
+						scale(&b, server)
+						if b.System < 0 || b.Instructions < 0 || b.Tools < 0 || b.Chat < 0 || b.ToolsBy["builtin"] < 0 ||
+							b.System+b.Instructions+b.Tools+b.Chat != server || b.Total != server {
+							t.Fatalf("%d/%d/%d/%d to %d: %+v", s, i, tl, c, server, b)
+						}
+					}
+				}
+			}
 		}
 	}
 }

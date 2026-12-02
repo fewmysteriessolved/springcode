@@ -15,6 +15,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
+	"github.com/fewmysteriessolved/springcode/internal/usage"
 )
 
 // Sub-agent states, as SubStateEvent.State.
@@ -65,20 +66,24 @@ type RunnerOptions struct {
 	// if needed; the sub-agent waits as StateWaiting meanwhile. nil means
 	// always available. It is not called for agents without a model.
 	Ensure func(ctx context.Context, modelRef string) error
+	// Window is the context window of a model ref, without waiting; 0 is
+	// unknown. nil means unknown for agents with a model of their own.
+	Window func(modelRef string) int
 }
 
 // Runner runs the parent's sub-agents in the background: at most
 // MaxParallel at once, the rest queued in order. Its methods are safe for
 // concurrent use.
 type Runner struct {
-	opts RunnerOptions
-	defs map[string]agents.Def
+	opts      RunnerOptions
+	admission sync.Mutex // serializes admission side effects with shutdown
+	defs      map[string]agents.Def
 
 	mu       sync.Mutex
 	children map[string]*child
 	queue    []*child
 	running  int
-	results  []provider.Message
+	results  []Report
 	idle     chan struct{} // closed while nothing runs or waits
 	isIdle   bool
 	closed   bool
@@ -105,6 +110,7 @@ type child struct {
 	base context.Context // values of the Start ctx, never its cancellation
 
 	fromModel bool
+	step      int // the parent's step that launched (or last followed up) it
 	state     string
 	next      string             // the user text of the next run
 	inbox     []string           // follow-ups that arrived while it ran
@@ -147,11 +153,33 @@ func (r *Runner) Events() <-chan SubEvent { return r.events }
 // launches by the main model: CancelFromModel stops those. ctx only lends
 // its values; its cancellation does not stop the sub-agent.
 func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID string, fromModel bool) (string, error) {
+	return r.StartWith(ctx, def, description, prompt, sessionID, fromModel, nil)
+}
+
+// StartWith is Start for a launch that begins a step of the parent session
+// (an @name launch). begin is called once everything that can fail before
+// the sub-agent exists has been resolved (agent, model, session), and its
+// step is the one the sub-agent's report belongs to; a launch that fails
+// before that leaves no step and begins nothing. nil begin: the step the
+// launch happens in (the running turn's for the model, else the newest).
+func (r *Runner) StartWith(ctx context.Context, def, description, prompt, sessionID string, fromModel bool, begin func() (int, error)) (string, error) {
+	r.admission.Lock()
+	defer r.admission.Unlock()
 	if r.isClosed() {
 		return "", errClosed
 	}
 	if sessionID != "" {
-		return r.followUp(sessionID, prompt, fromModel)
+		step := r.launchStep(fromModel)
+		if begin != nil {
+			if !r.hasChild(sessionID) {
+				return "", fmt.Errorf("unknown sub-agent session %q", sessionID)
+			}
+			var err error
+			if step, err = begin(); err != nil {
+				return "", err
+			}
+		}
+		return r.followUp(sessionID, prompt, fromModel, step)
 	}
 	d, ok := r.defs[def]
 	if !ok || !d.IsSub() {
@@ -165,20 +193,36 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 	prov, model := p.Provider, p.Model
 	if d.Model != "" {
 		if r.opts.Resolve == nil {
-			return "", fmt.Errorf("agent %s: cannot resolve model %s", d.Name, d.Model)
+			return "", d.ModelError(fmt.Errorf("agent %s: cannot resolve model %s", d.Name, d.Model))
 		}
 		var err error
 		if prov, model, err = r.opts.Resolve(d.Model); err != nil {
-			return "", fmt.Errorf("agent %s: %w", d.Name, err)
+			return "", d.ModelError(fmt.Errorf("agent %s: %w", d.Name, err))
 		}
 	}
 	parentID := ""
 	if p.Session != nil {
-		parentID = p.Session.Meta.ID
+		parentID = p.Session.Metadata().ID
 	}
-	sess, err := r.opts.Store.NewChild(p.Dir, model, parentID, description)
+	step := 0
+	if begin == nil {
+		step = r.launchStep(fromModel)
+	} else if p.Session != nil {
+		step = p.Session.NextStep()
+	}
+	sess, err := r.opts.Store.NewChildOf(p.Dir, model, parentID, description, step)
 	if err != nil {
 		return "", err
+	}
+	if begin != nil {
+		n, err := begin()
+		if err == nil && n != step {
+			err = errors.New("the session changed while the sub-agent started")
+		}
+		if err != nil {
+			r.opts.Store.Remove(sess.Meta.ID)
+			return "", err
+		}
 	}
 	tools, extra, rules := p.Tools, p.Extra, p.Rules
 	r.mu.Lock()
@@ -191,17 +235,44 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 		Provider: prov,
 		Model:    model,
 		Tools:    tool.NewRegistry(filterTools(tools.List(), allowed)...),
-		Rules:    rules.With(d.Permission),
+		Rules:    rules.With(d.Rules),
 		Session:  sess,
 		Dir:      p.Dir,
+		Project:  p.Project,
 		Plan:     p.Plan,
 		Prompt:   d.Prompt,
-		Steps:    d.Steps,
+
+		Instructions: p.Instructions,
+		Steps:        d.Steps,
+
+		Sleep: p.Sleep, Jitter: p.Jitter, Now: p.Now,
+
+		Temperature: d.Temperature,
+
+		// Own session and window, the same settings and summarizer.
+		Compaction: p.Compaction, Summarizer: p.Summarizer, SummarizerWindow: p.SummarizerWindow,
+	}
+	switch {
+	case d.Model == "":
+		ag.Window = p.Window
+	case r.opts.Window != nil:
+		ref, window := d.Model, r.opts.Window
+		ag.Window = func() int { return window(ref) }
 	}
 	if extra != nil {
 		ag.Extra = func() []tool.Tool { return filterTools(extra(), allowed) }
 	}
-	c := &child{id: sess.Meta.ID, def: d, ag: ag, base: context.WithoutCancel(ctx), fromModel: fromModel, next: prompt}
+	c := &child{id: sess.Meta.ID, def: d, ag: ag, base: context.WithoutCancel(ctx), fromModel: fromModel, step: step, next: prompt}
+	// Its snapshots belong to the parent's session, under the step that
+	// launched it (or last followed it up).
+	ag.Snap, ag.SnapAt = p.Snap, p.SnapAt
+	if p.Session != nil {
+		ag.snapTo = func() (*session.Session, int) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return p.Session, c.step
+		}
+	}
 	ag.inbox = func() []provider.Message { return r.takeInbox(c) }
 
 	r.mu.Lock()
@@ -214,8 +285,9 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 	return c.id, nil
 }
 
-// Base is the main agent's own setup (BUILD): the tools, MCP tools and
-// rules sub-agents start from, whatever primary agent runs the main chat.
+// Base is the plain setup sub-agents start from: the tools, MCP tools and
+// rules of the config, whatever agent (BUILD with settings of its own, PLAN
+// or a primary agent) runs the main chat.
 type Base struct {
 	Tools *tool.Registry
 	Extra func() []tool.Tool
@@ -230,6 +302,13 @@ func (r *Runner) SetBase(b *Base) {
 	r.base = b
 }
 
+// Base is the setup set by SetBase, nil when there is none.
+func (r *Runner) Base() *Base {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.base
+}
+
 var errClosed = errors.New("sub-agents are shut down")
 
 func (r *Runner) isClosed() bool {
@@ -238,7 +317,32 @@ func (r *Runner) isClosed() bool {
 	return r.closed
 }
 
-func (r *Runner) followUp(id, prompt string, fromModel bool) (string, error) {
+// launchStep is the parent's step a launch right now belongs to: the running
+// turn's when the model launches, the newest step for @name.
+func (r *Runner) launchStep(fromModel bool) int {
+	p := r.opts.Parent
+	if p == nil {
+		return 0
+	}
+	if fromModel {
+		if s := int(p.turnStep.Load()); s > 0 {
+			return s
+		}
+	}
+	if p.Session != nil {
+		return p.Session.Step()
+	}
+	return 0
+}
+
+func (r *Runner) hasChild(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.children[id]
+	return ok
+}
+
+func (r *Runner) followUp(id, prompt string, fromModel bool, step int) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
@@ -251,8 +355,9 @@ func (r *Runner) followUp(id, prompt string, fromModel bool) (string, error) {
 	switch c.state {
 	case StateQueued, StateWaiting, StateRunning:
 		c.inbox = append(c.inbox, prompt)
+		c.step = max(c.step, step)
 	default:
-		c.fromModel, c.next = fromModel, prompt
+		c.fromModel, c.step, c.next = fromModel, step, prompt
 		r.schedule(c)
 	}
 	return id, nil
@@ -312,7 +417,7 @@ func (r *Runner) run(ctx context.Context, cancel context.CancelFunc, c *child, t
 	defer cancel()
 	if c.def.Model != "" && r.opts.Ensure != nil {
 		if err := r.opts.Ensure(ctx, c.def.Model); err != nil {
-			r.finish(ctx, c, err)
+			r.finish(ctx, c, c.def.ModelError(err))
 			return
 		}
 		r.mu.Lock()
@@ -343,6 +448,7 @@ func (r *Runner) run(ctx context.Context, cancel context.CancelFunc, c *child, t
 // returns its TurnDoneEvent.
 func (r *Runner) turn(ctx context.Context, c *child, text string) TurnDoneEvent {
 	out := make(chan Event)
+	ctx = usage.WithKind(ctx, "sub")
 	go func() {
 		c.ag.Run(ctx, text, out)
 		close(out)
@@ -359,8 +465,8 @@ func (r *Runner) turn(ctx context.Context, c *child, text string) TurnDoneEvent 
 
 // report is the final answer of the last run.
 func report(s *session.Session) string {
-	if n := len(s.Messages); n > 0 && s.Messages[n-1].Role == provider.Assistant {
-		return s.Messages[n-1].Content
+	if v := s.View(); len(v) > 0 && v[len(v)-1].Role == provider.Assistant {
+		return v[len(v)-1].Content
 	}
 	return ""
 }
@@ -393,10 +499,10 @@ func (r *Runner) finishLocked(c *child, state, rep string, err error) {
 	case StateCancelled:
 		rep = StateCancelled
 	}
-	r.results = append(r.results, provider.Message{
+	r.results = append(r.results, Report{Step: c.step, Message: provider.Message{
 		Role:    provider.User,
 		Content: `<background-result agent="` + c.def.Name + `" id="` + c.id + `">` + rep + `</background-result>`,
-	})
+	}})
 	r.setState(c, state, err)
 	if state != StateCancelled {
 		r.emit(SubEvent{ID: c.id, Agent: c.def.Name, Ev: SubDoneEvent{ID: c.id, Report: rep, FromModel: c.fromModel}})
@@ -440,6 +546,7 @@ func (r *Runner) Wait(ctx context.Context) error {
 // Runner has ended, even if Events is no longer read. Safe to call twice.
 func (r *Runner) Close() {
 	r.once.Do(func() {
+		r.admission.Lock()
 		r.mu.Lock()
 		r.closed = true
 		queued := r.queue
@@ -453,6 +560,7 @@ func (r *Runner) Close() {
 			}
 		}
 		r.mu.Unlock()
+		r.admission.Unlock()
 		r.wg.Wait()
 		r.evMu.Lock()
 		r.evClosed = true
@@ -485,6 +593,22 @@ func (r *Runner) CloseWithin(d time.Duration) bool {
 // once. Cancelled sub-agents report "cancelled", so the model is not left
 // waiting.
 func (r *Runner) TakeResults() []provider.Message {
+	var out []provider.Message
+	for _, rep := range r.TakeReports() {
+		out = append(out, rep.Message)
+	}
+	return out
+}
+
+// Report is a finished sub-agent's result and the step of the parent
+// session that launched it, which the result belongs to.
+type Report struct {
+	Message provider.Message
+	Step    int
+}
+
+// TakeReports is TakeResults with the launching step of each result.
+func (r *Runner) TakeReports() []Report {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := r.results
@@ -517,14 +641,17 @@ func (r *Runner) CancelFromModel() {
 	}
 }
 
-// Allow is "always" for one sub-agent: it allows action in that agent's
-// rules only. Call it before answering that agent's PermissionEvent.
-func (r *Runner) Allow(id, action string) {
+// Always is "always" for the asks of one sub-agent's PermissionEvent: what is
+// saved counts for the project, the rest in that agent's rules only. Call it
+// before answering the event.
+func (r *Runner) Always(id string, asks []permission.Request) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if c, ok := r.children[id]; ok {
-		c.ag.Rules.Allow(action)
+	c, ok := r.children[id]
+	r.mu.Unlock() // saving may wait for another process
+	if !ok {
+		return fmt.Errorf("unknown sub-agent session %q", id)
 	}
+	return c.ag.Rules.Always(asks)
 }
 
 // emit queues e for Events without blocking. One pump goroutine at a time
@@ -582,10 +709,26 @@ func FilterTools(ts []tool.Tool, tools map[string]bool) []tool.Tool {
 }
 
 // toolsMap applies an agent's tools map: an exact name wins, then the
-// longest matching glob ("mcp_*"); tools not named stay on.
+// longest matching glob ("mcp_*"); tools not named stay on. Names are
+// opencode's: bash is shell, write, edit, patch and apply_patch are the
+// edit tools (edit and write), task is subagent. Several spellings of one
+// tool in the map leave it off if any of them does.
 func toolsMap(tools map[string]bool) func(string) bool {
-	pats := make([]string, 0, len(tools))
-	for p := range tools {
+	exact := map[string]bool{}
+	globs := map[string]bool{}
+	for p, on := range tools {
+		if strings.ContainsAny(p, "*?[") {
+			globs[p] = on
+			continue
+		}
+		p = permission.NormalizeAction(p)
+		if had, ok := exact[p]; ok && !had {
+			continue
+		}
+		exact[p] = on
+	}
+	pats := make([]string, 0, len(globs))
+	for p := range globs {
 		pats = append(pats, p)
 	}
 	sort.Slice(pats, func(i, j int) bool {
@@ -595,12 +738,12 @@ func toolsMap(tools map[string]bool) func(string) bool {
 		return pats[i] < pats[j]
 	})
 	return func(name string) bool {
-		if on, ok := tools[name]; ok {
+		if on, ok := exact[permission.NormalizeAction(name)]; ok {
 			return on
 		}
 		for _, p := range pats {
 			if ok, _ := path.Match(p, name); ok {
-				return tools[p]
+				return globs[p]
 			}
 		}
 		return true

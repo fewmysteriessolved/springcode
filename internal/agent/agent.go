@@ -4,15 +4,25 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/fewmysteriessolved/springcode/internal/compact"
+	"github.com/fewmysteriessolved/springcode/internal/instructions"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
+	"github.com/fewmysteriessolved/springcode/internal/usage"
 	"github.com/fewmysteriessolved/springcode/prompts"
 )
 
@@ -32,9 +42,34 @@ type ToolEndEvent struct {
 // PermissionEvent asks the consumer to approve a tool call. Reply is
 // buffered, so answering never blocks.
 type PermissionEvent struct {
-	ID, Action, Resource string
-	Preview              string // unified diff of the pending change, when the tool can show one
-	Reply                chan<- bool
+	ID string
+	// Action is that of the last of Asks that isn't another spelling of a
+	// command, and Resource its resources joined, or a shell call's command
+	// as written.
+	Action, Resource string
+	Asks             []permission.Request // what came out ask
+	Preview          string               // unified diff of the pending change, when the tool can show one
+	Reply            chan<- bool
+}
+
+// Others is Asks without the one Action and Resource show. A command stands
+// for its own shell ask, not for a folder or another spelling.
+func (e PermissionEvent) Others() []permission.Request {
+	if len(e.Asks) == 0 {
+		return nil
+	}
+	i := mainAsk(e.Asks)
+	q := e.Asks[i]
+	if (q.Action != "shell" || q.Inner) && strings.Join(q.Resources, "; ") != e.Resource {
+		return e.Asks
+	}
+	return slices.Delete(slices.Clone(e.Asks), i, i+1)
+}
+
+// NoAlways reports whether the event must not be answered with "always": all
+// of its asks must be possible to remember.
+func (e PermissionEvent) NoAlways() bool {
+	return len(e.Asks) == 0 || slices.ContainsFunc(e.Asks, func(q permission.Request) bool { return !q.CanAlways() })
 }
 
 // ReasoningEvent is streamed thinking. It is only for display timing: it is
@@ -53,6 +88,17 @@ type UsageEvent struct {
 	Estimated        bool
 }
 
+// RetryEvent says the request failed and will be sent again after Delay,
+// as retry Attempt of Max (Max is 0 while the network is unreachable, which
+// has no fixed number). The consumer drops everything this request has
+// shown so far (text, reasoning, tool-call fragments): the next attempt
+// replaces it as a whole, and none of it is stored. Reason is one clean line.
+type RetryEvent struct {
+	Attempt, Max int
+	Delay        time.Duration
+	Reason       string
+}
+
 // TurnDoneEvent is always the last event of a Run.
 type TurnDoneEvent struct {
 	Err         error
@@ -66,6 +112,7 @@ type Agent struct {
 	Rules    permission.Rules
 	Session  *session.Session
 	Dir      string
+	Project  project.Project
 	// Plan is plan mode: edit and write are not sent, shell and every
 	// non-builtin tool always ask and the plan line is appended to the system
 	// prompt. Set between turns.
@@ -80,14 +127,81 @@ type Agent struct {
 	// Steps limits the tool rounds of one Run; 0 means no limit. When they
 	// are used up, one last request without tools asks for the report.
 	Steps int
+	// Temperature is sent with each request when not nil.
+	Temperature *float64
 	// Runner owns this agent's background sub-agents. Their finished
 	// reports join the history at the start of every request. nil means
 	// none.
 	Runner *Runner
+	// Instructions returns the instruction files (AGENTS.md and the like)
+	// for the system prompt. It is called once at the start of each turn,
+	// and the same text is sent with every request of that turn. nil means
+	// none.
+	Instructions func(ctx context.Context) []instructions.File
+
+	// Window is the model's context window in tokens; nil or 0 means unknown,
+	// and then nothing is summarized automatically. It must be safe to call
+	// from the agent's goroutine and must not wait.
+	Window func() int
+	// Compaction is the `compaction` block of the config.
+	Compaction compact.Settings
+	// Summarizer is where summaries are asked for; nil means this agent's
+	// own provider and model. SummarizerWindow is the window of the model
+	// Summarizer returned, when known (0 otherwise: this model's is used).
+	Summarizer       func() (provider.Provider, string)
+	SummarizerWindow func(model string) int
+
+	// KeepPartial is for --print, where text goes out as it streams and cannot
+	// be taken back: once a request has sent text, a failure ends the turn
+	// (the partial answer is kept) instead of being retried.
+	KeepPartial bool
+	// Sleep waits for a retry; nil means a timer. It returns ctx's error
+	// when ctx ends first.
+	Sleep func(ctx context.Context, d time.Duration) error
+	// Jitter returns [0,1) to spread retry waits over 0.8 to 1.2 times
+	// their length; nil means a random value.
+	Jitter func() float64
+	// Now is the clock of the retry policy; nil means time.Now.
+	Now func() time.Time
+
+	// Snap saves the project's files as a tree and returns its hash (the
+	// tracker's Take); nil means no snapshots. Around the tool calls of a
+	// model response that may change files, the main agent and every
+	// sub-agent call it: before the first and after the last, and the pair
+	// is written to the session when the trees differ.
+	Snap func(ctx context.Context) (string, error)
+	// SnapAt is Snap that also returns when the tree was taken (a sequence
+	// number and Unix nanoseconds); when set it is used instead of Snap.
+	SnapAt func(ctx context.Context) (tree string, seq, at int64, err error)
+
+	// snapTo is where a sub-agent's snapshots go: its parent's session and
+	// the step that launched it. nil means this agent's own session and step.
+	snapTo func() (*session.Session, int)
 
 	// inbox returns follow-up messages queued for a sub-agent while it
 	// runs; they join the history like Runner's results.
 	inbox func() []provider.Message
+
+	// turnStep is the session step the running turn belongs to, set when
+	// Run starts (an auto-turn: from the reports it answers).
+	turnStep atomic.Int64
+
+	cs cstate
+
+	instrMu   sync.Mutex
+	lastInstr string // the instruction text loaded last
+}
+
+// UsageMeta tells the usage log where a request of this agent comes from:
+// its project root, its session at the moment the request starts, and kind.
+func (a *Agent) UsageMeta(kind string) func() usage.Meta {
+	return func() usage.Meta {
+		m := usage.Meta{Project: a.Project.Root, Kind: kind}
+		if a.Session != nil {
+			m.Session = a.Session.Metadata().ID
+		}
+		return m
+	}
 }
 
 const interrupted = "[interrupted]"
@@ -101,17 +215,47 @@ func SystemPrompt(dir string) string {
 	).Replace(prompts.System())
 }
 
-// SystemText is the system prompt actually sent: Prompt, then in plan mode
-// the plan line, each after a blank line.
-func (a *Agent) SystemText() string {
+// SystemText is the system prompt actually sent, built from its parts in
+// one order, each after a blank line: the system prompt, Prompt, the
+// instructions (the text of instructions.Render) and in plan mode the plan
+// line. With no instructions it is what it was before there were any; "" is
+// also the text that the System row of the context breakdown measures.
+func (a *Agent) SystemText(instructions string) string {
 	s := SystemPrompt(a.Dir)
 	if a.Prompt != "" {
 		s += "\n\n" + a.Prompt
+	}
+	if instructions != "" {
+		s += "\n\n" + instructions
 	}
 	if a.Plan {
 		s += "\n\n" + strings.TrimSpace(prompts.Plan())
 	}
 	return s
+}
+
+// LoadInstructions reads the instruction files now and returns their text
+// as the system prompt has it ("" when there are none). It also becomes
+// what LastInstructions returns.
+func (a *Agent) LoadInstructions(ctx context.Context) string {
+	text := ""
+	if a.Instructions != nil {
+		text = instructions.Render(a.Instructions(ctx))
+	}
+	if ctx.Err() == nil { // a cancelled turn found only what was last known
+		a.instrMu.Lock()
+		a.lastInstr = text
+		a.instrMu.Unlock()
+	}
+	return text
+}
+
+// LastInstructions is the instruction text loaded last: the one the latest
+// turn sent, or the startup load before any turn.
+func (a *Agent) LastInstructions() string {
+	a.instrMu.Lock()
+	defer a.instrMu.Unlock()
+	return a.lastInstr
 }
 
 // Registry is the tools of the next request: Tools plus Extra. On a name
@@ -191,28 +335,64 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		// there is nothing to answer, so no request is sent.
 		return nil, false
 	}
+	step := 0
 	if userText != "" {
-		if err := a.Session.Append(provider.Message{Role: provider.User, Content: userText}); err != nil {
+		// A typed message makes earlier undos final and starts a step.
+		if err := a.Session.Commit(); err != nil {
 			return err, false
 		}
-		if a.Session.Meta.Title == "" {
+		n, err := a.Session.BeginStep(userText, "")
+		if err != nil {
+			return err, false
+		}
+		step = n
+		a.turnStep.Store(int64(step))
+		a.cs.mu.Lock()
+		a.cs.autoFailed = false // a new message: automatic compaction may try again
+		a.cs.mu.Unlock()
+		if err := a.add(provider.Message{Role: provider.User, Content: userText}); err != nil {
+			return err, false
+		}
+		if a.Session.Metadata().Title == "" {
 			if err := a.Session.SetTitle(userText); err != nil {
 				return err, false
 			}
 		}
 	}
-	system := a.SystemText()
+	a.cs.mu.Lock()
+	a.cs.floor = 0 // the growth rule is per turn
+	a.cs.mu.Unlock()
+	instr := a.LoadInstructions(ctx)
+	system := a.SystemText(instr)
 	rounds, asked := 0, false
 	for {
-		for _, m := range a.pending() {
-			if err := a.Session.Append(m); err != nil {
+		pend := a.pending()
+		if step == 0 {
+			// An auto-turn belongs to the latest step among the reports it
+			// answers.
+			for _, p := range pend {
+				step = max(step, p.step)
+			}
+			if step == 0 {
+				step = a.Session.Step()
+			}
+			a.turnStep.Store(int64(step))
+		}
+		hidden := len(pend) > 0
+		for _, p := range pend {
+			if err := a.Session.AppendStep(p.msg, p.step); err != nil {
 				return err, false
 			}
+			hidden = hidden && !a.Session.StepVisible(p.step)
+		}
+		if hidden && userText == "" && rounds == 0 {
+			// Reports of undone steps only: nothing to answer.
+			return nil, false
 		}
 		final := a.Steps > 0 && rounds >= a.Steps
 		if final && !asked {
 			asked = true
-			if err := a.Session.Append(provider.Message{Role: provider.User, Content: prompts.AgentReport()}); err != nil {
+			if err := a.add(provider.Message{Role: provider.User, Content: prompts.AgentReport()}); err != nil {
 				return err, false
 			}
 		}
@@ -221,77 +401,32 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		if final {
 			defs = nil
 		}
-		chat := append([]provider.Message(nil), a.Session.Messages...)
-		req := provider.Request{
-			Model:    a.Model,
-			Messages: append([]provider.Message{{Role: provider.System, Content: system}}, chat...),
-			Tools:    defs,
+		if a.autoCompact(ctx, out, system, defs) {
+			return a.saveInterrupted(""), true
 		}
-		ch, err := a.Provider.Stream(ctx, req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, true
-			}
-			return err, false
-		}
-		var text strings.Builder
-		var calls []provider.ToolCall
-		prompt, completion, streamed, cancelled := 0, 0, 0, false
-	stream:
-		for {
-			select {
-			case <-ctx.Done():
-				cancelled = true
-				break stream
-			case ev, ok := <-ch:
-				if !ok {
-					cancelled = ctx.Err() != nil
-					break stream
-				}
-				switch ev.Kind {
-				case provider.ReasoningDelta:
-					streamed += len(ev.Text)
-					if !a.emit(ctx, out, ReasoningEvent{Text: ev.Text}) {
-						cancelled = true
-						break stream
-					}
-				case provider.ToolCallDelta:
-					streamed += len(ev.Text)
-					if !a.emit(ctx, out, ToolArgsEvent{Bytes: len(ev.Text)}) {
-						cancelled = true
-						break stream
-					}
-				case provider.TextDelta:
-					text.WriteString(ev.Text)
-					streamed += len(ev.Text)
-					if !a.emit(ctx, out, TextEvent{Text: ev.Text}) {
-						cancelled = true
-						break stream
-					}
-				case provider.ToolCallDone:
-					calls = append(calls, ev.Call)
-				case provider.Usage:
-					prompt = ev.PromptTokens
-					completion = ev.CompletionTokens
-				case provider.Done:
-					if ev.Err != nil {
-						if text.Len() == 0 {
-							return ev.Err, false
-						}
-						// Keep what the user already saw; drop un-run tool calls.
-						if serr := a.saveInterrupted(text.String()); serr != nil {
-							return serr, false
-						}
-						return ev.Err, true
-					}
-					break stream
-				}
+		var chat []provider.Message
+		var nums []int
+		build := func() provider.Request {
+			chat, nums = a.Session.ViewWithNumbers()
+			return provider.Request{
+				Model:    a.Model,
+				Messages: append([]provider.Message{{Role: provider.System, Content: system}}, chat...),
+				Tools:    defs,
+
+				Temperature: a.Temperature,
 			}
 		}
-		if cancelled {
-			return a.saveInterrupted(text.String()), true
+		r, err, intr := a.request(ctx, out, build, system)
+		if err != nil || intr {
+			return err, intr
 		}
-		b := tokens.Measure(system, defs, reg.Source, chat, prompt)
+		total := 0
+		if r.prompt > 0 {
+			total = r.prompt + r.completion
+		}
+		a.noteServer(system, defs, chat, nums, total)
+		text, calls, prompt, completion, streamed := &r.text, r.calls, r.prompt, r.completion, r.streamed
+		b := tokens.Measure(a.SystemText(""), instr, defs, reg.Source, chat, prompt)
 		ue := UsageEvent{Breakdown: b, CompletionTokens: completion}
 		if completion == 0 && streamed > 0 {
 			ue.CompletionTokens, ue.Estimated = max(streamed/4, 1), true
@@ -301,10 +436,15 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		}
 		// After the report request, tool calls are dropped: none were offered.
 		if len(calls) == 0 || final {
-			if err := a.Session.Append(provider.Message{Role: provider.Assistant, Content: text.String()}); err != nil {
+			if err := a.add(provider.Message{Role: provider.Assistant, Content: text.String()}); err != nil {
 				return err, false
 			}
-			return nil, false
+			// The next message starts from a conversation that fits. A
+			// sub-agent's last answer is its report: it stays the last message.
+			if a.inbox != nil {
+				return nil, false
+			}
+			return nil, a.autoCompact(ctx, out, system, defs)
 		}
 		if intr, err := a.runTools(ctx, out, reg, text.String(), calls); intr || err != nil {
 			return err, intr
@@ -313,17 +453,203 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 	}
 }
 
+// attempt is what one try of a request produced.
+type attempt struct {
+	text                         strings.Builder
+	calls                        []provider.ToolCall
+	prompt, completion, streamed int
+	err                          error // the request failed: Stream's or the stream's error
+	cancelled                    bool
+}
+
+// request sends req and reads its answer, sending it again, as a whole,
+// when it fails in a way that may pass. A failed try is dropped: its text,
+// reasoning and tool-call fragments are neither stored nor kept, and the
+// consumer is told through RetryEvent. Everything a try sends is identical:
+// the pending reports and follow-ups were taken into the session before
+// the first try. It returns an error or interrupted instead of an attempt
+// when the turn ends.
+func (a *Agent) request(ctx context.Context, out chan<- Event, build func() provider.Request, system string) (*attempt, error, bool) {
+	var bo provider.Backoff // per request: each request starts its delays over
+	var ov overflowState
+	req := build()
+	for {
+		r := a.try(ctx, out, req)
+		if r.cancelled {
+			if r.err != nil && r.text.Len() == 0 { // the start failed because of the cancel
+				return nil, nil, true
+			}
+			return nil, a.saveInterrupted(r.text.String()), true
+		}
+		if r.err == nil {
+			return r, nil, false
+		}
+		sent := r.text.Len() > 0
+		if provider.Classify(r.err) == provider.Overflow && !(a.KeepPartial && sent) {
+			retry, err, cancelled := a.onOverflow(ctx, out, &ov, req, system, r.err)
+			switch {
+			case cancelled:
+				return nil, a.saveInterrupted(r.text.String()), true
+			case err != nil:
+				if sent {
+					if saveErr := a.saveInterrupted(r.text.String()); saveErr != nil {
+						return nil, saveErr, false
+					}
+					return nil, err, true
+				}
+				return nil, err, false
+			case retry:
+				if !a.emit(ctx, out, RetryEvent{Reason: provider.Reason(r.err)}) {
+					return nil, a.saveInterrupted(""), true
+				}
+				req = build() // the summary changed the conversation
+				continue
+			}
+		}
+		var delay time.Duration
+		ok := !(a.KeepPartial && sent) // printed text cannot be taken back
+		if ok {
+			delay, ok = bo.Next(r.err, a.now(), a.jitterFunc())
+		}
+		if !ok {
+			err := r.err
+			if n := bo.Retries(); n > 0 {
+				err = fmt.Errorf("%w after %d %s", err, n, plural(n, "retry", "retries"))
+			}
+			if !sent {
+				return nil, err, false
+			}
+			// Keep what the user already saw; drop un-run tool calls.
+			if serr := a.saveInterrupted(r.text.String()); serr != nil {
+				return nil, serr, false
+			}
+			return nil, err, true
+		}
+		n, limit := bo.Attempt()
+		if !a.emit(ctx, out, RetryEvent{Attempt: n, Max: limit, Delay: delay, Reason: provider.Reason(r.err)}) ||
+			a.sleep(ctx, delay) != nil || ctx.Err() != nil {
+			return nil, a.saveInterrupted(""), true
+		}
+	}
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+func (a *Agent) jitterFunc() func() float64 {
+	if a.Jitter != nil {
+		return a.Jitter
+	}
+	return rand.Float64
+}
+
+func (a *Agent) now() time.Time {
+	if a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
+}
+
+func (a *Agent) sleep(ctx context.Context, d time.Duration) error {
+	if a.Sleep != nil {
+		return a.Sleep(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// try sends req once and reads the stream to its end, sending the events
+// the consumer shows as they come.
+func (a *Agent) try(ctx context.Context, out chan<- Event, req provider.Request) *attempt {
+	r := &attempt{}
+	ch, err := a.Provider.Stream(ctx, req)
+	if err != nil {
+		r.err, r.cancelled = err, ctx.Err() != nil
+		return r
+	}
+	text := &r.text
+stream:
+	for {
+		select {
+		case <-ctx.Done():
+			r.cancelled = true
+			break stream
+		case ev, ok := <-ch:
+			if !ok {
+				r.cancelled = ctx.Err() != nil
+				break stream
+			}
+			switch ev.Kind {
+			case provider.ReasoningDelta:
+				r.streamed += len(ev.Text)
+				if !a.emit(ctx, out, ReasoningEvent{Text: ev.Text}) {
+					r.cancelled = true
+					break stream
+				}
+			case provider.ToolCallDelta:
+				r.streamed += len(ev.Text)
+				if !a.emit(ctx, out, ToolArgsEvent{Bytes: len(ev.Text)}) {
+					r.cancelled = true
+					break stream
+				}
+			case provider.TextDelta:
+				text.WriteString(ev.Text)
+				r.streamed += len(ev.Text)
+				if !a.emit(ctx, out, TextEvent{Text: ev.Text}) {
+					r.cancelled = true
+					break stream
+				}
+			case provider.ToolCallDone:
+				r.calls = append(r.calls, ev.Call)
+			case provider.Usage:
+				r.prompt = ev.PromptTokens
+				r.completion = ev.CompletionTokens
+			case provider.Done:
+				r.err = ev.Err
+				break stream
+			}
+		}
+	}
+	return r
+}
+
+// add appends a message of the running turn's step.
+func (a *Agent) add(m provider.Message) error {
+	return a.Session.AppendStep(m, int(a.turnStep.Load()))
+}
+
+// stepped is a message that joins the history, with the step it belongs to.
+type stepped struct {
+	msg  provider.Message
+	step int
+}
+
 // pending is what joins the history before a request: finished sub-agent
-// reports and queued follow-ups.
-func (a *Agent) pending() []provider.Message {
-	var msgs []provider.Message
+// reports, each with the step that launched its sub-agent, and queued
+// follow-ups, which join the running turn's step.
+func (a *Agent) pending() []stepped {
+	var out []stepped
 	if a.Runner != nil {
-		msgs = a.Runner.TakeResults()
+		for _, r := range a.Runner.TakeReports() {
+			out = append(out, stepped{r.Message, r.Step})
+		}
 	}
 	if a.inbox != nil {
-		msgs = append(msgs, a.inbox()...)
+		for _, m := range a.inbox() {
+			out = append(out, stepped{m, int(a.turnStep.Load())})
+		}
 	}
-	return msgs
+	return out
 }
 
 // saveInterrupted stores the partial assistant text with an interrupted marker.
@@ -332,13 +658,14 @@ func (a *Agent) saveInterrupted(partial string) error {
 	if partial != "" {
 		msg = partial + " " + interrupted
 	}
-	return a.Session.Append(provider.Message{Role: provider.Assistant, Content: msg})
+	return a.add(provider.Message{Role: provider.Assistant, Content: msg})
 }
 
 // runTools executes calls in order. The assistant message and the tool
 // results are saved together afterwards, keeping only calls that got a
 // result, so the stored history is always valid for the next request.
 func (a *Agent) runTools(ctx context.Context, out chan<- Event, reg *tool.Registry, text string, calls []provider.ToolCall) (bool, error) {
+	snap := a.snapBefore(ctx, reg, calls)
 	var ran []provider.ToolCall
 	var results []provider.Message
 	stopped := false
@@ -355,18 +682,19 @@ func (a *Agent) runTools(ctx context.Context, out chan<- Event, reg *tool.Regist
 		ran = append(ran, c)
 		results = append(results, provider.Message{Role: provider.ToolRole, ToolCallID: c.ID, Content: content})
 	}
+	snapErr := snap.finish() // also after a cancel: the files may have changed
 	if stopped {
 		text = strings.TrimSpace(text + " " + interrupted)
 	}
-	if err := a.Session.Append(provider.Message{Role: provider.Assistant, Content: text, ToolCalls: ran}); err != nil {
+	if err := a.add(provider.Message{Role: provider.Assistant, Content: text, ToolCalls: ran}); err != nil {
 		return stopped, err
 	}
 	for _, r := range results {
-		if err := a.Session.Append(r); err != nil {
+		if err := a.add(r); err != nil {
 			return stopped, err
 		}
 	}
-	return stopped, nil
+	return stopped, snapErr
 }
 
 // runOne handles permission and execution of one call. It returns the
@@ -394,29 +722,63 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 	if strings.TrimSpace(c.Args) == "" {
 		args = json.RawMessage("{}")
 	}
-	action, resource := t.Permission(args)
-	decision := a.Rules.Decide(action, resource)
-	// In plan mode shell and MCP tools always ask, whatever the rules or an
-	// earlier "always" say: either can change files or outside state.
-	// MCP tools; checked by type, not by the source string. The skill tool
-	// has a source too but only reads instructions.
-	_, sourced := t.(tool.Sourcer)
-	_, readOnly := t.(tool.ReadOnly)
-	external := sourced && !readOnly
-	if a.Plan && decision == permission.Allow && (action == "shell" || external) {
-		decision = permission.Ask
+	tc := tool.Context{Dir: a.Dir, Project: a.Project, Ctx: ctx}
+	reqs, err := t.Requests(tc, args)
+	var opaque *tool.OpaqueError
+	switch {
+	case errors.As(err, &opaque):
+		if a.Rules.HasDeny("shell") {
+			msg := opaque.Error()
+			return finish(tool.Result{Output: msg}, nil, msg)
+		}
+		if a.Rules.HasDeny("external_directory") {
+			// A deny of the working folder is a plain deny. The deny that
+			// meets the unknown paths (a pattern, or `*`, which denies
+			// external_directory as in opencode) can't be checked without
+			// them.
+			msg := opaque.ExternalMessage()
+			var known []permission.Request
+			for _, q := range opaque.Requests {
+				if q.Action != "external_directory" || len(q.Resources) != 1 || q.Resources[0] != "*" {
+					known = append(known, q)
+				}
+			}
+			if a.Rules.Decide(known...).Effect == permission.Deny {
+				msg = "denied by config"
+			}
+			return finish(tool.Result{Output: msg}, nil, msg)
+		}
+		reqs = opaque.Requests
+	case err != nil:
+		return finish(tool.Result{}, err, tool.Cap("error: "+err.Error()))
 	}
-	switch decision {
+	decision := a.Rules.Decide(reqs...)
+	if a.Plan && decision.Effect != permission.Deny {
+		// MCP tools; checked by type, not by the source string. The skill tool
+		// has a source too but only reads instructions.
+		_, sourced := t.(tool.Sourcer)
+		_, readOnly := t.(tool.ReadOnly)
+		decision.Asks = planAsks(decision.Asks, reqs, sourced && !readOnly)
+		if len(decision.Asks) > 0 {
+			decision.Effect = permission.Ask
+		}
+	}
+	switch decision.Effect {
 	case permission.Deny:
 		msg := "denied by config"
 		return finish(tool.Result{Output: msg}, nil, msg)
 	case permission.Ask:
 		reply := make(chan bool, 1)
-		preview := ""
-		if p, ok := t.(tool.Previewer); ok {
-			preview = p.Preview(tool.Context{Dir: a.Dir, Ctx: ctx}, args)
+		ev := PermissionEvent{ID: c.ID, Asks: decision.Asks, Reply: reply}
+		main := decision.Asks[mainAsk(decision.Asks)]
+		ev.Action, ev.Resource = main.Action, strings.Join(main.Resources, "; ")
+		if h, ok := t.(tool.Headliner); ok {
+			ev.Resource = h.Headline(args)
 		}
-		if !a.emit(ctx, out, PermissionEvent{ID: c.ID, Action: action, Resource: resource, Preview: preview, Reply: reply}) {
+		if p, ok := t.(tool.Previewer); ok {
+			ev.Preview = p.Preview(tc, args)
+		}
+		if !a.emit(ctx, out, ev) {
 			return "", false
 		}
 		select {
@@ -429,10 +791,44 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 			return "", false
 		}
 	}
-	res, err := t.Run(tool.Context{Dir: a.Dir, Ctx: ctx}, args)
+	res, err := t.Run(tc, args)
 	content := tool.Cap(res.Output)
 	if err != nil {
 		content = tool.Cap("error: " + err.Error())
 	}
 	return finish(res, err, content)
+}
+
+// planAsks is what a call asks in plan mode, where shell and MCP tools always
+// ask, whatever the rules or an earlier "always" say: either can change files
+// or outside state. An answer to such an ask is for this call alone.
+func planAsks(asks, reqs []permission.Request, mcp bool) []permission.Request {
+	always := func(q permission.Request) bool { return mcp || q.Action == "shell" }
+	var out []permission.Request
+	for _, q := range asks {
+		if always(q) && !q.Inner {
+			return asks // it asks anyway
+		}
+		if !always(q) {
+			out = append(out, q)
+		}
+	}
+	for _, q := range reqs {
+		if always(q) {
+			q.NoAlways = true
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// mainAsk is the index of the ask a prompt is about: the last that isn't
+// Inner, or the last when all are.
+func mainAsk(asks []permission.Request) int {
+	for i := len(asks) - 1; i >= 0; i-- {
+		if !asks[i].Inner {
+			return i
+		}
+	}
+	return len(asks) - 1
 }

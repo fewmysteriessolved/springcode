@@ -27,7 +27,11 @@ func (contextSection) View(s panel.State, width int) string {
 	}
 	head := spread(tokens.Fmt(b.Total)+" / "+limit, right, width)
 	row := func(label string, n int) string { return dim.Render(spread(label, tokens.Fmt(n), width)) }
-	rows := []string{head, gradientBar(b.Total, s.Window, width), row("system", b.System), row("tools", b.Tools)}
+	rows := []string{head, gradientBar(b.Total, s.Window, width), row("system", b.System)}
+	if b.Instructions > 0 {
+		rows = append(rows, row("instructions", b.Instructions))
+	}
+	rows = append(rows, row("tools", b.Tools))
 	// With the skill tool offered or an MCP server running, split the tools
 	// by source.
 	var running []string
@@ -48,6 +52,9 @@ func (contextSection) View(s panel.State, width int) string {
 		}
 	}
 	rows = append(rows, row("chat", b.Chat))
+	if s.OtherRequests > 0 {
+		rows = append(rows, row("other requests", s.OtherRequests))
+	}
 	return strings.Join(rows, "\n")
 }
 

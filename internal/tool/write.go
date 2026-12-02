@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 )
 
@@ -13,12 +14,19 @@ type writeTool struct{}
 
 func (writeTool) Name() string          { return "write" }
 func (writeTool) Def() provider.ToolDef { return def("write") }
-func (writeTool) Permission(args json.RawMessage) (string, string) {
-	return "write", pathOf(args)
+
+type writeArgs struct{ Path, Content string }
+
+func (writeTool) Requests(c Context, args json.RawMessage) ([]permission.Request, error) {
+	var a writeArgs
+	if err := parse(args, &a); err != nil {
+		return nil, err
+	}
+	return editRequests(c, a.Path), nil
 }
 
 func (writeTool) Preview(c Context, args json.RawMessage) string {
-	var a struct{ Path, Content string }
+	var a writeArgs
 	if parse(args, &a) != nil {
 		return ""
 	}
@@ -28,7 +36,7 @@ func (writeTool) Preview(c Context, args json.RawMessage) string {
 }
 
 func (writeTool) Run(c Context, args json.RawMessage) (Result, error) {
-	var a struct{ Path, Content string }
+	var a writeArgs
 	if err := parse(args, &a); err != nil {
 		return Result{}, err
 	}

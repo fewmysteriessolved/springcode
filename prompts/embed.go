@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-//go:embed system.txt plan.txt agent_report.txt subagent_running.txt tools/*.txt tools/*.json
+//go:embed system.txt plan.txt agent_report.txt subagent_running.txt compact.txt compact_update.txt compact_nudge.txt tools/*.txt tools/*.json
 var files embed.FS
 
 func read(name string) string {
@@ -36,3 +36,13 @@ func AgentReport() string { return strings.TrimSpace(read("agent_report.txt")) }
 // SubagentRunning is the subagent tool's result, with ${ID} and ${AGENT}
 // to fill in.
 func SubagentRunning() string { return strings.TrimSpace(read("subagent_running.txt")) }
+
+// Compact is the request that asks for a summary of the conversation above.
+func Compact() string { return strings.TrimSpace(read("compact.txt")) }
+
+// CompactUpdate is Compact for a conversation that starts with an earlier
+// checkpoint, which it updates.
+func CompactUpdate() string { return strings.TrimSpace(read("compact_update.txt")) }
+
+// CompactNudge is sent once when a summary came back without the template.
+func CompactNudge() string { return strings.TrimSpace(read("compact_nudge.txt")) }

@@ -56,7 +56,7 @@ func (f *subProv) requests() []provider.Request {
 
 var testDefs = []agents.Def{
 	{Name: "boss", Mode: agents.ModePrimary, Model: "lmonster/muse-glimmer", Prompt: "be bossy",
-		Tools: map[string]bool{"shell": false}, Permission: map[string]string{"edit": "allow"}},
+		Tools: map[string]bool{"shell": false}, Rules: []permission.Rule{{Action: "edit", Resource: "*", Effect: "allow"}}},
 	{Name: "build", Mode: agents.ModePrimary}, // opencode's built-in name: not a second BUILD pill
 	{Name: "mason", Mode: agents.ModeSubagent, Description: "builds walls"},
 	{Name: "muse", Mode: agents.ModeAll, Description: "easy tasks"},
@@ -79,21 +79,34 @@ type agentsEnv struct {
 // Ensure (nil means none).
 func newAgentsApp(t *testing.T, ensure func(ctx context.Context, ref string) error) *agentsEnv {
 	t.Helper()
+	return newEnv(t, ensure, testDefs)
+}
+
+// newEnv is newAgentsApp with the definitions defs. A `build` agent is
+// applied as main does at startup.
+func newEnv(t *testing.T, ensure func(ctx context.Context, ref string) error, defs []agents.Def) *agentsEnv {
+	t.Helper()
 	store := session.Store{Root: t.TempDir()}
 	sess, err := store.New("/proj", "meta/other")
 	if err != nil {
 		t.Fatal(err)
 	}
 	env := &agentsEnv{prov: &subProv{text: "fixed it"}, asks: make(chan LoadAsk), msgs: make(chan tea.Msg, 64)}
-	ag := &agent.Agent{Provider: env.prov, Model: "meta/other", Rules: permission.NewRules(nil),
+	ag := &agent.Agent{Provider: env.prov, Model: "meta/other", Rules: manualRules(nil),
 		Tools: tool.NewRegistry(tool.Builtins()...), Session: sess, Dir: "/proj"}
-	r := agent.NewRunner(agent.RunnerOptions{Defs: testDefs, Parent: ag, Store: store,
+	r := agent.NewRunner(agent.RunnerOptions{Defs: defs, Parent: ag, Store: store,
 		Resolve: func(string) (provider.Provider, string, error) { return env.prov, "meta/muse-glimmer", nil },
 		Ensure:  ensure})
 	t.Cleanup(r.Close)
 	ag.Runner = r
+	for _, d := range defs {
+		if d.Name == "build" {
+			r.SetBase(&agent.Base{Tools: ag.Tools, Extra: ag.Extra, Rules: ag.Rules})
+			ApplyDef(ag, d)
+		}
+	}
 	env.ag, env.runner, env.store = ag, r, store
-	m := New(Deps{Agent: ag, Runner: r, Agents: testDefs, Config: testConfig(), Store: store, LoadAsks: env.asks,
+	m := New(Deps{Agent: ag, Runner: r, Agents: defs, Config: testConfig(), Store: store, LoadAsks: env.asks,
 		Run: func(ctx context.Context, text string, out chan<- agent.Event) {
 			env.runs = append(env.runs, text)
 			out <- agent.TurnDoneEvent{}
@@ -308,9 +321,10 @@ func TestSubPermissionLabel(t *testing.T) {
 	a := m.(*app)
 	a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
 	reply := make(chan bool, 1)
-	a.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "shell", Resource: "make", Reply: reply}))
+	a.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "edit", Resource: "make", Reply: reply,
+		Asks: []permission.Request{{Action: "edit", Resources: []string{"make"}}}}))
 	v := plain(a.View())
-	if !strings.Contains(v, "muse wants to shell make") || !strings.Contains(v, "[y] yes  [a] always this session  [n] no") {
+	if !strings.Contains(v, "muse wants to edit make") || !strings.Contains(v, "[y] yes  [a] always this session  [n] no") {
 		t.Fatalf("label wrong:\n%s", v)
 	}
 	// The sub-agent is cancelled while its prompt shows: the prompt goes.
@@ -345,7 +359,7 @@ func TestTabCyclesPrimaryAgents(t *testing.T) {
 	if _, ok := ag.Tools.Get("shell"); ok {
 		t.Error("tools map not applied")
 	}
-	if ag.Rules.Decide("edit", "x") != permission.Allow {
+	if decide(ag.Rules, "edit", "x") != permission.Allow {
 		t.Error("permission not applied")
 	}
 	press(a, "tab") // muse is "all": also primary
@@ -356,7 +370,7 @@ func TestTabCyclesPrimaryAgents(t *testing.T) {
 	if a.mode != modeBuild || ag.Prompt != "" || ag.Model != "meta/other" || a.modelRef != "lmonster/other" {
 		t.Errorf("back to build: mode=%s prompt=%q model=%q ref=%q", a.mode, ag.Prompt, ag.Model, a.modelRef)
 	}
-	if len(ag.Tools.List()) != baseTools || ag.Rules.Decide("edit", "x") != permission.Ask {
+	if len(ag.Tools.List()) != baseTools || decide(ag.Rules, "edit", "x") != permission.Ask {
 		t.Error("build did not restore tools and rules")
 	}
 }
@@ -455,7 +469,7 @@ func TestSkillsViewToggleSaves(t *testing.T) {
 	}
 	all := []skills.Skill{mk("alpha"), mk("beta")}
 	path := filepath.Join(dir, "springcode.jsonc")
-	ag := &agent.Agent{Rules: permission.NewRules(nil), Dir: "/proj",
+	ag := &agent.Agent{Rules: manualRules(nil), Dir: "/proj",
 		Tools: tool.NewRegistry(append(tool.Builtins(), skills.NewTool(all))...)}
 	m := New(Deps{Agent: ag, Skills: all, SpringPath: path, Spring: spring()})
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})

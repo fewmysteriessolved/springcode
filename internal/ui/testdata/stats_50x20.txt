@@ -1,0 +1,20 @@
+springcode / stats                   ‹ this year ›
+
+                   1.7M TOKENS
+
+    Jun Jul       Aug     Sep     Oct       Nov
+M   · · ■ · · ■ ■ · ■ · · ■ · · ■ · ■ ■ · · ■ ■ ■
+T   · ■ · · ■ · · ■ ■ · ■ · · ■ · · ■ · ■ ■ · · ■
+W   ■ · · ■ · · ■ · · ■ ■ · ■ · · ■ · · ■ · ■ ■ ■
+T   · · ■ · · ■ · ■ ■ · · ■ ■ · ■ · · ■ · · ■ ■ ■
+F   · ■ · · ■ · · ■ · ■ ■ · · ■ ■ · ■ · · ■ · ■ ■
+S   ■ · · ■ · · ■ · · ■ · ■ ■ · · ■ ■ · ■ · · ■
+S   · · ■ · · ■ · · ■ · · ■ · ■ ■ · · ■ ■ · ■ ■
+                Your last 23 weeks
+
+10 days best streak · 88 active days · 71 sessions
+
+model                   input  total    cost
+lmonster/qwen3.8-27b     1.3M   1.4M   $1.77
+openrouter/qwen3-coder   216k   245k   $0.33
+←/→ period · ↑/↓ scroll · r reload · esc back ↓

@@ -21,6 +21,8 @@ type ToolCall struct {
 }
 
 type Message struct {
+	// Checkpoint identifies a generated session summary, never user text.
+	Checkpoint bool `json:"-"`
 	Role       Role
 	Content    string
 	ToolCalls  []ToolCall
@@ -36,6 +38,8 @@ type Request struct {
 	Model    string
 	Messages []Message
 	Tools    []ToolDef
+	// Temperature is sent as "temperature" when not nil, 0 included.
+	Temperature *float64
 }
 
 type EventKind int
@@ -59,7 +63,12 @@ type Event struct {
 	Text                           string
 	Call                           ToolCall
 	PromptTokens, CompletionTokens int
-	Err                            error // set on Done when the stream failed
+	// Presence flags distinguish a reported zero from a missing usage count.
+	HasPromptTokens, HasCompletionTokens bool
+	// CachedTokens and ReasoningTokens are the server's details of a Usage
+	// event, 0 when it sent none.
+	CachedTokens, ReasoningTokens int
+	Err                           error // set on Done when the stream failed
 }
 
 type Provider interface {

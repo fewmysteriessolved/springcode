@@ -15,6 +15,22 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/session"
 )
 
+// manualRules asks before edits, commands and MCP tools, under cfg's rules.
+func manualRules(cfg map[string]string) permission.Rules {
+	var global []permission.Rule
+	for action, effect := range cfg {
+		global = append(global, permission.Rule{Action: action, Resource: "*", Effect: effect})
+	}
+	r := permission.NewRules(new(permission.Mode), permission.Set{Global: global}, nil)
+	r.Mode().SetManual(true)
+	return r
+}
+
+// decide is r's effect for one resource.
+func decide(r permission.Rules, action, resource string) string {
+	return r.Decide(permission.Request{Action: action, Resources: []string{resource}}).Effect
+}
+
 func press(m tea.Model, s string) (tea.Model, tea.Cmd) {
 	switch s {
 	case "enter":
@@ -55,7 +71,7 @@ func newDialogApp(t *testing.T, run func(ctx context.Context, text string, out c
 	if err != nil {
 		t.Fatal(err)
 	}
-	ag := &agent.Agent{Model: "meta/other", Rules: permission.NewRules(nil), Session: sess, Dir: "/proj"}
+	ag := &agent.Agent{Model: "meta/other", Rules: manualRules(nil), Session: sess, Dir: "/proj"}
 	m := New(Deps{Agent: ag, Config: testConfig(), Store: store, Run: run})
 	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	return m, ag
@@ -78,7 +94,8 @@ func permissionRun(replies chan bool, n int) func(context.Context, string, chan<
 	return func(ctx context.Context, text string, out chan<- agent.Event) {
 		for i := 0; i < n; i++ {
 			rc := make(chan bool, 1)
-			out <- agent.PermissionEvent{ID: "p", Action: "shell", Resource: "go test ./...", Reply: rc}
+			out <- agent.PermissionEvent{ID: "p", Action: "edit", Resource: "a.go", Reply: rc,
+				Asks: []permission.Request{{Action: "edit", Resources: []string{"a.go"}}}}
 			replies <- <-rc
 		}
 		out <- agent.TurnDoneEvent{}
@@ -106,7 +123,7 @@ func TestPermissionYes(t *testing.T) {
 		}
 	}
 	v := plain(m.View())
-	if !strings.Contains(v, "Allow shell: go test ./...?") || !strings.Contains(v, "[y] yes  [a] always this session  [n] no") {
+	if !strings.Contains(v, "Allow edit: a.go?") || !strings.Contains(v, "[y] yes  [a] always this session  [n] no") {
 		t.Fatalf("dialog missing:\n%s", v)
 	}
 	m, cmd = press(m, "y")
@@ -136,8 +153,8 @@ func TestPermissionAlways(t *testing.T) {
 	if !<-replies {
 		t.Error("expected true reply")
 	}
-	if ag.Rules.Decide("shell", "anything") != permission.Allow {
-		t.Error("shell not allowed for the session")
+	if decide(ag.Rules, "edit", "anything") != permission.Allow {
+		t.Error("edit not allowed for the session")
 	}
 	if m.(*app).perm != nil {
 		t.Error("dialog open")
@@ -329,5 +346,134 @@ func TestResumedBackgroundResultRow(t *testing.T) {
 	}
 	if it := items[1]; it.kind != itemNote || it.text != "◆ muse result" {
 		t.Errorf("result row = %+v", it)
+	}
+}
+
+func TestPermissionListsOtherAsks(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "shell", Resource: "cat /etc/x", Reply: make(chan bool, 1),
+		Asks: []permission.Request{
+			{Action: "external_directory", Resources: []string{"/etc/*", "/" + strings.Repeat("long", 60) + "/*"}},
+			{Action: "shell", Resources: []string{"cat /etc/x"}, Save: []string{"cat *"}},
+		}}})
+	v := plain(m.View())
+	for _, want := range []string{"Allow shell: cat /etc/x?", "also: external_directory /etc/*; /long", "…", "[a] always in this project: cat *; this session: external_directory"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("missing %q:\n%s", want, v)
+		}
+	}
+	if strings.Contains(v, "also: shell") {
+		t.Errorf("headline listed again:\n%s", v)
+	}
+	if h := strings.Count(v, "\n") + 1; h != 30 {
+		t.Errorf("view is %d lines, want 30", h)
+	}
+}
+
+func TestPermissionNoAlways(t *testing.T) {
+	m, ag := newDialogApp(t, nil)
+	reply := make(chan bool, 1)
+	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "shell", Resource: "sudo rm x", Reply: reply,
+		Asks: []permission.Request{
+			{Action: "shell", Resources: []string{"sudo rm x"}},
+			{Action: "shell", Resources: []string{"rm x\ny"}, Inner: true, NoAlways: true},
+		}}})
+	v := plain(m.View())
+	if strings.Contains(v, "[a]") || !strings.Contains(v, "[y] yes  [n] no") || !strings.Contains(v, "also: shell rm x y") {
+		t.Errorf("dialog wrong:\n%s", v)
+	}
+	m, _ = press(m, "a")
+	if m.(*app).perm == nil || len(reply) != 0 {
+		t.Error("a answered")
+	}
+	if decide(ag.Rules, "shell", "ls") != permission.Ask {
+		t.Error("a granted the action")
+	}
+	press(m, "y")
+	if !<-reply {
+		t.Error("y did not allow")
+	}
+}
+
+func TestPermissionMultiLineCommand(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	cmd := "cat > main.go <<X\n\tpackage x\x1b[8m\n" + strings.Repeat("line\n", 30) + "X\n"
+	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "shell", Resource: cmd, Reply: make(chan bool, 1),
+		Asks: []permission.Request{{Action: "shell", Resources: []string{"cat"}}}}})
+	if v := m.View(); strings.Contains(v, "\x1b[8m") {
+		t.Error("an escape sequence of the command reached the terminal")
+	}
+	v := plain(m.View())
+	for _, want := range []string{"Allow shell: cat > main.go <<X package x [8m line", "│  package x", "│ line", "more lines", "[y] yes"} {
+		if !strings.Contains(v, want) {
+			t.Errorf("missing %q:\n%s", want, v)
+		}
+	}
+	if h := strings.Count(v, "\n") + 1; h != 30 {
+		t.Errorf("view is %d lines, want 30", h)
+	}
+}
+
+func TestPermissionHeadlineOneLine(t *testing.T) {
+	m, _ := newDialogApp(t, nil)
+	m, _ = m.Update(subEv("s1", "muse", agent.PermissionEvent{ID: "q", Action: "edit", Resource: "a\r\nb\tc", Reply: make(chan bool, 1)}))
+	if v := plain(m.View()); !strings.Contains(v, "muse wants to edit a b c") {
+		t.Errorf("headline:\n%s", v)
+	}
+}
+
+func TestPermissionLongCommandWraps(t *testing.T) {
+	long := "echo " + strings.Repeat("word ", 37) + "> main.go" // 199 characters
+	show := func(w, h int, resource string) string {
+		m, _ := newDialogApp(t, nil)
+		m, _ = m.Update(tea.WindowSizeMsg{Width: w, Height: h})
+		m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "shell", Resource: resource, Reply: make(chan bool, 1),
+			Asks: []permission.Request{
+				{Action: "external_directory", Resources: []string{"/etc/*"}},
+				{Action: "shell", Resources: []string{"echo"}},
+			}}})
+		v := plain(m.View())
+		if n := strings.Count(v, "\n") + 1; n != h {
+			t.Errorf("view is %d lines, want %d", n, h)
+		}
+		for _, want := range []string{"Allow shell: echo word", "also: external_directory /etc/*", "[y] yes"} {
+			if !strings.Contains(v, want) {
+				t.Errorf("missing %q:\n%s", want, v)
+			}
+		}
+		return v
+	}
+	// The text of the box, its line breaks taken out: a word may be split.
+	flat := func(v string) string { return strings.NewReplacer("│", "", "\n", "", " ", "").Replace(v) }
+	for _, size := range [][2]int{{80, 24}, {120, 30}} {
+		v := show(size[0], size[1], long)
+		if !strings.Contains(flat(v), "word>main.go?") || strings.Contains(v, "more lines") {
+			t.Errorf("%v: the end is not shown:\n%s", size, v)
+		}
+		// Both the first and the further lines of a multi-line command.
+		v = show(size[0], size[1], long+" <<X\n"+strings.Repeat("y", 150)+"END\nX")
+		f := flat(v)
+		if !strings.Contains(f, "word>main.go<<X") {
+			t.Errorf("%v: the first line is cut:\n%s", size, v)
+		}
+		if !strings.Contains(f, "yEND") && !strings.Contains(v, "more lines") {
+			t.Errorf("%v: a further line is cut:\n%s", size, v)
+		}
+	}
+	if v := show(80, 24, "echo "+strings.Repeat("word ", 1000)); !strings.Contains(v, "more lines") {
+		t.Errorf("not capped:\n%s", v)
+	}
+}
+
+func TestPermissionLongPathWithPreview(t *testing.T) {
+	for _, h := range []int{24, 30} {
+		m, _ := newDialogApp(t, nil)
+		m, _ = m.Update(tea.WindowSizeMsg{Width: 80, Height: h})
+		m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{ID: "p", Action: "edit", Resource: strings.Repeat("dir/", 300) + "f",
+			Preview: strings.Repeat("+added\n", 40), Reply: make(chan bool, 1)}})
+		v := plain(m.View())
+		if n := strings.Count(v, "\n") + 1; n != h || !strings.Contains(v, "… 40 more lines") || !strings.Contains(v, "[y] yes") {
+			t.Errorf("%d lines, want %d:\n%s", n, h, v)
+		}
 	}
 }

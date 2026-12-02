@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
@@ -51,16 +52,28 @@ func (t *mcpTool) Def() provider.ToolDef { return t.def }
 // from built-ins.
 func (t *mcpTool) Source() string { return t.server }
 
-// Permission makes each MCP tool its own action, so the config can allow or
-// deny one without the rest. Unknown actions ask by default.
-func (t *mcpTool) Permission(json.RawMessage) (string, string) { return t.name, "*" }
+// Requests makes each MCP tool its own action, so the config can allow or
+// deny one without the rest.
+func (t *mcpTool) Requests(_ tool.Context, args json.RawMessage) ([]permission.Request, error) {
+	if _, err := arguments(args); err != nil {
+		return nil, err
+	}
+	return []permission.Request{{Action: t.name, Resources: []string{"*"}}}, nil
+}
 
-func (t *mcpTool) Run(c tool.Context, args json.RawMessage) (tool.Result, error) {
-	var m map[string]any
+func arguments(args json.RawMessage) (m map[string]any, err error) {
 	if s := strings.TrimSpace(string(args)); s != "" && s != "null" {
 		if err := json.Unmarshal(args, &m); err != nil {
-			return tool.Result{}, fmt.Errorf("invalid arguments: %w", err)
+			return nil, fmt.Errorf("invalid arguments: %w", err)
 		}
+	}
+	return m, nil
+}
+
+func (t *mcpTool) Run(c tool.Context, args json.RawMessage) (tool.Result, error) {
+	m, err := arguments(args)
+	if err != nil {
+		return tool.Result{}, err
 	}
 	parent := c.Ctx
 	if parent == nil {

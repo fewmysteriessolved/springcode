@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/skills"
@@ -22,11 +23,27 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
 
+// manualRules asks before edits, commands and MCP tools, under cfg's rules.
+func manualRules(cfg map[string]string) permission.Rules {
+	var global []permission.Rule
+	for action, effect := range cfg {
+		global = append(global, permission.Rule{Action: action, Resource: "*", Effect: effect})
+	}
+	r := permission.NewRules(new(permission.Mode), permission.Set{Global: global}, nil)
+	r.Mode().SetManual(true)
+	return r
+}
+
+// decide is r's effect for one resource.
+func decide(r permission.Rules, action, resource string) string {
+	return r.Decide(permission.Request{Action: action, Resources: []string{resource}}).Effect
+}
+
 func delta(s string) string {
 	return `{"choices":[{"delta":{"content":"` + s + `"}}]}`
 }
 
-func usage(p int) string {
+func usageChunk(p int) string {
 	b, _ := json.Marshal(map[string]any{"choices": []any{}, "usage": map[string]int{"prompt_tokens": p, "completion_tokens": 5}})
 	return string(b)
 }
@@ -52,9 +69,10 @@ func newAgent(t *testing.T, m *testutil.MockServer, cfg map[string]string) (*Age
 		Provider: provider.NewOpenAI(m.URL, "", nil),
 		Model:    "m",
 		Tools:    tool.NewRegistry(tool.Builtins()...),
-		Rules:    permission.NewRules(cfg),
+		Rules:    manualRules(cfg),
 		Session:  s,
 		Dir:      dir,
+		Project:  project.Find(dir),
 	}, dir
 }
 
@@ -108,7 +126,7 @@ func lastDone(t *testing.T, evs []Event) TurnDoneEvent {
 }
 
 func TestLoopTextOnly(t *testing.T) {
-	m := testutil.NewMock(t, []string{delta("Hel"), delta("lo"), finish, usage(100), "[DONE]"})
+	m := testutil.NewMock(t, []string{delta("Hel"), delta("lo"), finish, usageChunk(100), "[DONE]"})
 	a, _ := newAgent(t, m, nil)
 	evs := drain(t, run(context.Background(), a, "hi there"))
 	var text string
@@ -156,8 +174,8 @@ func TestLoopTextOnly(t *testing.T) {
 
 func TestLoopToolRoundTrip(t *testing.T) {
 	m := testutil.NewMock(t,
-		[]string{toolCall("c1", "read", `{"path":"a.txt"}`), finish, usage(50), "[DONE]"},
-		[]string{delta("done"), finish, usage(80), "[DONE]"},
+		[]string{toolCall("c1", "read", `{"path":"a.txt"}`), finish, usageChunk(50), "[DONE]"},
+		[]string{delta("done"), finish, usageChunk(80), "[DONE]"},
 	)
 	a, _ := newAgent(t, m, nil)
 	evs := drain(t, run(context.Background(), a, "read it"))
@@ -338,7 +356,7 @@ func TestLoopCancelDuringPermission(t *testing.T) {
 }
 
 func TestUsageMatchesServer(t *testing.T) {
-	m := testutil.NewMock(t, []string{delta("x"), finish, usage(777), "[DONE]"})
+	m := testutil.NewMock(t, []string{delta("x"), finish, usageChunk(777), "[DONE]"})
 	a, _ := newAgent(t, m, nil)
 	evs := drain(t, run(context.Background(), a, "hi"))
 	var u *UsageEvent
@@ -367,7 +385,7 @@ func TestNoHiddenTokens(t *testing.T) {
 		t.Fatalf("request only %d bytes", len(body))
 	}
 	chat := a.Session.Messages[:3] // the three messages sent in the request
-	est := tokens.Measure(SystemPrompt(a.Dir), a.Tools.Defs(), a.Tools.Source, chat, 0).Total
+	est := tokens.Measure(SystemPrompt(a.Dir), "", a.Tools.Defs(), a.Tools.Source, chat, 0).Total
 	got := len(body) / 4
 	diff := got - est
 	if diff < 0 {
@@ -395,6 +413,7 @@ func TestLoopServerDropKeepsPartial(t *testing.T) {
 	m := testutil.NewMock(t)
 	a, _ := newAgent(t, m, nil)
 	a.Provider = provider.NewOpenAI(srv.URL, "", nil)
+	a.KeepPartial = true // --print: text already sent is not taken back
 	evs := drain(t, run(context.Background(), a, "first"))
 	d := lastDone(t, evs)
 	if d.Err == nil || !d.Interrupted {
@@ -542,7 +561,7 @@ func TestNoHiddenTokensPlan(t *testing.T) {
 	drain(t, run(context.Background(), a, "and now a follow up"))
 	body := m.Requests()[0]
 	chat := a.Session.Messages[:3]
-	est := tokens.Measure(a.SystemText(), a.ToolDefs(), a.Tools.Source, chat, 0).Total
+	est := tokens.Measure(a.SystemText(""), "", a.ToolDefs(), a.Tools.Source, chat, 0).Total
 	got := len(body) / 4
 	diff := got - est
 	if diff < 0 {
@@ -551,7 +570,7 @@ func TestNoHiddenTokensPlan(t *testing.T) {
 	if float64(diff) > 0.10*float64(got) {
 		t.Fatalf("body/4 = %d, estimate = %d", got, est)
 	}
-	build := tokens.Measure(SystemPrompt(a.Dir), a.Tools.Defs(), a.Tools.Source, chat, 0).Total
+	build := tokens.Measure(SystemPrompt(a.Dir), "", a.Tools.Defs(), a.Tools.Source, chat, 0).Total
 	if est >= build {
 		t.Errorf("plan estimate %d not below build %d", est, build)
 	}
@@ -560,8 +579,8 @@ func TestNoHiddenTokensPlan(t *testing.T) {
 func TestReasoningNotStored(t *testing.T) {
 	r := `{"choices":[{"delta":{"reasoning_content":"SECRETTHOUGHT"}}]}`
 	m := testutil.NewMock(t,
-		[]string{r, delta("one"), finish, usage(50), "[DONE]"},
-		[]string{delta("two"), finish, usage(60), "[DONE]"},
+		[]string{r, delta("one"), finish, usageChunk(50), "[DONE]"},
+		[]string{delta("two"), finish, usageChunk(60), "[DONE]"},
 	)
 	a, _ := newAgent(t, m, nil)
 	evs := drain(t, run(context.Background(), a, "q1"))
@@ -596,7 +615,7 @@ func lastUsage(evs []Event) *UsageEvent {
 }
 
 func TestUsageCarriesCompletion(t *testing.T) {
-	m := testutil.NewMock(t, []string{delta("x"), finish, usage(100), "[DONE]"})
+	m := testutil.NewMock(t, []string{delta("x"), finish, usageChunk(100), "[DONE]"})
 	a, _ := newAgent(t, m, nil)
 	u := lastUsage(drain(t, run(context.Background(), a, "hi")))
 	if u == nil || u.CompletionTokens != 5 || u.Estimated {
@@ -622,8 +641,10 @@ func (s mcpStub) Name() string { return s.name }
 func (s mcpStub) Def() provider.ToolDef {
 	return provider.ToolDef{Name: s.name, Description: "stub", Schema: json.RawMessage(`{"type":"object"}`)}
 }
-func (s mcpStub) Permission(json.RawMessage) (string, string) { return s.name, "*" }
-func (s mcpStub) Source() string                              { return s.src }
+func (s mcpStub) Requests(tool.Context, json.RawMessage) ([]permission.Request, error) {
+	return []permission.Request{{Action: s.name, Resources: []string{"*"}}}, nil
+}
+func (s mcpStub) Source() string { return s.src }
 func (s mcpStub) Run(tool.Context, json.RawMessage) (tool.Result, error) {
 	if s.ran != nil {
 		s.ran.Add(1)
@@ -642,7 +663,7 @@ func TestPlanModeMCPAlwaysAsks(t *testing.T) {
 		[]string{delta("ok"), finish, "[DONE]"},
 	)
 	a, _ := newAgent(t, m, map[string]string{"srv_do": "allow"})
-	a.Rules.Allow("srv_do")
+	_ = a.Rules.Always([]permission.Request{{Action: "srv_do"}})
 	a.Extra = func() []tool.Tool { return []tool.Tool{mcpStub{name: "srv_do", src: "srv"}} }
 	a.Plan = true
 	ch := run(context.Background(), a, "go")

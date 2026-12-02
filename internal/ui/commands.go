@@ -48,10 +48,17 @@ func commandList() []command {
 		{Name: "config", Desc: "settings",
 			Run: func(a *app) tea.Cmd { a.openConfig(); return nil }},
 		{Name: "new", Desc: "start a new session", Run: (*app).newSession},
+		{Name: "compact", Desc: "summarize the conversation to free context", Run: (*app).compactCmd},
+		{Name: "undo", Desc: "take back the last message and its file changes", Run: (*app).undoCmd},
+		{Name: "redo", Desc: "bring it back", Run: (*app).redoCmd},
 		{Name: "plan", Desc: "plan mode: no file changes",
 			Run: func(a *app) tea.Cmd { return a.setMode(modePlan) }},
 		{Name: "build", Desc: "build mode: full tools",
 			Run: func(a *app) tea.Cmd { return a.setMode(modeBuild) }},
+		{Name: "auto", Desc: "only your ask rules and .env files ask", Key: "shift+tab",
+			Run: func(a *app) tea.Cmd { return a.setManual(false) }},
+		{Name: "manual", Desc: "ask before edits, commands and MCP tools", Key: "shift+tab",
+			Run: func(a *app) tea.Cmd { return a.setManual(true) }},
 		{Name: "sidebar", Desc: "toggle the sidebar",
 			Run: func(a *app) tea.Cmd { a.sidebarHidden = !a.sidebarHidden; a.layout(); return nil }},
 		{Name: "statusbar", Desc: "toggle the status bar",
@@ -59,6 +66,9 @@ func commandList() []command {
 		{Name: "statusline", Desc: "configure the bottom bar (e.g. /statusline show current path)",
 			Run:     (*app).statusLine,
 			RunArgs: func(a *app, args string) tea.Cmd { return a.statusLineArgs(args) }},
+		{Name: "permissions", Desc: "saved always answers",
+			Run: func(a *app) tea.Cmd { a.openPermissions(); return nil }},
+		{Name: "stats", Aliases: []string{"usage"}, Desc: "usage statistics", Run: (*app).openStats},
 		{Name: "skills", Desc: "turn skills on or off",
 			Run: func(a *app) tea.Cmd { a.openSkills(); return nil }},
 		{Name: "copy", Desc: "copy the last answer", Run: (*app).copyLast},
@@ -128,33 +138,56 @@ func (a *app) runSlashArgs(text string) (tea.Cmd, bool) {
 
 func helpText() string {
 	var b strings.Builder
-	b.WriteString("keys: enter send · alt+enter newline · tab mode · esc stop turn · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\nagents: tab cycles build, plan and primary agents · @name <task> runs a sub-agent · esc when idle stops the ones the model started\ncommands:")
+	b.WriteString("keys: enter send · alt+enter newline · tab mode · esc stop turn · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\nagents: tab cycles build, plan and primary agents · @name <task> runs a sub-agent · esc when idle stops the ones the model started\napproval: shift+tab auto/manual, also while a turn runs\ncommands:")
 	for _, c := range commandList() {
 		b.WriteString("\n  /" + c.Name + "  " + c.Desc)
+		if c.Name == "undo" {
+			b.WriteString("\n    not restored: ignored files, files outside the project, effects of commands elsewhere, nested repositories")
+		}
 	}
 	return b.String()
 }
 
 func (a *app) quit() tea.Cmd {
+	a.quitOnce.Do(func() { close(a.quitCh) })
 	if a.cancel != nil {
 		a.cancel()
 	}
-	if r := a.deps.Runner; r != nil {
-		// Close cancels every sub-agent and waits for it: off the loop, and
-		// not forever if a tool ignores its cancellation.
-		return tea.Sequence(func() tea.Msg {
-			r.CloseWithin(QuitWait)
-			return nil
-		}, tea.Quit)
+	r, ul := a.deps.Runner, a.deps.Usage
+	if r == nil && ul == nil {
+		return tea.Quit
 	}
-	return tea.Quit
+	// Close cancels every sub-agent and waits for it: off the loop, and
+	// not forever if a tool ignores its cancellation. Then the usage of
+	// the requests that were cut off is written.
+	return func() tea.Msg {
+		if r != nil {
+			r.CloseWithin(QuitWait)
+		}
+		ul.Flush(UsageFlushWait)
+		return tea.QuitMsg{}
+	}
 }
+
+// UsageFlushWait bounds how long quitting waits for the usage log.
+const UsageFlushWait = 500 * time.Millisecond
 
 // QuitWait bounds how long quitting waits for the sub-agents to stop.
 const QuitWait = 3 * time.Second
 
 // newSession starts a fresh session in the same directory.
+func (a *app) restorationBusy() bool {
+	if a.restoring {
+		a.note("busy: restoring files")
+		return true
+	}
+	return false
+}
+
 func (a *app) newSession() tea.Cmd {
+	if a.restorationBusy() {
+		return nil
+	}
 	if a.running {
 		a.note("busy: wait for the turn to finish before starting a new session")
 		return nil
@@ -170,6 +203,7 @@ func (a *app) newSession() tea.Cmd {
 	}
 	a.leaveSession()
 	ag.Session = sess
+	a.undoInputs = nil
 	a.showSession()
 	a.refresh()
 	return nil
@@ -220,10 +254,10 @@ func (a *app) applyMode() tea.Cmd {
 	}
 	var cmd tea.Cmd
 	if a.applied != a.mode {
-		if _, was := a.primary(a.applied); was {
+		if a.entered {
 			a.leaveAgent()
 		}
-		if d, is := a.primary(a.mode); is {
+		if d, is := a.modeDef(a.mode); is {
 			cmd = a.enterAgent(d)
 		}
 		a.applied = a.mode

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -90,7 +91,7 @@ func settingsApp(t *testing.T, sp config.Spring, cfgs map[string]config.MCPServe
 	t.Cleanup(m.Close)
 	cfg := testConfig()
 	cfg.MCP = cfgs
-	ag := &agent.Agent{Dir: "/tmp", Tools: tool.NewRegistry(tool.Builtins()...), Extra: m.Tools, Rules: permission.NewRules(nil)}
+	ag := &agent.Agent{Dir: "/tmp", Tools: tool.NewRegistry(tool.Builtins()...), Extra: m.Tools, Rules: manualRules(nil)}
 	a := sized(t, Deps{Spring: sp, Agent: ag, MCP: m, Config: cfg, SpringPath: config.DefaultSpringPath()}, 140, 40)
 	a.Init()
 	want := map[string]bool{}
@@ -253,6 +254,36 @@ func TestMcpRemoveOpencodeDefinedRefused(t *testing.T) {
 	}
 }
 
+// {file:path} is relative to the springcode file it is saved in.
+func TestMcpReauthFileRef(t *testing.T) {
+	path := springFile(t, "{}")
+	if err := os.WriteFile(filepath.Join(filepath.Dir(path), "tok"), []byte("s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, f, _ := settingsApp(t, spring(), map[string]config.MCPServer{"remote": {URL: "https://r/mcp"}})
+	a.openMCP()
+	selectMCP(t, a, "remote")
+	a.Update(kp("r"))
+	a.mcpv.input.SetValue("{file:none}")
+	a.Update(kp("enter"))
+	if a.mcpv.msg != "cannot read none" || at(readJSON(t, path), "mcp") != nil {
+		t.Errorf("msg %q, file %v", a.mcpv.msg, readJSON(t, path))
+	}
+	a.Update(kp("r"))
+	a.mcpv.input.SetValue("{file:tok}")
+	a.Update(kp("enter"))
+	if got := at(readJSON(t, path), "mcp", "remote", "headers", "Authorization"); got != "Bearer {file:tok}" {
+		t.Fatalf("saved header = %v", got)
+	}
+	pumpMCP(t, a, "remote", "running")
+	f.mu.Lock()
+	h := f.cfgs["remote"].Headers["Authorization"]
+	f.mu.Unlock()
+	if h != "Bearer s3cret" {
+		t.Errorf("restart dialled with header %q", h)
+	}
+}
+
 func TestMcpReauthWritesHeader(t *testing.T) {
 	t.Setenv("TOK", "s3cret")
 	path := springFile(t, "")
@@ -380,28 +411,102 @@ func TestConfigCyclePermission(t *testing.T) {
 	path := springFile(t, "")
 	a, ag := configApp(t)
 	a.openConfig()
-	selectConfig(t, a, "Approve bash")
-	if ag.Rules.Decide("shell", "") != permission.Ask {
+	selectConfig(t, a, "Approve shell")
+	if decide(ag.Rules, "shell", "") != permission.Ask {
 		t.Fatal("setup: shell should ask")
 	}
 	a.Update(kp("enter"))
-	if got := ag.Rules.Decide("shell", ""); got != permission.Deny {
+	if got := decide(ag.Rules, "shell", ""); got != permission.Deny {
 		t.Errorf("shell = %s, want deny", got)
 	}
 	if got := at(readJSON(t, path), "permission", "bash"); got != "deny" {
 		t.Errorf("file bash = %v", got)
 	}
 	a.Update(kp("enter"))
-	if got := ag.Rules.Decide("shell", ""); got != permission.Allow {
+	if got := decide(ag.Rules, "shell", ""); got != permission.Allow {
 		t.Errorf("shell = %s, want allow", got)
 	}
-	selectConfig(t, a, "Approve write")
+	selectConfig(t, a, "Approve edit")
 	a.Update(kp("space")) // ask → deny
-	if got := ag.Rules.Decide("write", ""); got != permission.Deny {
+	if got := decide(ag.Rules, "write", ""); got != permission.Deny {
 		t.Errorf("write = %s", got)
 	}
-	if got := at(readJSON(t, path), "permission", "write"); got != "deny" {
-		t.Errorf("file write = %v", got)
+	if got := at(readJSON(t, path), "permission"); !reflect.DeepEqual(got, map[string]any{"bash": "allow", "edit": "deny"}) {
+		t.Errorf("file permission = %v", got)
+	}
+	for _, r := range a.configRows() {
+		if strings.HasPrefix(r.label, "Approve ") && r.label != "Approve edit" && r.label != "Approve shell" {
+			t.Errorf("row %q", r.label)
+		}
+	}
+}
+
+// The same for one of several files, of a folder above.
+func TestConfigRowSetByParent(t *testing.T) {
+	path := springFile(t, "")
+	dir := t.TempDir()
+	near := filepath.Join(dir, "a", "b")
+	if err := os.MkdirAll(near, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for file, text := range map[string]string{
+		filepath.Join(dir, "springcode.json"):  `{"permission": {"bash": "ask"}}`,
+		filepath.Join(near, "opencode.json"):   `{"permission": {"bash": "allow"}}`,
+		filepath.Join(near, "springcode.json"): `{"permission": {"read": "ask"}}`,
+	} {
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, ag := configApp(t)
+	cfg, _, err := config.LoadAll(config.LoadOptions{SpringGlobal: path, ProjectDir: near})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.deps.Config.Permissions = cfg.Permissions
+	ag.Rules = permission.NewRules(nil, cfg.Permissions, nil)
+	if effect, file := a.rule("shell"); effect != permission.Ask || file != "springcode.json" {
+		t.Errorf("%s, %s", effect, file)
+	}
+	if _, file := a.rule("edit"); file != "" {
+		t.Errorf("edit set by %s", file)
+	}
+}
+
+// A row that a project file decides says so and does not change.
+func TestConfigRowSetByProject(t *testing.T) {
+	path := springFile(t, "")
+	a, ag := configApp(t)
+	set := permission.Set{
+		Global:  []permission.Rule{{Action: "edit", Resource: "*", Effect: permission.Ask, Source: "/g/opencode.jsonc"}},
+		Project: []permission.Rule{{Action: "shell", Resource: "*", Effect: permission.Ask, Source: "/proj/opencode.json"}},
+	}
+	a.deps.Config.Permissions = set
+	ag.Rules = permission.NewRules(nil, set, nil)
+	a.openConfig()
+	if got := plain(a.View()); !strings.Contains(got, "ask (set by opencode.json)") {
+		t.Errorf("view:\n%s", got)
+	}
+	for _, running := range []bool{false, true} {
+		a.running = running
+		selectConfig(t, a, "Approve shell")
+		a.Update(kp("enter"))
+		if a.cfgv.msg != "set by opencode.json; not changed" {
+			t.Errorf("msg = %q", a.cfgv.msg)
+		}
+		if e, _ := ag.Rules.Switch("shell"); e != permission.Ask || len(a.pendingRules) != 0 {
+			t.Errorf("shell = %s, pending %v", e, a.pendingRules)
+		}
+		if _, err := os.Stat(path); err == nil {
+			t.Error("file written")
+		}
+	}
+	a.running = false
+	// A global file's rule does not stop the row.
+	selectConfig(t, a, "Approve edit")
+	a.Update(kp("enter"))
+	if got := decide(ag.Rules, "edit", "a"); got != permission.Deny {
+		t.Errorf("edit = %s", got)
 	}
 }
 
@@ -471,6 +576,7 @@ func TestConfigMinWidthAndBar(t *testing.T) {
 func TestConfigDefaultModel(t *testing.T) {
 	path := springFile(t, "")
 	a, ag := configApp(t)
+	a.deps.Config.Variant = "high"
 	a.openConfig()
 	selectConfig(t, a, "Default model")
 	a.Update(kp("enter"))
@@ -483,7 +589,7 @@ func TestConfigDefaultModel(t *testing.T) {
 		}
 	}
 	a.Update(kp("enter"))
-	if ag.Model != "meta/muse-glimmer" || a.deps.Config.Model != "lmonster/muse-glimmer" {
+	if ag.Model != "meta/muse-glimmer" || a.deps.Config.Model != "lmonster/muse-glimmer" || a.deps.Config.Variant != "" {
 		t.Errorf("model = %q, config %q", ag.Model, a.deps.Config.Model)
 	}
 	if got := at(readJSON(t, path), "model"); got != "lmonster/muse-glimmer" {
@@ -505,24 +611,135 @@ func TestConfigOpensMCP(t *testing.T) {
 	}
 }
 
-// Cycling "Approve edit" also pins write, so a restart (NewRules, where edit
-// governs a missing write) keeps write where it was.
-func TestConfigEditPinsWrite(t *testing.T) {
-	path := springFile(t, "")
+// A row that the global springcode file decides after the switch's place is
+// locked, whether or not the file has a value for it.
+func TestConfigRowLocked(t *testing.T) {
+	for _, c := range []struct {
+		file, effect string
+		locked       bool
+	}{
+		{`{"permission": {"bash": "allow"}, "permissions": [{"action": "shell", "resource": "*", "effect": "deny"}]}`, "deny", true},
+		{`{"permissions": [{"action": "*", "resource": "*", "effect": "deny"}]}`, "deny", true},
+		{`{"permission": {"bash": "allow", "*": "deny"}}`, "deny", true},
+		{`{"permission": {"bash": "deny", "*": "allow"}}`, "allow", true},
+		{`{"permission": {"bash": {"*": "allow", "**": "deny"}}}`, "deny", true},
+		{`{"permission": {"bash": "deny"}, "permissions": [{"action": "shell", "resource": "rm *", "effect": "deny"}]}`, "deny", false},
+		{`{"permission": {"bash": {"git *": "allow", "*": "deny"}}}`, "deny", true},
+		{`{"permission": {"bash": {"git *": "allow", "*": "ask"}}}`, "ask", true},
+		{`{"permission": {"bash": {"git *": "allow"}, "shell": "ask"}}`, "ask", true},
+		{`{"permission": {"bash": {"git *": "allow"}, "shell": "deny"}}`, "deny", true},
+		{`{"permission": {"edit": {"a": "allow"}, "write": "deny"}}`, "deny", true},
+		{`{"permission": {"bash": {"*": "ask", "git *": "allow"}}}`, "ask", false},
+		{`{"permission": {"*": {"rm *": "deny"}, "bash": "ask"}}`, "ask", true},
+		{`{"permission": {"*": {"rm *": "deny"}}}`, "allow", true},
+		{`{"permission": {"shell": "allow", "*": "deny"}}`, "deny", false},
+		{`{"permission": {"bash": "ask", "*": {"rm *": "deny"}}}`, "ask", false},
+	} {
+		path := springFile(t, c.file)
+		action := "shell"
+		if strings.Contains(c.file, `"edit"`) {
+			action = "edit"
+		}
+		a, ag := configApp(t)
+		cfg, _, err := config.LoadAll(config.LoadOptions{SpringGlobal: path, ProjectDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.deps.Config.Permissions = cfg.Permissions
+		ag.Rules = permission.NewRules(nil, cfg.Permissions, nil)
+		a.openConfig()
+		want := c.effect
+		if c.locked {
+			want += " (set by springcode.jsonc)"
+		}
+		for _, r := range a.configRows() {
+			if r.label == "Approve "+action && r.value != want {
+				t.Errorf("%s: row %q, want %q", c.file, r.value, want)
+			}
+		}
+		selectConfig(t, a, "Approve "+action)
+		a.Update(kp("enter"))
+		b, _ := os.ReadFile(path)
+		if got := a.cfgv.msg == "set by springcode.jsonc; not changed"; got != c.locked {
+			t.Errorf("%s: msg %q", c.file, a.cfgv.msg)
+		}
+		if same := string(b) == c.file; same != c.locked {
+			t.Errorf("%s: file is now %s", c.file, b)
+		}
+		if e := decide(ag.Rules, action, "ls"); (e == c.effect) != c.locked {
+			t.Errorf("%s: %s = %s", c.file, action, e)
+		}
+		// Rules on top, as a primary agent's, do not unlock the row.
+		ag.Rules = ag.Rules.With([]permission.Rule{{Action: action, Resource: "*", Effect: permission.Ask}})
+		if _, file := a.rule(action); (file == "springcode.jsonc") != c.locked {
+			t.Errorf("%s: under an agent: %q", c.file, file)
+		}
+	}
+}
+
+// A deny in the file is an ordinary rule the row can still change; each
+// step decides the same after a restart.
+func TestConfigCycleSavedDeny(t *testing.T) {
+	for _, file := range []string{`{"permission": {"bash": "deny"}}`, `{"permission": {"bash": {"*": "deny"}}}`, `{"permission": {"*": "ask", "shell": "deny"}}`} {
+		path := springFile(t, file)
+		reload := func() permission.Set {
+			t.Helper()
+			cfg, _, err := config.LoadAll(config.LoadOptions{SpringGlobal: path, ProjectDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return cfg.Permissions
+		}
+		a, ag := configApp(t)
+		a.deps.Config.Permissions = reload()
+		ag.Rules = permission.NewRules(nil, reload(), nil)
+		a.openConfig()
+		selectConfig(t, a, "Approve shell")
+		for i, want := range []string{"deny", "allow", "ask", "deny", "allow"} {
+			if i > 0 {
+				a.Update(kp("enter"))
+			}
+			got, by := a.rule("shell")
+			if got != want || by != "" || decide(ag.Rules, "shell", "ls") != want {
+				t.Errorf("%s step %d: row %s (%s), shell %s, want %s", file, i, got, by, decide(ag.Rules, "shell", "ls"), want)
+			}
+			if got := decide(permission.NewRules(nil, reload(), nil), "shell", "ls"); got != want {
+				t.Errorf("%s step %d: after a restart %s, want %s", file, i, got, want)
+			}
+		}
+	}
+}
+
+// edit and write are one action: the row changes both, and a restart keeps
+// that.
+func TestConfigEditCoversWrite(t *testing.T) {
+	path := springFile(t, `{"permission": {"write": "deny", "edit": {"a": "ask"}}}`)
 	a, ag := configApp(t)
 	a.openConfig()
 	selectConfig(t, a, "Approve edit")
-	a.Update(kp("enter")) // ask → deny
-	if ag.Rules.Decide("edit", "") != permission.Deny || ag.Rules.Decide("write", "") != permission.Ask {
-		t.Fatalf("session: edit %s write %s", ag.Rules.Decide("edit", ""), ag.Rules.Decide("write", ""))
+	for _, want := range []string{permission.Deny, permission.Allow, permission.Ask} {
+		a.Update(kp("enter"))
+		if decide(ag.Rules, "edit", "") != want || decide(ag.Rules, "write", "") != want {
+			t.Fatalf("edit %s write %s, want %s", decide(ag.Rules, "edit", ""), decide(ag.Rules, "write", ""), want)
+		}
+		cfg, _, err := config.LoadAll(config.LoadOptions{SpringGlobal: path, ProjectDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := decide(permission.NewRules(nil, cfg.Permissions, nil), "edit", ""); got != want {
+			t.Fatalf("after reload %s, want %s", got, want)
+		}
 	}
-	cfg, err := config.Load(path, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
+	// During a turn the change waits, and the row shows it.
+	a.running = true
+	a.Update(kp("enter"))
+	if got, _ := a.rule("edit"); got != permission.Deny || decide(ag.Rules, "edit", "") != permission.Ask {
+		t.Fatalf("pending: row %s, rules %s", got, decide(ag.Rules, "edit", ""))
 	}
-	r := permission.NewRules(cfg.Permission)
-	if r.Decide("edit", "") != permission.Deny || r.Decide("write", "") != permission.Ask {
-		t.Fatalf("after reload: edit %s write %s", r.Decide("edit", ""), r.Decide("write", ""))
+	a.running = false
+	a.applyPendingRules()
+	if decide(ag.Rules, "write", "") != permission.Deny {
+		t.Fatal("pending change not applied")
 	}
 }
 
@@ -611,5 +828,49 @@ func TestConfigSkillsSourceCycles(t *testing.T) {
 	a.Update(kp("enter"))
 	if v := at(readJSON(t, path), "skills", "source"); v != "both" {
 		t.Fatalf("third press: skills.source = %v", v)
+	}
+}
+
+// Saving a skills setting keeps the folders of a list of skills.
+func TestSkillsListSurvivesSave(t *testing.T) {
+	for _, list := range []string{
+		`["my/a", "~/b", "https://x.example/s", "{env:SKDIR}/c", ""]`,
+		"[\n    // first\n    \"my/a\", // own\n    /* second */ \"~/b\",\n    \"https://x.example/s\", \"{env:SKDIR}/c\",\n    // last\n  ]",
+		`[]`,
+	} {
+		for name, save := range map[string]func(*app) string{
+			"source":   func(a *app) string { a.cfgv = &configView{}; a.cycleSkillsSource(); return a.cfgv.msg },
+			"disabled": func(a *app) string { a.skv = &skillsView{}; a.toggleSkill("x"); return a.skv.msg },
+		} {
+			t.Setenv("SKDIR", "/sk")
+			t.Setenv("HOME", "/home/me")
+			path := springFile(t, "{\n  // skills\n  \"skills\": "+list+", // after\n  \"model\": \"a/b\"\n}\n")
+			oc := filepath.Join(t.TempDir(), "opencode.json")
+			if err := os.WriteFile(oc, []byte(`{"skills": {"paths": ["other"]}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			opts := config.LoadOptions{OpencodeGlobal: oc, SpringGlobal: path, ProjectDir: t.TempDir()}
+			_, before, err := config.LoadAll(opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, _ := configApp(t)
+			if msg := save(a); msg != "" {
+				t.Errorf("%s: %s", name, msg)
+			}
+			_, after, err := config.LoadAll(opts)
+			b, _ := os.ReadFile(path)
+			if err != nil || !reflect.DeepEqual(after.SkillPaths, before.SkillPaths) {
+				t.Errorf("%s: paths %q, want %q, %v\n%s", name, after.SkillPaths, before.SkillPaths, err, b)
+			}
+			if name == "source" && after.SkillsSource != config.SourceOpencode || name == "disabled" && !reflect.DeepEqual(after.SkillsDisabled, []string{"x"}) {
+				t.Errorf("%s: %+v", name, after)
+			}
+			for _, c := range []string{"// skills", "// after", "// first", "// own", "/* second */", "// last"} {
+				if (strings.Contains(list, c) || c == "// skills" || c == "// after") && !strings.Contains(string(b), c) {
+					t.Errorf("%s: %s is missing:\n%s", name, c, b)
+				}
+			}
+		}
 	}
 }

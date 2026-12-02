@@ -8,25 +8,33 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/instructions"
 	"github.com/fewmysteriessolved/springcode/internal/lmstudio"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
+	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/internal/ui"
+	"github.com/fewmysteriessolved/springcode/internal/usage"
 )
 
 // Exit codes.
@@ -81,15 +89,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	var (
 		modelRef, sessionID, prompt, source string
-		cont, showVersion                   bool
+		cont, showVersion, auto, manual     bool
 	)
-	fs.StringVar(&modelRef, "m", "", "model as provider/model")
+	fs.StringVar(&modelRef, "m", "", "model as provider/model or provider/model#variant")
 	fs.BoolVar(&cont, "c", false, "continue the newest session for this directory")
 	fs.BoolVar(&cont, "continue", false, "continue the newest session for this directory")
 	fs.StringVar(&sessionID, "s", "", "open session by ID")
 	fs.StringVar(&sessionID, "session", "", "open session by ID")
 	fs.StringVar(&source, "config-source", "", "config files to use: both, opencode or springcode")
 	fs.StringVar(&prompt, "print", "", "run one turn without the TUI and print the answer")
+	fs.BoolVar(&auto, "auto", false, "run tools without asking, except what your rules ask for")
+	fs.BoolVar(&manual, "manual", false, "ask before edits, commands and MCP tools")
 	fs.BoolVar(&showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -100,6 +110,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if showVersion {
 		fmt.Fprintln(stdout, "spring", version)
 		return exitOK
+	}
+	if auto && manual {
+		fmt.Fprintln(stderr, "use --auto or --manual, not both")
+		return exitConfig
 	}
 	printMode := false
 	fs.Visit(func(f *flag.Flag) {
@@ -118,29 +132,74 @@ func run(args []string, stdout, stderr io.Writer) int {
 		SpringGlobal:   config.DefaultSpringPath(),
 		ProjectDir:     cwd,
 		Source:         source,
+		Model:          modelRef,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitConfig
 	}
 
-	ref := firstNonEmpty(modelRef, cfg.Model, firstSupported(cfg))
+	// Agents: a bad file or value is skipped with a note, a malformed
+	// permission rule stops startup.
+	proj := project.Find(cwd)
+	projDirs := proj.Up()
+	slices.Reverse(projDirs) // farthest first
+	defs, errs := agents.Load(agents.LoadOptions{
+		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
+		ProjectDirs: projDirs, ProjectRoot: proj.Root, Source: spring.ConfigSource, Blocks: cfg.AgentBlocks,
+	})
+	var agentNotes []string
+	for _, e := range errs {
+		var re *permission.RuleError
+		if errors.As(e, &re) {
+			fmt.Fprintln(stderr, e)
+			return exitConfig
+		}
+		agentNotes = append(agentNotes, e.Error())
+	}
+	var buildDef *agents.Def
+	for i := range defs {
+		if defs[i].Name == "build" {
+			buildDef = &defs[i]
+		}
+	}
+
+	// The model: -m, then the build agent's, then the config's.
+	ref := cfg.Model
+	fromBuild := false
+	if buildDef != nil && modelRef == "" && buildDef.Model != "" {
+		ref, fromBuild = buildDef.Model, true
+	}
+	ref = firstNonEmpty(ref, firstSupported(cfg))
 	if ref == "" {
+		printNotes(stderr, cfg.Notes)
 		fmt.Fprintln(stderr, "no model configured")
 		return exitConfig
 	}
 	prov, model, err := cfg.Resolve(ref)
 	if err != nil {
+		printNotes(stderr, cfg.Notes)
+		if fromBuild {
+			err = buildDef.ModelError(err)
+		}
 		fmt.Fprintln(stderr, err)
 		return exitConfig
 	}
 	if !prov.Supported {
-		fmt.Fprintf(stderr, "provider %q (%s) is not supported yet\n", prov.ID, prov.Package)
+		printNotes(stderr, cfg.Notes)
+		err := fmt.Errorf("provider %q is not supported yet", prov.ID)
+		if fromBuild {
+			err = buildDef.ModelError(err)
+		} else if w := cfg.ModelWritten(); w != "" && ref == cfg.Model {
+			err = fmt.Errorf("the model %s names is not supported yet", w)
+		}
+		fmt.Fprintln(stderr, err)
 		return exitConfig
 	}
 	cfg.Model = ref // the UI shows the human ref
 
 	data := dataDir()
+	ulog := usage.Open(data)
 	store := session.Store{Root: filepath.Join(data, "sessions")}
 	var sess *session.Session
 	switch {
@@ -170,27 +229,50 @@ func run(args []string, stdout, stderr io.Writer) int {
 	mgr := mcp.New(cfg.MCP, mcp.Options{LogDir: filepath.Join(data, "mcp")})
 	defer mgr.Close()
 
-	ag := &agent.Agent{
-		Provider: provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil),
-		Model:    model.ModelID,
-		Extra:    mgr.Tools,
-		Rules:    permission.NewRules(cfg.Permission),
-		Session:  sess,
-		Dir:      cwd,
+	// One mode for the main agent and, through With, every sub-agent. The
+	// flag beats the config.
+	mode := new(permission.Mode)
+	mode.SetManual(manual || !auto && spring.Approval == config.ApprovalManual)
+
+	// Trouble with the saved answers never stops the app.
+	notes := append(slices.Clone(cfg.Notes), agentNotes...)
+	saved, err := permission.OpenSaved(data, proj.Root)
+	if err != nil {
+		notes = append(notes, err.Error())
 	}
 
-	// Agents and skills: a bad file is skipped with a note, never fatal.
-	var notes []string
-	defs, errs := agents.Load(agents.LoadOptions{
-		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
-		ProjectDir: cwd, Source: spring.ConfigSource, Blocks: cfg.AgentBlocks,
-	})
-	for _, e := range errs {
-		notes = append(notes, e.Error())
+	ag := &agent.Agent{
+		Model:   model.ModelID,
+		Extra:   mgr.Tools,
+		Rules:   permission.NewRules(mode, cfg.Permissions, saved),
+		Session: sess,
+		Dir:     cwd,
+		Project: proj,
 	}
+	kind := "main"
+	if printMode {
+		kind = "print"
+	}
+	// --print can't take back text it has already written.
+	ag.KeepPartial = printMode
+	wins := &tokens.Windows{}
+	ag.Compaction = cfg.Compaction
+	ag.Window = wins.For(cfg, ref)
+	ag.Provider = ulog.Wrap(provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil), cfg.BaseRef(ref), ag.UsageMeta(kind))
+
+	// Instructions: read at the start of each turn; their notes come once.
+	loader := &instructions.Loader{Global: globalInstructionFiles(spring.ConfigSource), Project: proj, Sources: cfg.Instructions}
+	var instrNotes noteSink
+	ag.Instructions = func(ctx context.Context) []instructions.File {
+		files, notes := loader.Load(ctx)
+		instrNotes.send(notes)
+		return files
+	}
+
+	// Skills: a bad file is skipped with a note, never fatal.
 	allSkills, errs := skills.Discover(skills.DiscoverOptions{
 		OpencodeGlobal: config.DefaultGlobalPath(), SpringGlobal: config.DefaultSpringPath(),
-		ProjectDir: cwd, Source: spring.SkillsSource, ExtraPaths: spring.SkillPaths,
+		ProjectDirs: projDirs, Source: spring.SkillsSource, ExtraPaths: spring.SkillPaths,
 	})
 	for _, e := range errs {
 		notes = append(notes, e.Error())
@@ -205,46 +287,145 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	runner := agent.NewRunner(agent.RunnerOptions{
 		Defs: defs, Parent: ag, Store: store, MaxParallel: spring.MaxParallel,
-		Resolve: resolver(cfg), Ensure: ensureModel(cfg, ask),
+		Resolve: resolver(cfg, ulog, ag), Ensure: ensureModel(cfg, ask),
+		Window: func(ref string) int { return wins.For(cfg, ref)() },
 	})
+	var compNotes noteSink
+	ag.Summarizer, ag.SummarizerWindow = compactionSummarizer(cfg, ulog, defs, ag, wins, func(n string) { compNotes.send([]string{n}) })
+	// The usage of requests still running is written after the sub-agents
+	// stopped (defers run last in, first out).
+	defer ulog.Flush(ui.UsageFlushWait)
 	// Bounded like quitting from the UI: a tool that ignores its
 	// cancellation must not keep the process from exiting.
 	defer runner.CloseWithin(ui.QuitWait)
 	ag.Runner = runner
 	ag.Tools = tool.NewRegistry(parentTools(runner, enabledSkills(allSkills, spring.SkillsDisabled))...)
+	if buildDef != nil {
+		// Sub-agents start from the plain config, not from BUILD's settings.
+		runner.SetBase(&agent.Base{Tools: ag.Tools, Extra: ag.Extra, Rules: ag.Rules})
+		ui.ApplyDef(ag, *buildDef)
+	}
 
 	if printMode {
+		printNotes(stderr, notes)
+		instrNotes.set(func(n string) { fmt.Fprintln(stderr, oneLine(n)) })
+		compNotes.set(func(n string) { fmt.Fprintln(stderr, oneLine(n)) })
+		waitWindow(cfg, wins, ref)
+		loader.Start(context.Background()) // the URLs load while the servers connect
+		ulog.OnError(func(err error) { fmt.Fprintln(stderr, oneLine("usage log: "+err.Error())) })
 		// Scripts must see the tools: wait for every server (each bounded
 		// by the connect timeout, all in parallel) before the request.
 		mgr.StartAll()
 		mgr.Wait()
 		go drainPrint(runner)
-		return runPrint(ag, runner, prompt, stdout, stderr)
+		// A signal ends the turn like esc does and the process exits with
+		// 128+signal after the deferred shutdown (sub-agents, usage log). A
+		// second signal kills at once.
+		ctx, sig := interruptible()
+		code := runPrint(ctx, ag, runner, prompt, stdout, stderr)
+		if s := sig(); s != 0 {
+			return 128 + int(s)
+		}
+		return code
 	}
 
 	// Snapshot and window lookup run inside the UI, after the first frame.
 	// A snapshot failure must not stop the app; the sidebar shows why.
+	var prog *tea.Program // set below; the tracker's notes go through it
 	deps := ui.Deps{
-		Agent:        ag,
-		Config:       cfg,
-		Spring:       spring,
-		MCP:          mgr,
-		SpringPath:   config.DefaultSpringPath(),
-		StartTracker: func() (*snapshot.Tracker, error) { return snapshot.Start(cwd, data) },
-		Store:        store,
-		Window:       model.Context,
-		Runner:       runner,
-		Agents:       defs,
-		LoadAsks:     asks,
-		Skills:       allSkills,
-		Notes:        notes,
+		Agent:      ag,
+		Config:     cfg,
+		Spring:     spring,
+		MCP:        mgr,
+		SpringPath: config.DefaultSpringPath(),
+		StartTracker: func() (*snapshot.Tracker, error) {
+			t, err := snapshot.Start(proj, data)
+			if err != nil {
+				return nil, err
+			}
+			t.SetNotify(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
+			go t.Prune(time.Now()) // old refs and objects; at most once a day, bounded
+			return t, nil
+		},
+		Store:    store,
+		Window:   model.Context,
+		Runner:   runner,
+		Agents:   defs,
+		LoadAsks: asks,
+		Skills:   allSkills,
+		Saved:    saved,
+		Notes:    notes,
+		Usage:    ulog,
+
+		StartInstructions: func() { loader.Start(context.Background()) },
+		Windows:           wins,
 	}
 	// Cell motion is enough: the chat viewport only needs wheel events.
-	if _, err := tea.NewProgram(ui.New(deps), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run(); err != nil {
+	uiModel := ui.New(deps)
+	prog = tea.NewProgram(uiModel, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	// Whatever ended the program, a turn still running is cancelled so the
+	// deferred shutdown can write its usage.
+	defer ui.StopTurn(uiModel)
+	ulog.OnError(func(err error) { prog.Send(ui.NoteMsg(oneLine("usage log: " + err.Error()))) })
+	instrNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
+	compNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
+	if _, err := prog.Run(); err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitRuntime
 	}
 	return exitOK
+}
+
+// globalInstructionFiles are the candidates for the global instruction file,
+// best first: AGENTS.md next to the global springcode config file, then next
+// to the opencode one (each only when the config source reads that kind of
+// file), then ~/.claude/CLAUDE.md, which is always one.
+func globalInstructionFiles(source string) []string {
+	var out []string
+	if p := config.DefaultSpringPath(); p != "" && source != config.SourceOpencode {
+		out = append(out, filepath.Join(filepath.Dir(p), "AGENTS.md"))
+	}
+	if p := config.DefaultGlobalPath(); p != "" && source != config.SourceSpringcode {
+		out = append(out, filepath.Join(filepath.Dir(p), "AGENTS.md"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		out = append(out, filepath.Join(home, ".claude", "CLAUDE.md"))
+	}
+	return out
+}
+
+// noteSink passes notes on to whoever shows them, once that is set; until
+// then they wait.
+type noteSink struct {
+	mu      sync.Mutex
+	show    func(string)
+	waiting []string
+}
+
+func (s *noteSink) set(show func(string)) {
+	s.mu.Lock()
+	s.show = show
+	waiting := s.waiting
+	s.waiting = nil
+	s.mu.Unlock()
+	for _, n := range waiting {
+		show(n)
+	}
+}
+
+func (s *noteSink) send(notes []string) {
+	s.mu.Lock()
+	show := s.show
+	if show == nil {
+		s.waiting = append(s.waiting, notes...)
+	}
+	s.mu.Unlock()
+	if show == nil {
+		return
+	}
+	for _, n := range notes {
+		show(n)
+	}
 }
 
 // parentTools are the main agent's tools: the builtins, the skill tool when
@@ -276,16 +457,17 @@ func enabledSkills(all []skills.Skill, disabled []string) []skills.Skill {
 }
 
 // resolver turns a sub-agent's provider/model into a provider and model ID.
-func resolver(cfg *config.Config) func(string) (provider.Provider, string, error) {
+// Its requests are recorded in ulog as the parent's project and session.
+func resolver(cfg *config.Config, ulog *usage.Log, parent *agent.Agent) func(string) (provider.Provider, string, error) {
 	return func(ref string) (provider.Provider, string, error) {
 		p, m, err := cfg.Resolve(ref)
 		if err != nil {
 			return nil, "", err
 		}
 		if !p.Supported {
-			return nil, "", fmt.Errorf("provider %q (%s) is not supported yet", p.ID, p.Package)
+			return nil, "", fmt.Errorf("provider %q is not supported yet", p.ID)
 		}
-		return provider.NewOpenAI(p.BaseURL, p.APIKey, nil), m.ModelID, nil
+		return ulog.Wrap(provider.NewOpenAI(p.BaseURL, p.APIKey, nil), cfg.BaseRef(ref), parent.UsageMeta("sub")), m.ModelID, nil
 	}
 }
 
@@ -348,16 +530,21 @@ func drainPrint(r *agent.Runner) {
 // stderr, and every permission request denied. When the turn started
 // sub-agents, it waits for them and answers their reports in further
 // turns, so the exit follows the last of them.
-func runPrint(ag *agent.Agent, r *agent.Runner, prompt string, stdout, stderr io.Writer) int {
+func runPrint(ctx context.Context, ag *agent.Agent, r *agent.Runner, prompt string, stdout, stderr io.Writer) int {
 	for text := prompt; ; text = "" {
-		if code := printTurn(ag, text, stdout, stderr); code != exitOK {
+		if code := printTurn(ctx, ag, text, stdout, stderr); code != exitOK {
 			return code
+		}
+		if ctx.Err() != nil {
+			return exitRuntime
 		}
 		if r == nil {
 			return exitOK
 		}
-		if err := r.Wait(context.Background()); err != nil {
-			fmt.Fprintln(stderr, err)
+		if err := r.Wait(ctx); err != nil {
+			if ctx.Err() == nil {
+				fmt.Fprintln(stderr, err)
+			}
 			return exitRuntime
 		}
 		if r.Pending() == 0 {
@@ -366,9 +553,33 @@ func runPrint(ag *agent.Agent, r *agent.Runner, prompt string, stdout, stderr io
 	}
 }
 
-func printTurn(ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
+// interruptible returns a context cancelled by the first SIGINT or SIGTERM
+// and a function giving that signal (0 if none came). After the first signal
+// the default action is restored, so a second one ends the process.
+func interruptible() (context.Context, func() syscall.Signal) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	var mu sync.Mutex
+	var got syscall.Signal
+	go func() {
+		s := <-ch
+		signal.Stop(ch)
+		mu.Lock()
+		got, _ = s.(syscall.Signal)
+		mu.Unlock()
+		cancel()
+	}()
+	return ctx, func() syscall.Signal {
+		mu.Lock()
+		defer mu.Unlock()
+		return got
+	}
+}
+
+func printTurn(ctx context.Context, ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
 	out := make(chan agent.Event)
-	go ag.Run(context.Background(), prompt, out)
+	go ag.Run(ctx, prompt, out)
 	names := map[string]string{}
 	for ev := range out {
 		switch e := ev.(type) {
@@ -384,6 +595,22 @@ func printTurn(ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "%s  %s\n", names[e.ID], oneLine(title))
 		case agent.PermissionEvent:
 			e.Reply <- false
+		case agent.RetryEvent:
+			n := fmt.Sprint(e.Attempt)
+			if e.Max > 0 {
+				n += "/" + fmt.Sprint(e.Max)
+			}
+			fmt.Fprintf(stderr, "retrying in %ds (%s): %s\n", int((e.Delay+time.Second-1)/time.Second), n, oneLine(e.Reason))
+		case agent.CompactEvent:
+			switch {
+			case e.Running || errors.Is(e.Err, context.Canceled):
+			case e.Err != nil:
+				if !e.Quiet {
+					fmt.Fprintln(stderr, oneLine("compaction failed: "+agent.FailReason(e.Err)))
+				}
+			default:
+				fmt.Fprintln(stderr, tokens.CompactLabel(e.Before, e.After, e.Estimated))
+			}
 		case agent.TurnDoneEvent:
 			fmt.Fprintln(stdout)
 			if e.Err != nil {
@@ -396,8 +623,14 @@ func printTurn(ag *agent.Agent, prompt string, stdout, stderr io.Writer) int {
 	return exitRuntime
 }
 
+func printNotes(w io.Writer, notes []string) {
+	for _, n := range notes {
+		fmt.Fprintln(w, oneLine(n))
+	}
+}
+
 func oneLine(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+	return strings.Join(strings.Fields(permission.Clean(s)), " ")
 }
 
 func firstNonEmpty(ss ...string) string {
