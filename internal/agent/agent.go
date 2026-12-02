@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fewmysteriessolved/springcode/internal/compact"
 	"github.com/fewmysteriessolved/springcode/internal/instructions"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/project"
@@ -138,6 +139,18 @@ type Agent struct {
 	// none.
 	Instructions func(ctx context.Context) []instructions.File
 
+	// Window is the model's context window in tokens; nil or 0 means unknown,
+	// and then nothing is summarized automatically. It must be safe to call
+	// from the agent's goroutine and must not wait.
+	Window func() int
+	// Compaction is the `compaction` block of the config.
+	Compaction compact.Settings
+	// Summarizer is where summaries are asked for; nil means this agent's
+	// own provider and model. SummarizerWindow is that model's window, when
+	// known (0 otherwise: this model's is used).
+	Summarizer       func() (provider.Provider, string)
+	SummarizerWindow func() int
+
 	// KeepPartial is for --print, where text goes out as it streams and cannot
 	// be taken back: once a request has sent text, a failure ends the turn
 	// (the partial answer is kept) instead of being retried.
@@ -158,6 +171,8 @@ type Agent struct {
 	// turnStep is the session step the running turn belongs to, set when
 	// Run starts (an auto-turn: from the reports it answers).
 	turnStep atomic.Int64
+
+	cs cstate
 
 	instrMu   sync.Mutex
 	lastInstr string // the instruction text loaded last
@@ -318,6 +333,9 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		}
 		step = n
 		a.turnStep.Store(int64(step))
+		a.cs.mu.Lock()
+		a.cs.autoFailed = false // a new message: automatic compaction may try again
+		a.cs.mu.Unlock()
 		if err := a.add(provider.Message{Role: provider.User, Content: userText}); err != nil {
 			return err, false
 		}
@@ -366,18 +384,30 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		if final {
 			defs = nil
 		}
-		chat := a.Session.View()
-		req := provider.Request{
-			Model:    a.Model,
-			Messages: append([]provider.Message{{Role: provider.System, Content: system}}, chat...),
-			Tools:    defs,
-
-			Temperature: a.Temperature,
+		if a.autoCompact(ctx, out, system, defs) {
+			return a.saveInterrupted(""), true
 		}
-		r, err, intr := a.request(ctx, out, req)
+		var chat []provider.Message
+		var nums []int
+		build := func() provider.Request {
+			chat, nums = a.Session.ViewWithNumbers()
+			return provider.Request{
+				Model:    a.Model,
+				Messages: append([]provider.Message{{Role: provider.System, Content: system}}, chat...),
+				Tools:    defs,
+
+				Temperature: a.Temperature,
+			}
+		}
+		r, err, intr := a.request(ctx, out, build, system)
 		if err != nil || intr {
 			return err, intr
 		}
+		total := 0
+		if r.prompt > 0 {
+			total = r.prompt + r.completion
+		}
+		a.noteServer(nums, total)
 		text, calls, prompt, completion, streamed := &r.text, r.calls, r.prompt, r.completion, r.streamed
 		b := tokens.Measure(a.SystemText(""), instr, defs, reg.Source, chat, prompt)
 		ue := UsageEvent{Breakdown: b, CompletionTokens: completion}
@@ -392,7 +422,8 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 			if err := a.add(provider.Message{Role: provider.Assistant, Content: text.String()}); err != nil {
 				return err, false
 			}
-			return nil, false
+			// The next message starts from a conversation that fits.
+			return nil, a.autoCompact(ctx, out, system, defs)
 		}
 		if intr, err := a.runTools(ctx, out, reg, text.String(), calls); intr || err != nil {
 			return err, intr
@@ -417,8 +448,10 @@ type attempt struct {
 // the pending reports and follow-ups were taken into the session before
 // the first try. It returns an error or interrupted instead of an attempt
 // when the turn ends.
-func (a *Agent) request(ctx context.Context, out chan<- Event, req provider.Request) (*attempt, error, bool) {
+func (a *Agent) request(ctx context.Context, out chan<- Event, build func() provider.Request, system string) (*attempt, error, bool) {
 	var bo provider.Backoff // per request: each request starts its delays over
+	var ov overflowState
+	req := build()
 	for {
 		r := a.try(ctx, out, req)
 		if r.cancelled {
@@ -431,8 +464,17 @@ func (a *Agent) request(ctx context.Context, out chan<- Event, req provider.Requ
 			return r, nil, false
 		}
 		sent := r.text.Len() > 0
-		if provider.Classify(r.err) == provider.Overflow && a.handleOverflow(r.err) {
-			continue
+		if provider.Classify(r.err) == provider.Overflow {
+			retry, err, cancelled := a.onOverflow(ctx, out, &ov, req, system, r.err)
+			switch {
+			case cancelled:
+				return nil, a.saveInterrupted(""), true
+			case err != nil:
+				return nil, err, false
+			case retry:
+				req = build() // the summary changed the conversation
+				continue
+			}
 		}
 		var delay time.Duration
 		ok := !(a.KeepPartial && sent) // printed text cannot be taken back
@@ -460,11 +502,6 @@ func (a *Agent) request(ctx context.Context, out chan<- Event, req provider.Requ
 		}
 	}
 }
-
-// handleOverflow is where a request that doesn't fit the model's context
-// will be made smaller (project 2, task 7). It reports whether it did, so
-// the request is sent again; until then the turn ends with the error.
-func (a *Agent) handleOverflow(err error) bool { return false }
 
 func plural(n int, one, many string) string {
 	if n == 1 {

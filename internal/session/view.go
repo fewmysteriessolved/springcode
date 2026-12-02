@@ -568,6 +568,6 @@ func (x *Session) ViewNumbers() []int {
 func (x *Session) ViewWithNumbers() ([]provider.Message, []int) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	msgs, nums := x.st.numbered()
-	return msgs, nums
+	_, nums := x.st.numbered()
+	return append([]provider.Message(nil), x.Messages...), nums
 }

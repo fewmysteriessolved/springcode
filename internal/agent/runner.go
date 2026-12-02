@@ -66,6 +66,9 @@ type RunnerOptions struct {
 	// if needed; the sub-agent waits as StateWaiting meanwhile. nil means
 	// always available. It is not called for agents without a model.
 	Ensure func(ctx context.Context, modelRef string) error
+	// Window is the context window of a model ref, without waiting; 0 is
+	// unknown. nil means unknown for agents with a model of their own.
+	Window func(modelRef string) int
 }
 
 // Runner runs the parent's sub-agents in the background: at most
@@ -242,6 +245,16 @@ func (r *Runner) StartWith(ctx context.Context, def, description, prompt, sessio
 		Sleep: p.Sleep, Jitter: p.Jitter, Now: p.Now,
 
 		Temperature: d.Temperature,
+
+		// Own session and window, the same settings and summarizer.
+		Compaction: p.Compaction, Summarizer: p.Summarizer, SummarizerWindow: p.SummarizerWindow,
+	}
+	switch {
+	case d.Model == "":
+		ag.Window = p.Window
+	case r.opts.Window != nil:
+		ref, window := d.Model, r.opts.Window
+		ag.Window = func() int { return window(ref) }
 	}
 	if extra != nil {
 		ag.Extra = func() []tool.Tool { return filterTools(extra(), allowed) }
