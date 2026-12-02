@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/prompts"
@@ -212,16 +213,24 @@ func Summarize(ctx context.Context, r Request) (summary string, requestTokens in
 	return "", requestTokens, ErrNoSummary
 }
 
-// replyReserve is the most tokens a reply cut to 2000 characters takes.
-const replyReserve = 2010
+// replyReserve is the room kept, besides the nudge, for the reply the nudge
+// request repeats: it is cut to what is left (see reply).
+const replyReserve = 500
 
 // reply is what follows base in the nudge request: the model's reply, cut
-// to 2000 characters, and the nudge. It is nil when they do not fit the
-// budget.
+// to 2000 characters and to the room the budget leaves, and the nudge. It is
+// nil when the nudge does not fit the budget.
 func reply(r Request, base []provider.Message, text, nudge string) []provider.Message {
 	out := []provider.Message{{Role: provider.User, Content: nudge}}
 	if strings.TrimSpace(text) != "" {
-		out = append([]provider.Message{{Role: provider.Assistant, Content: cutText(text)}}, out...)
+		cut := cutText(text)
+		if r.Budget > 0 {
+			room := r.Budget - measure("", r.Tools, base) - groupCost(out)
+			cut = cutBytes(cut, max(room, 0)*4)
+		}
+		if cut != "" {
+			out = append([]provider.Message{{Role: provider.Assistant, Content: cut}}, out...)
+		}
 	}
 	if r.Budget > 0 && measure("", r.Tools, base)+groupCost(out) > r.Budget {
 		return nil
@@ -400,4 +409,15 @@ func fenceLines(s string) int {
 		}
 	}
 	return n
+}
+
+// cutBytes shortens s to at most n bytes, on a character boundary.
+func cutBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }

@@ -390,3 +390,34 @@ func TestNudgeWithoutRoom(t *testing.T) {
 		})
 	}
 }
+
+func TestReserveIsNudgePlus500(t *testing.T) {
+	// P25: the first request leaves room for the nudge and 500 tokens.
+	nudgeCost := estimate(prompts.CompactNudge())
+	base := measure("s", nil, append(conv(), provider.Message{Role: provider.User, Content: prompts.Compact()}))
+	budget := base + nudgeCost + 500
+	m := &mock{steps: []step{say("no template", 0, 0), say(goodSummary, 0, 0)}}
+	_, _, err := Summarize(context.Background(), Request{Provider: m, Model: "m", System: "s", Messages: conv(), Budget: budget})
+	if err != nil || len(m.reqs) != 2 {
+		t.Fatalf("%v after %d requests", err, len(m.reqs))
+	}
+}
+
+func TestReplyCutToRoomLeft(t *testing.T) {
+	nudgeCost := estimate(prompts.CompactNudge())
+	base := measure("s", nil, append(conv(), provider.Message{Role: provider.User, Content: prompts.Compact()}))
+	budget := base + nudgeCost + 100 // room for a reply of 100 tokens
+	huge := strings.Repeat("no template here ", 2000)
+	m := &mock{steps: []step{say(huge, 0, 0), say(goodSummary, 0, 0)}}
+	sum, _, err := Summarize(context.Background(), Request{Provider: m, Model: "m", System: "s", Messages: conv(), Budget: budget})
+	if err != nil || sum != goodSummary {
+		t.Fatalf("%q, %v", sum, err)
+	}
+	if c := measure("s", nil, m.reqs[1].Messages[1:]); c > budget {
+		t.Errorf("the nudge request has %d tokens, budget %d", c, budget)
+	}
+	b := m.reqs[1].Messages
+	if r := b[len(b)-2]; r.Role != provider.Assistant || estimate(r.Content) > 100 {
+		t.Errorf("reply %d tokens: %.60q", estimate(r.Content), r.Content)
+	}
+}
