@@ -7,11 +7,20 @@ Read this first when resuming in a new session.
 - **Execution method (chosen by the owner):** subagent-driven, using `superpowers:subagent-driven-development`. A fresh implementer works on each task, and a reviewer checks it before the next task starts.
 - **Reference:** read-only opencode clone at `~/Documents/visual_code/opencode-ref`.
 
-## How to resume
+## Resume here (paused 2026-12-02 for quota)
+
+Branch `feat/opencode-parity`, last commit `40726a2`, tree clean, all tests passing, nothing merged or pushed.
+
+- **Project 1** (config and permissions): complete, final review and its fixes done (`54fbc1d`).
+- **Project 2** (long sessions): all 10 tasks complete and reviewed (`40726a2`). **Open:** the final whole-branch review was stopped partway, so start it again from scratch, then do one fix wave and one check. After that: write the plan for project 3 (input and sessions, spec § Project 3), get the owner's approval, build it the same way, then pause and report how far springcode has come.
+- **Owner's choices for the remaining work:** subagent-driven; Sonnet builds and does follow-up checks, Opus does main and final reviews (undo-related reviews on Opus too); continue without stopping for routine choices; "pause" in the main chat stops everything; nothing is merged or pushed without asking.
+- **Ledgers** (rulings, deferred minors, review history) are local and not in git: `.superpowers/sdd/<plan name>/progress.md`. Read the one for the plan you're continuing first. The final review of project 2 must triage its `minor (deferred)` lines.
+
+## How to resume a plan
 
 1. Run `git log --oneline` to see which task commits exist.
-2. Open the plan. The first task without all its boxes ticked is the next one.
-3. Continue with `superpowers:subagent-driven-development` from that task.
+2. Read the plan's ledger (above); trust it and git over memory.
+3. Continue with `superpowers:subagent-driven-development` from the next open step.
 
 ## Progress
 
@@ -49,7 +58,7 @@ Read this first when resuming in a new session.
     | binary | 25.9 MB | 26.7 MB (+3.0%) |
 
     Startup to first frame needs a terminal, so it was not measured; the two rows above are what was. The whole first request body is byte-identical between the two.
-- Opencode parity project 2 (instructions, usage statistics, retries, compaction, snapshots per step, /undo and /redo): done on branch `feat/opencode-parity`, not merged. Spec: `docs/superpowers/specs/2026-11-30-opencode-parity-1-3-design.md`. `cmd/spring/long_test.go` runs a long session through the binary (window 16384); `internal/ui/undo_e2e_test.go` runs /undo and /redo with a real agent and tracker.
+- Opencode parity project 2 (instructions, usage statistics, retries, compaction, snapshots per step, /undo and /redo): tasks done, final review open, on branch `feat/opencode-parity`, not merged. Spec: `docs/superpowers/specs/2026-11-30-opencode-parity-1-3-design.md`. `cmd/spring/long_test.go` runs a long session through the binary (window 16384); `internal/ui/undo_e2e_test.go` runs /undo and /redo with a real agent and tracker.
   - Next: project 3 (input and sessions), then a pause.
   - Measured against 54fbc1d (project 1's end), same machine, mock server, empty HOME, 20 runs each, base and branch alternating (median, range). The machine was busy (load average about 12), so the absolute times are higher than in the project 1 table; read the difference, not the level. A second pass of the first two rows gave base 92.9 / 108.6 ms and branch 98.3 / 120.1 ms.
 
