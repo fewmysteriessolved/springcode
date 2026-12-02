@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/bubbles/spinner"
@@ -163,6 +164,8 @@ type app struct {
 	armSeq      int               // counts arming timers, so a stale one is ignored
 
 	windows       *tokens.Windows
+	quitCh        chan struct{} // closed when the app quits: goroutines sending events give up
+	quitOnce      sync.Once
 	compacting    bool // the running activity is a manual compaction, not a turn
 	compactLater  bool // /compact typed during a turn: it runs when the turn ends
 	autoAfterComp bool // an auto-turn waits for the compaction that follows the turn
@@ -198,6 +201,7 @@ func New(d Deps) tea.Model {
 		now:          time.Now,
 	}
 	a.chat.now = func() time.Time { return a.now() }
+	a.quitCh = make(chan struct{})
 	a.windows = d.Windows
 	if a.windows == nil {
 		a.windows = &tokens.Windows{}
@@ -722,21 +726,7 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		auto := a.autoPending && !a.cancelled && !a.stopped && e.Err == nil
 		later := a.compactLater && !a.cancelled && !e.Interrupted
 		a.compactLater = false
-		a.autoPending = false
-		a.subCalls = nil // a call cancelled before its end never gets a row
-		a.running, a.cancelled = false, false
-		if a.cancel != nil {
-			a.cancel()
-			a.cancel = nil
-		}
-		a.dropParentPerms()
-		modeCmd := a.applyMode()
-		a.applyPendingRules()
-		if a.skillsDirty {
-			a.applySkills()
-		}
-		a.refresh()
-		cmds := []tea.Cmd{a.refreshFiles(), modeCmd}
+		cmds := a.endActivity()
 		switch {
 		case later:
 			// The /compact typed during the turn; an auto-turn follows it.

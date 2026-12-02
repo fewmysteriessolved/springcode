@@ -3,8 +3,11 @@ package ui
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -252,5 +255,146 @@ func TestSubagentCompactingState(t *testing.T) {
 	a.Update(subEv("s1", "muse", agent.CompactEvent{Before: 5000, After: 900, Summary: uiSummary, Auto: true}))
 	if s := a.subs["s1"].sub.stateText(a.now()); s != agent.StateRunning {
 		t.Fatalf("state %q", s)
+	}
+}
+
+// runLog records the texts the turns were started with.
+type runLog struct {
+	mu    sync.Mutex
+	texts []string
+}
+
+func (r *runLog) run(ctx context.Context, text string, out chan<- agent.Event) {
+	r.mu.Lock()
+	r.texts = append(r.texts, text)
+	r.mu.Unlock()
+	out <- agent.TurnDoneEvent{}
+}
+
+func (r *runLog) got() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.texts...)
+}
+
+func gatedCompact(gate chan struct{}) func(context.Context, chan<- agent.Event) error {
+	return func(ctx context.Context, out chan<- agent.Event) error {
+		out <- agent.CompactEvent{Running: true}
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			out <- agent.CompactEvent{Err: context.Canceled}
+			return ctx.Err()
+		}
+		out <- agent.CompactEvent{Before: 5000, After: 900, Summary: uiSummary}
+		return nil
+	}
+}
+
+func subFinishes(m tea.Model) {
+	m.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
+	m.Update(subEv("s1", "muse", agent.SubDoneEvent{ID: "s1", Report: "r", FromModel: true}))
+}
+
+func TestCompactSubagentFinishesDuringIdleCompact(t *testing.T) {
+	gate := make(chan struct{})
+	log := &runLog{}
+	m := compactApp(gatedCompact(gate), log.run)
+	m, cmd := slash(t, m, "/compact")
+	subFinishes(m)
+	close(gate)
+	m = pump(t, m, cmd)
+	if got := log.got(); len(got) != 1 || got[0] != "" {
+		t.Fatalf("turns started: %q, want the auto-turn that answers the sub-agent", got)
+	}
+}
+
+func TestCompactSubagentFinishesDuringQueuedCompact(t *testing.T) {
+	turn, gate := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	var texts []string
+	m := compactApp(gatedCompact(gate), func(ctx context.Context, text string, out chan<- agent.Event) {
+		mu.Lock()
+		texts = append(texts, text)
+		first := len(texts) == 1
+		mu.Unlock()
+		if first {
+			<-turn
+		}
+		out <- agent.TurnDoneEvent{}
+	})
+	m = typeText(m, "go")
+	m, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m, _ = slash(t, m, "/compact")
+	close(turn)
+	// The turn ends and starts the compaction; the sub-agent finishes during it.
+	var next tea.Cmd
+	for _, c := range []tea.Cmd{cmd} {
+		msg := c()
+		for _, b := range msg.(tea.BatchMsg) {
+			if b == nil {
+				continue
+			}
+			if am, ok := b().(agentMsg); ok {
+				m, next = m.Update(am)
+				break
+			}
+		}
+	}
+	for i := 0; i < 20 && !m.(*app).compacting; i++ {
+		m = pump(t, m, next)
+		next = nil
+	}
+	if !m.(*app).compacting {
+		t.Fatal("the queued compaction did not start")
+	}
+	subFinishes(m)
+	close(gate)
+	m = pump(t, m, m.(*app).wait(m.(*app).events))
+	mu.Lock()
+	defer mu.Unlock()
+	if len(texts) != 2 || texts[1] != "" {
+		t.Fatalf("turns started: %q", texts)
+	}
+}
+
+func TestCompactAppliesPendingRulesAndSkills(t *testing.T) {
+	gate := make(chan struct{})
+	m := compactApp(gatedCompact(gate), nil)
+	m, cmd := slash(t, m, "/compact")
+	a := m.(*app)
+	a.pendingRules = map[string]string{"edit": "deny"}
+	a.skillsDirty = true
+	close(gate)
+	pump(t, m, cmd)
+	if a.pendingRules != nil || a.skillsDirty {
+		t.Fatalf("pendingRules %v, skillsDirty %v: not applied when the compaction ended", a.pendingRules, a.skillsDirty)
+	}
+}
+
+func TestCompactEscWithPendingResultStartsNoTurn(t *testing.T) {
+	gate := make(chan struct{})
+	log := &runLog{}
+	m := compactApp(gatedCompact(gate), log.run)
+	m, cmd := slash(t, m, "/compact")
+	subFinishes(m)
+	m, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = pump(t, m, cmd)
+	if got := log.got(); len(got) != 0 || m.(*app).autoPending {
+		t.Fatalf("turns %q, autoPending %v", got, m.(*app).autoPending)
+	}
+}
+
+func TestCompactGoroutineEndsAfterQuit(t *testing.T) {
+	before := runtime.NumGoroutine()
+	m := compactApp(func(ctx context.Context, out chan<- agent.Event) error { return nil }, nil)
+	m, _ = slash(t, m, "/compact") // its command is never run: nobody reads the events
+	m.(*app).quit()
+	deadline := time.Now().Add(2 * time.Second)
+	for runtime.NumGoroutine() > before {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines, %d before: the compaction's goroutine still waits to send", runtime.NumGoroutine(), before)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

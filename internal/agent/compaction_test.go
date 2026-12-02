@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -229,8 +231,6 @@ func TestOverflowShrinks(t *testing.T) {
 	}))
 	a.Window = nil // no ceiling: only the server's refusal
 	a.Compaction.Keep = 100000
-	first := compact.Settings{}
-	_ = first
 	d := lastDone(t, drain(t, run(context.Background(), a, "next")))
 	if d.Err != nil {
 		t.Fatal(d.Err)
@@ -377,7 +377,12 @@ func TestSummarizerNotOwn(t *testing.T) {
 	a, fp := compactAgent(t, 6, routed(func(int, provider.Request) []provider.Event { return textReply("x") }))
 	other := &fakeProv{reply: func(ctx context.Context, n int, req provider.Request) []provider.Event { return textReply(summaryText) }}
 	a.Summarizer = func() (provider.Provider, string) { return other, "small" }
-	a.SummarizerWindow = func() int { return 8000 }
+	a.SummarizerWindow = func(model string) int {
+		if model != "small" {
+			t.Errorf("window asked for %q", model)
+		}
+		return 8000
+	}
 	d := lastDone(t, drain(t, run(context.Background(), a, "next")))
 	if d.Err != nil {
 		t.Fatal(d.Err)
@@ -419,5 +424,60 @@ func TestSubagentCompacts(t *testing.T) {
 	})
 	if e.ID != id || summaryRequests(child) != 1 {
 		t.Fatalf("event %+v, %d summary requests", e, summaryRequests(child))
+	}
+}
+
+// P26: a compaction that frees little must not be followed by one on every
+// request of the turn.
+func TestAutoCompactionWaitsForGrowth(t *testing.T) {
+	a, fp := compactAgent(t, 0, routed(func(n int, _ provider.Request) []provider.Event {
+		if n < 5 {
+			return readCall()
+		}
+		return textReply("done")
+	}))
+	if err := os.WriteFile(filepath.Join(a.Dir, "a.txt"), []byte(strings.Repeat(strings.Repeat("x", 69)+"\n", 200)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := lastDone(t, drain(t, run(context.Background(), a, "go")))
+	if d.Err != nil {
+		t.Fatal(d.Err)
+	}
+	if n := summaryRequests(fp); n > 2 {
+		t.Fatalf("%d summaries in %d requests, want at most 2", n, len(fp.requests()))
+	}
+}
+
+// A summary that does not make the conversation smaller is no progress: the
+// next, smaller step follows before the request is sent again.
+func TestOverflowNoProgressGoesToNextStep(t *testing.T) {
+	var mu sync.Mutex
+	summaries := 0
+	a, _ := compactAgent(t, 6, func(ctx context.Context, n int, req provider.Request) []provider.Event {
+		if isSummary(req) {
+			mu.Lock()
+			summaries++
+			k := summaries
+			mu.Unlock()
+			if k == 1 {
+				return textReply("## Objective\n" + strings.Repeat("x", 80000)) // larger than what it replaces
+			}
+			return textReply(summaryText)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if summaries < 2 {
+			return overflowEvents()
+		}
+		return textReply("fits")
+	})
+	a.Window = nil
+	a.Compaction.Keep = 100000
+	d := lastDone(t, drain(t, run(context.Background(), a, "next")))
+	if d.Err != nil {
+		t.Fatal(d.Err)
+	}
+	if n := compactions(a); n != 2 {
+		t.Fatalf("%d compactions: the first one made no progress, so a second comes before the retry", n)
 	}
 }

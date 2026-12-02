@@ -144,6 +144,7 @@ func helpText() string {
 }
 
 func (a *app) quit() tea.Cmd {
+	a.quitOnce.Do(func() { close(a.quitCh) })
 	if a.cancel != nil {
 		a.cancel()
 	}

@@ -27,8 +27,8 @@ const printWindowWait = 2 * time.Second
 // not supported) gives the current model with one note; one that LM Studio
 // has not loaded, or that cannot be checked in 2 s, gives it silently. It
 // never loads a model. The second function is the window of the model the
-// last call chose, 0 when it is the current one or unknown.
-func compactionSummarizer(cfg *config.Config, ulog *usage.Log, defs []agents.Def, parent *agent.Agent, wins *tokens.Windows, note func(string)) (func() (provider.Provider, string), func() int) {
+// first returned, 0 when unknown.
+func compactionSummarizer(cfg *config.Config, ulog *usage.Log, defs []agents.Def, parent *agent.Agent, wins *tokens.Windows, note func(string)) (func() (provider.Provider, string), func(model string) int) {
 	var d *agents.Def
 	for i := range defs {
 		if defs[i].Name == "compaction" {
@@ -39,15 +39,7 @@ func compactionSummarizer(cfg *config.Config, ulog *usage.Log, defs []agents.Def
 		return nil, nil
 	}
 	var once sync.Once
-	var mu sync.Mutex
-	window := 0
-	choose := func(w int) {
-		mu.Lock()
-		window = w
-		mu.Unlock()
-	}
 	sum := func() (provider.Provider, string) {
-		choose(0)
 		p, m, err := cfg.Resolve(d.Model)
 		if err == nil && !p.Supported {
 			err = &unsupported{p.ID}
@@ -70,13 +62,17 @@ func compactionSummarizer(cfg *config.Config, ulog *usage.Log, defs []agents.Def
 				return nil, ""
 			}
 		}
-		choose(wins.Get(d.Model, m, p.BaseURL, p.APIKey))
+		wins.Get(d.Model, m, p.BaseURL, p.APIKey) // starts the lookup of its window
 		return ulog.Wrap(provider.NewOpenAI(p.BaseURL, p.APIKey, nil), cfg.BaseRef(d.Model), parent.UsageMeta("compact")), m.ModelID
 	}
-	return sum, func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return window
+	// The window of the model a call returned: no state is shared between
+	// calls.
+	return sum, func(model string) int {
+		p, m, err := cfg.Resolve(d.Model)
+		if err != nil || m.ModelID != model {
+			return 0
+		}
+		return wins.Get(d.Model, m, p.BaseURL, p.APIKey)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/agents"
@@ -51,7 +52,17 @@ func TestSummarizerLoaded(t *testing.T) {
 	if p == nil || m != "small" {
 		t.Fatalf("%v %q", p, m)
 	}
-	_ = win
+	// The window is looked up in the background and known once it answers.
+	deadline := time.Now().Add(2 * time.Second)
+	for win(m) != 4096 {
+		if time.Now().After(deadline) {
+			t.Fatalf("window %d", win(m))
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if win("other") != 0 {
+		t.Error("the window of a model the summarizer did not return is unknown")
+	}
 }
 
 func TestSummarizerUnknownModelOneNote(t *testing.T) {

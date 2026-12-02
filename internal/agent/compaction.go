@@ -55,6 +55,7 @@ type cstate struct {
 	server        serverCount
 	justCompacted bool // a compaction since the last request
 	autoFailed    bool // an automatic one failed since the last message
+	floor         int  // size at which the last automatic compaction of this turn was made; 0 none
 }
 
 func (a *Agent) window() int {
@@ -70,7 +71,7 @@ func (a *Agent) summarizer() (provider.Provider, string, int) {
 		if p, m := a.Summarizer(); p != nil {
 			w := 0
 			if a.SummarizerWindow != nil {
-				w = a.SummarizerWindow()
+				w = a.SummarizerWindow(m)
 			}
 			if w <= 0 {
 				w = a.window()
@@ -259,15 +260,25 @@ func (a *Agent) autoCompact(ctx context.Context, out chan<- Event, system string
 		return false
 	}
 	view, nums := a.Session.ViewWithNumbers()
-	if used, _ := a.used(system, defs, view, nums); !compact.Due(used, w, a.Compaction) {
+	used, _ := a.used(system, defs, view, nums)
+	if !compact.Due(used, w, a.Compaction) {
 		return false
 	}
-	_, err := a.compactNow(ctx, out, compactParams{system: system, defs: defs, auto: true, step: int(a.turnStep.Load())})
+	a.cs.mu.Lock()
+	floor := a.cs.floor
+	a.cs.mu.Unlock()
+	if floor > 0 && used < floor+w/4 {
+		return false // wait until it has outgrown the size the last one was made at by a quarter of the window
+	}
+	res, err := a.compactNow(ctx, out, compactParams{system: system, defs: defs, auto: true, step: int(a.turnStep.Load())})
 	a.cs.mu.Lock()
 	defer a.cs.mu.Unlock()
 	switch {
-	case err == nil, errors.Is(err, ErrNothingToCompact):
+	case err == nil:
 		a.cs.justCompacted = true // none until a request has been made
+		a.cs.floor = res.before
+	case errors.Is(err, ErrNothingToCompact):
+		a.cs.justCompacted = true
 	case ctx.Err() != nil:
 		return true
 	default:
@@ -286,7 +297,6 @@ type textErr struct {
 func (e *textErr) Error() string { return e.msg }
 func (e *textErr) Unwrap() error { return e.err }
 
-// failReason is a compaction failure as one short clause.
 // FailReason is a compaction failure as one short clause, for the row that
 // reports it.
 func FailReason(err error) string { return failReason(err) }

@@ -42,29 +42,51 @@ func (a *app) startCompact() tea.Cmd {
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
 	a.events = make(chan agent.Event)
-	out := a.events
+	out, quit := a.events, a.quitCh
 	go func() {
 		err := run(ctx, out)
-		out <- compactDoneEvent{err: err}
+		select {
+		case out <- compactDoneEvent{err: err}:
+		case <-quit: // nobody reads any more
+		}
 	}()
 	a.layout()
 	return tea.Batch(a.wait(out), a.startSpin())
 }
 
-// onCompactDone ends a manual compaction.
-func (a *app) onCompactDone(e compactDoneEvent) (tea.Model, tea.Cmd) {
+// endActivity is what ends a turn or a manual compaction alike: the
+// agent is idle, so what waited for it is handed over (mode, rule changes,
+// skills). It returns the commands that follow.
+func (a *app) endActivity() []tea.Cmd {
+	a.autoPending = false
+	a.subCalls = nil // a call cancelled before its end never gets a row
 	a.running, a.cancelled, a.compacting = false, false, false
 	if a.cancel != nil {
 		a.cancel()
 		a.cancel = nil
 	}
+	a.dropParentPerms()
+	modeCmd := a.applyMode()
+	a.applyPendingRules()
+	if a.skillsDirty {
+		a.applySkills()
+	}
+	a.refresh()
+	return []tea.Cmd{a.refreshFiles(), modeCmd}
+}
+
+// onCompactDone ends a manual compaction. A model-launched sub-agent that
+// finished meanwhile (or during the turn before a queued compaction) is
+// answered now, unless the user stopped.
+func (a *app) onCompactDone(e compactDoneEvent) (tea.Model, tea.Cmd) {
+	auto := (a.autoAfterComp || a.autoPending) && !a.cancelled && !a.stopped
+	a.autoAfterComp = false
+	cmds := a.endActivity()
 	if errors.Is(e.err, agent.ErrNothingToCompact) {
 		a.note("nothing to compact yet")
 	}
 	a.chat.dropRunningCompact()
-	var cmds []tea.Cmd
-	if a.autoAfterComp {
-		a.autoAfterComp = false
+	if auto {
 		cmds = append(cmds, a.startTurn(""))
 	}
 	a.layout()

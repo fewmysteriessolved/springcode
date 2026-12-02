@@ -146,10 +146,10 @@ type Agent struct {
 	// Compaction is the `compaction` block of the config.
 	Compaction compact.Settings
 	// Summarizer is where summaries are asked for; nil means this agent's
-	// own provider and model. SummarizerWindow is that model's window, when
-	// known (0 otherwise: this model's is used).
+	// own provider and model. SummarizerWindow is the window of the model
+	// Summarizer returned, when known (0 otherwise: this model's is used).
 	Summarizer       func() (provider.Provider, string)
-	SummarizerWindow func() int
+	SummarizerWindow func(model string) int
 
 	// KeepPartial is for --print, where text goes out as it streams and cannot
 	// be taken back: once a request has sent text, a failure ends the turn
@@ -345,6 +345,9 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 			}
 		}
 	}
+	a.cs.mu.Lock()
+	a.cs.floor = 0 // the growth rule is per turn
+	a.cs.mu.Unlock()
 	instr := a.LoadInstructions(ctx)
 	system := a.SystemText(instr)
 	rounds, asked := 0, false
