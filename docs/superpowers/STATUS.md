@@ -7,14 +7,15 @@ Read this first when resuming in a new session.
 - **Execution method (chosen by the owner):** subagent-driven, using `superpowers:subagent-driven-development`. A fresh implementer works on each task, and a reviewer checks it before the next task starts.
 - **Reference:** read-only opencode clone at `~/Documents/visual_code/opencode-ref`.
 
-## Resume here (2026-12-02)
+## Resume here (paused 2026-12-02)
 
-Completion work is on `feat/complete-pending-plans`, branched from `55d6949`. The [repository audit](../current-code-audit.md) records findings against the earlier baseline. A fresh `go vet ./...` passed; the full race suite reproduced two failing parser guard tests in `internal/agents`. Project 2 final review and Project 3 implementation are active. The owner waived the Opus requirement and authorized completing both projects.
+Branch **`feat/complete-pending-plans`** (pushed to GitHub). It contains all of `feat/opencode-parity` plus `55d6949` (`docs/current-code-audit.md`, the owner's audit notes) and `2b2ae1c` (work in progress from outside the parity run: session transactions, usage, restore, agents front matter, a project 3 checklist; vet and full suite passed, not yet reviewed). Nothing is merged into `main`.
 
-- **Project 1** (config and permissions): complete, final review and its fixes done (`54fbc1d`).
-- **Project 2** (long sessions): all 10 tasks complete and reviewed (`40726a2`). **Open:** the final whole-branch review was stopped partway, so start it again from scratch, then do one fix wave and one check. After that: write the plan for project 3 (input and sessions, spec § Project 3), get the owner's approval, build it the same way, then pause and report how far springcode has come.
-- **Owner's choices for the remaining work:** subagent-driven; Sonnet builds and does follow-up checks, Opus does main and final reviews (undo-related reviews on Opus too); continue without stopping for routine choices; "pause" in the main chat stops everything; nothing is merged or pushed without asking.
-- **Ledgers** (rulings, deferred minors, review history) are local and not in git: `.superpowers/sdd/<plan name>/progress.md`. Read the one for the plan you're continuing first. The final review of project 2 must triage its `minor (deferred)` lines.
+- **Project 1** (config and permissions): complete (`54fbc1d`).
+- **Project 2** (long sessions): all 10 tasks complete and reviewed. **Open:** the final whole-branch review. It was started twice and stopped both times for the owner's pauses, with no result. Start it again from scratch on Opus over `2a641ae..HEAD`, reviewing `2b2ae1c` as fully as task work (ruling P31 in the ledger), with triage of the ledger's deferred minors and of `docs/current-code-audit.md`. Then one fix wave and one check, then report to the owner.
+- **Then:** write the full plan for project 3 (spec § Project 3; `docs/superpowers/plans/2026-12-02-parity-3-input-sessions.md` is a checklist to build it from), get the owner's approval, build it, then pause and report how far springcode has come.
+- **Owner's choices:** subagent-driven; Sonnet builds and does follow-up checks, Opus does main and final reviews (undo-related too); continue without stopping for routine choices; "pause" in the main chat stops everything; nothing is merged or pushed without asking.
+- **Ledgers** (rulings, deferred minors, review history) are local and git-ignored: `.superpowers/sdd/<plan name>/progress.md`. Read the project 2 one first.
 
 ## How to resume a plan
 
