@@ -64,4 +64,6 @@ Read this first when resuming in a new session.
     | one step's two snapshots (before and after), one edit each | none | 279 ms (244-339) |
     | binary | 26,771,410 B | 27,469,778 B (+2.6%) |
 
+    `--print` reaches its first request about 12-17 ms later than at 54fbc1d under the same load; the cause isn't known yet.
+
     54fbc1d took no snapshots per step, so the step row has no base value. Startup to first frame needs a terminal, so it was not measured. The tracker start runs off the UI loop, and messages wait for it, in both versions.

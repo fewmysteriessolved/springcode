@@ -123,24 +123,29 @@ Create an agent); a model LM Studio hasn't loaded isn't used.
 
 A request that fails because of the connection, a 408, a 429, a 5xx or a
 stream that breaks off is sent again, up to 10 times, with waits that grow
-from 2 to 10 seconds (a `Retry-After` is honoured, up to 15 minutes); the chat
+from 2 to 10 seconds (a `Retry-After` is honoured, up to 15 minutes); timeouts
+are retried at most 3 times. A model that can't be reached at all (no network,
+name not found) is tried for up to an hour, at most 30 seconds apart. The chat
 shows `retrying in 4s (2/10): <reason>` and `esc` stops it. Other 4xx answers
 and quota or billing errors are not retried. `--print` doesn't retry once it
 has printed text.
 
-`/stats` (or `ctrl+p`) shows the tokens used, per model,
-for today, 7 days, 30 days, this year or all time (left and right change the
-period). Every request is counted, including sub-agents, summaries and
-retries; the log holds times, models, counts and no prompt text, and an
-estimate is marked `~`.
+## Usage
+
+`/stats` (or `ctrl+p`) shows the tokens used, per model, for today, 7 days,
+30 days, this year or all time (left and right change the period). Every
+request the server accepts is counted, including sub-agents, summaries and
+retried attempts; a stream that breaks off is counted as an estimate (`~`). A
+rejected request isn't counted. The log holds times, models, counts and no
+prompt text.
 
 ## Undo
 
 `/undo` takes back your last message: the files the agent changed during it
 go back to how they were, and the message returns to the input. Repeat it to
 go further back. `/redo` brings it all back. Typing a new message makes the
-undo final. A message and the sub-agent work it started are one step. `/undo` stops a running turn first and
-refuses while sub-agents work.
+undo final. A message and the sub-agent work it started are one step. `/undo`
+stops a running turn first and refuses while sub-agents work.
 
 Your own edits are left alone, unless they touch a file the agent changed in
 the same step. Not restored: git-ignored files, files outside the project,
