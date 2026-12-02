@@ -56,7 +56,7 @@ func TestItemsFromHistoryShowsCompaction(t *testing.T) {
 		{Step: 1, Compaction: &session.Compaction{Summary: "S", Keep: 2}},
 		{N: 2, Step: 1, Message: provider.Message{Role: provider.Assistant, Content: "yo"}},
 	})
-	if len(items) != 3 || items[1].kind != itemNote || items[1].text != "compacted" || items[2].text != "yo" {
+	if len(items) != 3 || items[1].kind != itemCompact || items[1].text != "compacted" || items[1].summary != "S" || items[2].text != "yo" {
 		t.Fatalf("%+v", items)
 	}
 }

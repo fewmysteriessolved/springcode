@@ -48,6 +48,7 @@ func commandList() []command {
 		{Name: "config", Desc: "settings",
 			Run: func(a *app) tea.Cmd { a.openConfig(); return nil }},
 		{Name: "new", Desc: "start a new session", Run: (*app).newSession},
+		{Name: "compact", Desc: "summarize the conversation to free context", Run: (*app).compactCmd},
 		{Name: "plan", Desc: "plan mode: no file changes",
 			Run: func(a *app) tea.Cmd { return a.setMode(modePlan) }},
 		{Name: "build", Desc: "build mode: full tools",

@@ -82,6 +82,7 @@ type subAgent struct {
 	err            error
 	fromModel      bool // launched by the main model (not with @)
 	calls, tokens  int
+	compacting     bool // writing a summary of its conversation
 	started, ended time.Time
 	chat           chat
 }
@@ -95,11 +96,16 @@ func (s *subAgent) working() bool {
 	return s.state == agent.StateRunning || s.state == agent.StateWaiting
 }
 
+const stateCompacting = "compacting…"
+
 // stateText is the state, or the countdown while a failed request waits to
 // be sent again.
 func (s *subAgent) stateText(now time.Time) string {
 	if s.working() && s.chat.retry != nil {
 		return s.chat.retry.text(now)
+	}
+	if s.compacting && !s.finished() {
+		return stateCompacting
 	}
 	if s.state == agent.StateFailed && s.err != nil {
 		return "failed: " + oneLine(s.err.Error())
@@ -270,6 +276,9 @@ func (a *app) onSub(e agent.SubEvent) (tea.Model, tea.Cmd) {
 		s.chat.Apply(ev)
 	case agent.UsageEvent:
 		s.tokens = ev.Breakdown.Total + ev.CompletionTokens
+		s.chat.Apply(ev)
+	case agent.CompactEvent:
+		s.compacting = ev.Running
 		s.chat.Apply(ev)
 	default:
 		s.chat.Apply(ev)
@@ -592,13 +601,14 @@ type baseAgent struct {
 	model       string
 	ref         string
 	window      int
+	winFn       func() int
 }
 
 // capture is the main agent's setup now.
 func (a *app) capture() baseAgent {
 	ag := a.deps.Agent
 	return baseAgent{tools: ag.Tools, extra: ag.Extra, rules: ag.Rules, prompt: ag.Prompt, steps: ag.Steps,
-		temperature: ag.Temperature, prov: ag.Provider, model: ag.Model, ref: a.modelRef, window: a.deps.Window}
+		temperature: ag.Temperature, prov: ag.Provider, model: ag.Model, ref: a.modelRef, window: a.deps.Window, winFn: ag.Window}
 }
 
 // ApplyDef puts the settings of agent d on the main agent: its prompt, its
@@ -694,6 +704,7 @@ func (a *app) leaveAgent() {
 	if a.agentRef != "" && a.modelRef == a.agentRef {
 		ag.Provider, ag.Model = b.prov, b.model
 		a.modelRef, a.deps.Window = b.ref, b.window
+		ag.Window = b.winFn
 	}
 	a.agentRef = ""
 	a.saved, a.entered, a.entry = baseAgent{}, false, nil

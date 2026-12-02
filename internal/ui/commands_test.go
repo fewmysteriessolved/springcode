@@ -260,6 +260,7 @@ func TestCopyNoAnswer(t *testing.T) {
 
 func TestHelpListsCommands(t *testing.T) {
 	m, _ := newDialogApp(t, nil)
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40}) // the list grows with every command
 	m = typeText(m, "/help")
 	m, _ = sendKey(m, tea.KeyEnter)
 	if v := plain(m.View()); !strings.Contains(v, "/statusbar") || !strings.Contains(v, "ctrl+p") {

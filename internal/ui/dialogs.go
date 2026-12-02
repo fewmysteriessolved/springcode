@@ -668,18 +668,21 @@ func (a *app) switchModel(ref string) tea.Cmd {
 	if ag := a.deps.Agent; ag != nil {
 		ag.Provider = a.deps.Usage.Wrap(provider.NewOpenAI(p.BaseURL, p.APIKey, nil), a.deps.Config.BaseRef(ref), ag.UsageMeta("main"))
 		ag.Model = m.ModelID
+		ag.Window = a.windows.For(a.deps.Config, ref)
 	}
 	a.modelRef = ref
 	a.deps.Window = m.Context
-	return windowCmd(ref, m, p)
+	return a.windowCmd(ref, m, p)
 }
 
-// windowCmd looks the window up over HTTP, unless the config already has it.
-func windowCmd(ref string, m config.Model, p config.Provider) tea.Cmd {
+// windowCmd looks the window up over HTTP, unless the config already has it;
+// the answer is cached, so the agent's compaction reads it too.
+func (a *app) windowCmd(ref string, m config.Model, p config.Provider) tea.Cmd {
 	if m.Context > 0 {
 		return nil
 	}
-	return func() tea.Msg { return windowMsg{ref: ref, n: tokens.Window(m, p.BaseURL, p.APIKey, nil)} }
+	w := a.windows
+	return func() tea.Msg { return windowMsg{ref: ref, n: w.Lookup(ref, m, p.BaseURL, p.APIKey)} }
 }
 
 // resume loads a stored session into the agent and rebuilds the chat.
@@ -714,7 +717,14 @@ func (a *app) showSession() {
 		return
 	}
 	a.syncTitle()
-	a.chat.reset(itemsFromHistory(ag.Session.History()))
+	h := ag.Session.History()
+	a.chat.reset(itemsFromHistory(h))
+	a.otherReq = 0
+	for _, it := range h {
+		if it.Compaction != nil {
+			a.otherReq += it.Compaction.Request
+		}
+	}
 	a.usage = a.estimateUsage()
 	a.follow = true
 }
@@ -750,8 +760,12 @@ func itemsFromMessages(msgs []provider.Message) []*item {
 func itemsFromHistory(h []session.Item) []*item {
 	var b itemBuilder
 	for _, it := range h {
-		if it.Compaction != nil {
-			b.out = append(b.out, &item{kind: itemNote, text: "compacted"})
+		if c := it.Compaction; c != nil {
+			label := "compacted"
+			if c.Before > 0 || c.After > 0 {
+				label = tokens.CompactLabel(c.Before, c.After, c.Estimated)
+			}
+			b.out = append(b.out, &item{kind: itemCompact, text: label, summary: c.Summary})
 			continue
 		}
 		b.add(it.Message)

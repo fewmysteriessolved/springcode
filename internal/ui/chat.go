@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"github.com/charmbracelet/glamour"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/tokens"
 )
 
 const (
@@ -23,9 +26,10 @@ const (
 	itemAssistant
 	itemTool
 	itemNote
-	itemThink // per-request timing row; collapsible when it holds reasoning
-	itemGroup // consecutive read-only tool calls, collapsible
-	itemAgent // a sub-agent: one row, collapsible to its transcript
+	itemThink   // per-request timing row; collapsible when it holds reasoning
+	itemGroup   // consecutive read-only tool calls, collapsible
+	itemAgent   // a sub-agent: one row, collapsible to its transcript
+	itemCompact // a summary of the conversation: running, then collapsible to the summary
 )
 
 // thinkMaxLines caps an expanded reasoning text.
@@ -58,6 +62,7 @@ type item struct {
 	reasoning string  // think row: the request's reasoning text (UI only)
 	children  []*item // group: tool calls and think rows, in order
 	sub       *subAgent
+	summary   string // compact row: the summary, shown as markdown when open
 
 	// markdown render cache for assistant items
 	cacheWidth int
@@ -229,6 +234,8 @@ func (c *chat) Apply(ev agent.Event) {
 		}()
 	}
 	switch e := ev.(type) {
+	case agent.CompactEvent:
+		c.applyCompact(e)
 	case agent.RetryEvent:
 		// The next attempt replaces this request as a whole.
 		c.dropPartial()
@@ -259,11 +266,78 @@ func (c *chat) Apply(ev agent.Event) {
 		})
 	case agent.TurnDoneEvent:
 		c.finishAssistant()
+		c.dropRunningCompact()
 		switch {
 		case e.Interrupted:
 			c.items = append(c.items, &item{kind: itemNote, text: "[interrupted]"})
 		case e.Err != nil:
 			c.items = append(c.items, &item{kind: itemNote, text: "✗ " + e.Err.Error()})
+		}
+	}
+}
+
+// applyCompact shows a compaction: a running row while the summary is
+// written, which then becomes the collapsible row. A failure is one dim row
+// (a cancel and a quiet failure, which the end of the turn reports, leave
+// none).
+func (c *chat) applyCompact(e agent.CompactEvent) {
+	if e.Running {
+		c.waiting, c.retry = false, nil
+		c.finishAssistant()
+		c.items = append(c.items, &item{kind: itemCompact, running: true})
+		return
+	}
+	var row *item
+	for _, it := range c.items {
+		if it.kind == itemCompact && it.running {
+			row = it
+		}
+	}
+	if e.Err == nil {
+		if row == nil {
+			row = &item{kind: itemCompact}
+			c.items = append(c.items, row)
+		}
+		row.running = false
+		row.text = tokens.CompactLabel(e.Before, e.After, e.Estimated)
+		row.summary = e.Summary
+		return
+	}
+	if row != nil {
+		c.removeItem(row)
+	}
+	if !errors.Is(e.Err, context.Canceled) && !e.Quiet {
+		c.items = append(c.items, &item{kind: itemNote, text: "compaction failed: " + agent.FailReason(e.Err)})
+	}
+}
+
+// dropRunningCompact removes a row whose compaction never reported its end
+// (the turn ended first).
+func (c *chat) dropRunningCompact() {
+	for _, it := range c.items {
+		if it.kind == itemCompact && it.running {
+			c.removeItem(it)
+			return
+		}
+	}
+}
+
+// removeItem takes a top-level row out; the cursor stays on its row.
+func (c *chat) removeItem(gone *item) {
+	var sel *item
+	if i := c.Selected(); i >= 0 {
+		sel = c.items[i]
+	}
+	kept := c.items[:0:0]
+	for _, it := range c.items {
+		if it != gone {
+			kept = append(kept, it)
+		}
+	}
+	c.items, c.sel = kept, 0
+	for i, it := range c.items {
+		if it == sel {
+			c.sel = i + 1
 		}
 	}
 }
@@ -355,6 +429,8 @@ func (c *chat) collapsible(it *item) bool {
 		return it.reasoning != ""
 	case itemAgent:
 		return true
+	case itemCompact:
+		return !it.running && it.summary != ""
 	}
 	return false
 }
@@ -486,8 +562,36 @@ func (c *chat) render(it *item, width int) string {
 		return c.renderGroup(it, width)
 	case itemAgent:
 		return c.renderAgent(it, width)
+	case itemCompact:
+		return c.renderCompact(it, width)
 	}
 	return c.renderTool(it, width, "  ")
+}
+
+// renderCompact is "compacting…" with the spinner while it runs, then the
+// row with its label; open, the summary follows as markdown under a dim
+// label.
+func (c *chat) renderCompact(it *item, width int) string {
+	if it.running {
+		return "  " + styleSpin.Render(c.frame) + " " + styleDim.Render("compacting…")
+	}
+	row := "  " + styleDim.Render(marker(it.summary != "", it.open)+it.text)
+	if !it.open || it.summary == "" {
+		return row
+	}
+	w := max(width-6, 10)
+	if it.cacheOut == "" || it.cacheWidth != w || it.cacheText != it.summary {
+		out := wrap(it.summary, w)
+		if md, err := renderMarkdown(it.summary, w); err == nil {
+			out = strings.Trim(md, "\n")
+		}
+		it.cacheWidth, it.cacheText, it.cacheOut = w, it.summary, out
+	}
+	out := []string{row, "    " + styleDim.Render("summary")}
+	for _, l := range splitLines(it.cacheOut) {
+		out = append(out, "    "+l)
+	}
+	return joinLines(out)
 }
 
 // marker is ▸ / ▾ for a collapsible row, or nothing.

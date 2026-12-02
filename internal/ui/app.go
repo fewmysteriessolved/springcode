@@ -65,6 +65,11 @@ type Deps struct {
 	// Usage is the usage log; nil records nothing. Providers the UI makes
 	// are wrapped with it, and quitting flushes it.
 	Usage *usage.Log
+	// Windows caches context windows; nil means a cache of its own.
+	Windows *tokens.Windows
+	// Compact runs a manual /compact. When nil, Agent.Compact is used. Tests
+	// fake it.
+	Compact func(ctx context.Context, out chan<- agent.Event) error
 }
 
 // StopTurn cancels the turn m is running, if any. main calls it when the
@@ -157,6 +162,12 @@ type app struct {
 	armTicking  bool              // an arming timer for an unarmed prompt is pending
 	armSeq      int               // counts arming timers, so a stale one is ignored
 
+	windows       *tokens.Windows
+	compacting    bool // the running activity is a manual compaction, not a turn
+	compactLater  bool // /compact typed during a turn: it runs when the turn ends
+	autoAfterComp bool // an auto-turn waits for the compaction that follows the turn
+	otherReq      int  // tokens of the visible compactions' own requests, for the sidebar
+
 	// sessionTitle is copied from the agent's session on the UI goroutine
 	// (on load and on each agent event), never read from the session while a
 	// turn may be writing it.
@@ -187,6 +198,10 @@ func New(d Deps) tea.Model {
 		now:          time.Now,
 	}
 	a.chat.now = func() time.Time { return a.now() }
+	a.windows = d.Windows
+	if a.windows == nil {
+		a.windows = &tokens.Windows{}
+	}
 	if d.Runner != nil {
 		// main gives the Runner the plain setup when `build` has settings of
 		// its own, which Agent then has applied.
@@ -222,7 +237,7 @@ func (a *app) Init() tea.Cmd {
 	cmds = append(cmds, a.waitSub(), a.waitLoad(), a.loadInstructions())
 	if a.deps.Window == 0 && a.deps.Config != nil {
 		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
-			cmds = append(cmds, windowCmd(a.modelRef, m, p))
+			cmds = append(cmds, a.windowCmd(a.modelRef, m, p))
 		}
 	}
 	return tea.Batch(cmds...)
@@ -705,6 +720,8 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		a.speed.active = false
 		a.chat.Apply(e)
 		auto := a.autoPending && !a.cancelled && !a.stopped && e.Err == nil
+		later := a.compactLater && !a.cancelled && !e.Interrupted
+		a.compactLater = false
 		a.autoPending = false
 		a.subCalls = nil // a call cancelled before its end never gets a row
 		a.running, a.cancelled = false, false
@@ -720,12 +737,32 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		}
 		a.refresh()
 		cmds := []tea.Cmd{a.refreshFiles(), modeCmd}
-		if auto {
+		switch {
+		case later:
+			// The /compact typed during the turn; an auto-turn follows it.
+			a.autoAfterComp = auto
+			cmds = append(cmds, a.startCompact())
+		case auto:
 			// A model-launched sub-agent finished during the turn after
 			// its last request: answer it now.
 			cmds = append(cmds, a.startTurn(""))
 		}
 		return a, tea.Batch(cmds...)
+	case agent.CompactEvent:
+		a.chat.Apply(ev)
+		if !e.Running {
+			if e.Err == nil {
+				a.otherReq += e.Request
+				a.usage = a.estimateUsage()
+			}
+			if !a.compacting {
+				a.chat.startWaiting() // the turn goes on with its request
+			}
+		}
+		a.refresh()
+		return a, a.wait(a.events)
+	case compactDoneEvent:
+		return a.onCompactDone(e)
 	case agent.ReasoningEvent:
 		a.speed.delta(a.now(), len(e.Text), false)
 		a.chat.AddReasoning(e.Text)

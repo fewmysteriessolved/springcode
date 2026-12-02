@@ -72,16 +72,17 @@ func (a *app) statusbarVisible() bool { return !a.statusbarOff }
 // state builds the snapshot handed to sections and status items.
 func (a *app) state() panel.State {
 	s := panel.State{
-		Window:       a.deps.Window,
-		Breakdown:    a.usage,
-		Files:        a.files,
-		FilesErr:     a.filesErr,
-		FilesPending: !a.trackerReady,
-		Mode:         strings.ToUpper(a.mode),
-		Manual:       a.manual(),
-		Agents:       a.panelAgents(),
-		Busy:         a.running,
-		Speed:        a.speed.panel(),
+		Window:        a.deps.Window,
+		Breakdown:     a.usage,
+		Files:         a.files,
+		FilesErr:      a.filesErr,
+		FilesPending:  !a.trackerReady,
+		Mode:          strings.ToUpper(a.mode),
+		Manual:        a.manual(),
+		Agents:        a.panelAgents(),
+		Busy:          a.running,
+		Speed:         a.speed.panel(),
+		OtherRequests: a.otherReq,
 	}
 	s.ProviderName, s.ModelName = a.modelNames()
 	s.SessionTitle = a.sessionTitle

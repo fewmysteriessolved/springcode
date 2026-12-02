@@ -56,6 +56,7 @@ type State struct {
 	Speed                   Speed
 	MCPs                    []MCPServer
 	Agents                  []SubAgent // in launch order
+	OtherRequests           int        // tokens of the summary requests of this session's visible compactions
 }
 
 // Section is one block of the sidebar. View returns the body only; the

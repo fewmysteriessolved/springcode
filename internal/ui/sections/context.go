@@ -52,6 +52,9 @@ func (contextSection) View(s panel.State, width int) string {
 		}
 	}
 	rows = append(rows, row("chat", b.Chat))
+	if s.OtherRequests > 0 {
+		rows = append(rows, row("other requests", s.OtherRequests))
+	}
 	return strings.Join(rows, "\n")
 }
 
