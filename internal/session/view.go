@@ -344,6 +344,11 @@ func (x *Session) appendMsgLocked(m provider.Message, step int) error {
 func (x *Session) AppendStep(m provider.Message, step int) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	return x.appendMsgLocked(m, step)
 }
 
@@ -352,6 +357,11 @@ func (x *Session) AppendStep(m provider.Message, step int) error {
 func (x *Session) BeginStep(text, agent string) (int, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		return 0, err
+	}
+	defer lock.Close()
 	return x.beginLocked(text, agent)
 }
 
@@ -386,6 +396,11 @@ func (x *Session) Step() int {
 func (x *Session) Compact(c Compaction) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if c.Keep < 1 {
 		return errors.New("session: compaction keeps from message 1 at least")
 	}
@@ -414,6 +429,11 @@ func (x *Session) Compact(c Compaction) error {
 func (x *Session) Undo(u Undone) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if u.From < 1 || u.From > x.st.cur() {
 		return errors.New("session: nothing to undo from that step")
 	}
@@ -431,6 +451,11 @@ func (x *Session) Undo(u Undone) error {
 func (x *Session) Redo() (Undone, bool, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		return Undone{}, false, err
+	}
+	defer lock.Close()
 	if len(x.st.stack) == 0 {
 		return Undone{}, false, nil
 	}
@@ -461,6 +486,11 @@ func (x *Session) PeekRedo() (Undone, bool) {
 func (x *Session) FinishUndo() error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if x.st.pendKind == "" {
 		return nil
 	}
@@ -499,6 +529,11 @@ func (x *Session) StepVisible(step int) bool {
 func (x *Session) Commit() error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if len(x.st.stack) == 0 && x.st.pendKind == "" {
 		return nil
 	}
@@ -514,6 +549,11 @@ func (x *Session) Commit() error {
 func (x *Session) AddSnap(s Snap) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if err := x.appendLocked(line{Snap: &s}); err != nil {
 		return err
 	}

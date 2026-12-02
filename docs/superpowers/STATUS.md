@@ -7,9 +7,9 @@ Read this first when resuming in a new session.
 - **Execution method (chosen by the owner):** subagent-driven, using `superpowers:subagent-driven-development`. A fresh implementer works on each task, and a reviewer checks it before the next task starts.
 - **Reference:** read-only opencode clone at `~/Documents/visual_code/opencode-ref`.
 
-## Resume here (paused 2026-12-02 for quota)
+## Resume here (2026-12-02)
 
-Branch `feat/opencode-parity`, last commit `40726a2`, tree clean, all tests passing, nothing merged or pushed.
+Completion work is on `feat/complete-pending-plans`, branched from `55d6949`. The [repository audit](../current-code-audit.md) records findings against the earlier baseline. A fresh `go vet ./...` passed; the full race suite reproduced two failing parser guard tests in `internal/agents`. Project 2 final review and Project 3 implementation are active. The owner waived the Opus requirement and authorized completing both projects.
 
 - **Project 1** (config and permissions): complete, final review and its fixes done (`54fbc1d`).
 - **Project 2** (long sessions): all 10 tasks complete and reviewed (`40726a2`). **Open:** the final whole-branch review was stopped partway, so start it again from scratch, then do one fix wave and one check. After that: write the plan for project 3 (input and sessions, spec § Project 3), get the owner's approval, build it the same way, then pause and report how far springcode has come.

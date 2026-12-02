@@ -149,6 +149,7 @@ func (l *Log) Read(from time.Time) ([]Entry, error) {
 	r := bufio.NewReaderSize(f, 8192)
 	var out []Entry
 	var line []byte
+	var oversized bool
 	for {
 		part, prefix, err := r.ReadLine()
 		if err != nil {
@@ -159,11 +160,18 @@ func (l *Log) Read(from time.Time) ([]Entry, error) {
 		}
 		if len(line)+len(part) <= 4*4096 {
 			line = append(line, part...)
+		} else {
+			oversized = true
 		}
 		if prefix {
 			continue
 		}
 		var e Entry
+		if oversized {
+			line = line[:0]
+			oversized = false
+			continue
+		}
 		if len(line) <= 4*4096 && json.Unmarshal(line, &e) == nil && e.valid() && !e.Time.Before(from) {
 			out = append(out, e)
 		}

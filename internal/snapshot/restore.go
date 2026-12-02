@@ -417,9 +417,6 @@ func (t *Tracker) Prune(now time.Time) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	if err := os.WriteFile(stamp, []byte(strconv.FormatInt(now.Unix(), 10)), 0o644); err != nil {
-		return err
-	}
 	var out string
 	if err := t.exclusive(ctx, func() (err error) {
 		out, err = t.git(ctx, "for-each-ref", "--format=%(refname)", "refs/springcode/")
@@ -471,7 +468,10 @@ func (t *Tracker) Prune(now time.Time) error {
 	}
 	return t.exclusive(ctx, func() error {
 		_, err := t.git(ctx, "prune", "--expire=@"+strconv.FormatInt(now.Add(-pruneAge).Unix(), 10))
-		return err
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(stamp, []byte(strconv.FormatInt(now.Unix(), 10)), 0o644)
 	})
 }
 

@@ -54,14 +54,19 @@ func frontJSON(front string) ([]byte, error) {
 	if n.Kind != yaml.MappingNode {
 		return nil, errors.New("the front matter must be a mapping")
 	}
+	// Reject excessive alias expansion before writing JSON. For other errors,
+	// let the writer report the offending field and line first.
+	var check any
+	checkErr := n.Decode(&check)
+	if checkErr != nil && strings.Contains(checkErr.Error(), "excessive aliasing") {
+		return nil, checkErr
+	}
 	w := jsonWriter{line: 1, active: map[*yaml.Node]bool{}}
 	if err := w.node(n, true); err != nil {
 		return nil, err
 	}
-	// yaml's own checks (a key given twice) and its limits on aliases.
-	var check any
-	if err := yaml.Unmarshal([]byte(front), &check); err != nil {
-		return nil, err
+	if checkErr != nil {
+		return nil, checkErr
 	}
 	return w.b.Bytes(), nil
 }

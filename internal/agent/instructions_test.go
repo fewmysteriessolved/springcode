@@ -10,6 +10,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/instructions"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
+	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/testutil"
 	"github.com/fewmysteriessolved/springcode/prompts"
 )
@@ -82,7 +83,11 @@ func TestNoInstructionsSameRequest(t *testing.T) {
 	b, _ := newAgent(t, m, nil)
 	drain(t, run(context.Background(), b, "hi"))
 	b.Instructions = fixed()
-	b.Session.Messages = b.Session.Messages[:0]
+	fresh, err := (session.Store{Root: t.TempDir()}).New(b.Dir, b.Model)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Session = fresh
 	drain(t, run(context.Background(), b, "hi"))
 	r := m.Requests()
 	if string(r[0]) != string(r[1]) {

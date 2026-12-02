@@ -302,9 +302,9 @@ func TestLongSession(t *testing.T) {
 
 func onlySession(t *testing.T, data string) string {
 	t.Helper()
-	files, _ := filepath.Glob(filepath.Join(data, "springcode", "sessions", "*", "*"))
+	files, _ := filepath.Glob(filepath.Join(data, "springcode", "sessions", "*", "*.jsonl"))
 	if len(files) == 0 {
-		files, _ = filepath.Glob(filepath.Join(data, "springcode", "sessions", "*"))
+		files, _ = filepath.Glob(filepath.Join(data, "springcode", "sessions", "*.jsonl"))
 	}
 	var found []string
 	for _, f := range files {

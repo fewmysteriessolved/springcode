@@ -82,6 +82,18 @@ func readAll(t *testing.T, l *Log) []Entry {
 	return es
 }
 
+func TestReadSkipsEntireOversizedRecord(t *testing.T) {
+	dir := t.TempDir()
+	data := `{"model":"discard"}` + strings.Repeat(" ", 17000) + "\n" + `{"model":"keep"}` + "\n"
+	if writeErr := os.WriteFile(filepath.Join(dir, "usage.jsonl"), []byte(data), 0600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	entries := readAll(t, Open(dir))
+	if len(entries) != 1 || entries[0].Model != "keep" {
+		t.Fatalf("expected only the following record, got %+v", entries)
+	}
+}
+
 func TestAppendConcurrent(t *testing.T) {
 	dir := t.TempDir()
 	var cmds []*exec.Cmd

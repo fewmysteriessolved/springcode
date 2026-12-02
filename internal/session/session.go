@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/provider"
@@ -119,7 +120,7 @@ func (s Store) NewChildOf(dir, model, parent, title string, parentStep int) (*Se
 }
 
 func (s Store) create(dir, model, parent, title string, parentStep int) (*Session, error) {
-	if err := os.MkdirAll(s.Root, 0o755); err != nil {
+	if err := os.MkdirAll(s.Root, 0o700); err != nil {
 		return nil, err
 	}
 	var rnd [2]byte
@@ -142,7 +143,7 @@ func (s Store) create(dir, model, parent, title string, parentStep int) (*Sessio
 		return nil, err
 	}
 	p := s.file(meta.ID)
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +178,11 @@ func metaLine(m Meta) ([]byte, error) {
 func (x *Session) Append(m provider.Message) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if m.Role == provider.User && !isReportOrRequest(m) {
 		n, err := x.beginLocked(m.Content, "")
 		if err != nil {
@@ -240,6 +246,11 @@ func (x *Session) SetTitle(t string) error {
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	data, err := os.ReadFile(x.path)
 	if err != nil {
 		return err
@@ -260,8 +271,8 @@ func (x *Session) SetTitle(t string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(head); err == nil {
-		_, err = tmp.Write(data[i+1:])
+	if err = writeTitlePart(tmp, head); err == nil {
+		err = writeTitlePart(tmp, data[i+1:])
 	}
 	if err == nil {
 		err = tmp.Sync()
@@ -272,7 +283,11 @@ func (x *Session) SetTitle(t string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp.Name(), 0o644); err != nil {
+	info, err := os.Stat(x.path)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), info.Mode().Perm()&0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp.Name(), x.path); err != nil {
@@ -339,6 +354,16 @@ func (s Store) List(dir string) ([]Meta, error) {
 // dropped and truncated from the file so later appends stay line-aligned.
 func (s Store) Open(id string) (*Session, error) {
 	p := s.file(id)
+	lock, err := lockSession(p)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	return loadSession(p)
+}
+
+// loadSession replays and repairs the file while its transaction lock is held.
+func loadSession(p string) (*Session, error) {
 	f, err := os.Open(p)
 	if err != nil {
 		return nil, err
@@ -383,4 +408,44 @@ func (s Store) Open(id string) (*Session, error) {
 	}
 	x.Messages = x.st.view()
 	return x, nil
+}
+
+func writeTitlePart(f *os.File, b []byte) error {
+	n, err := writeFile(f, b)
+	if err == nil && n != len(b) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+// The sidecar inode remains stable across title renames. Closing the descriptor releases flock.
+func lockSession(path string) (*os.File, error) {
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+func (x *Session) startMutation() (*os.File, error) {
+	lock, err := lockSession(x.path)
+	if err != nil {
+		return nil, err
+	}
+	fresh, err := loadSession(x.path)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	x.st, x.Messages = fresh.st, fresh.Messages
+	return lock, nil
 }

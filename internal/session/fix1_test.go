@@ -64,14 +64,14 @@ func TestStepVisible(t *testing.T) {
 	}
 }
 
-func TestStepLineImpliesCommit(t *testing.T) {
+func TestStaleHandleRequiresCommit(t *testing.T) {
 	st, a := newSess(t)
 	turn(t, a, "one")
 	turn(t, a, "two")
 	b := reopen(t, st, a)
 	must(t, b.Undo(Undone{From: 2}))
 	must(t, b.FinishUndo())
-	turn(t, a, "three") // A does not know about the undo
+	if _, err := a.BeginStep("three", ""); err == nil { t.Fatal("stale handle ignored pending undo") }; must(t, a.Commit()); turn(t,a,"three")
 	turn(t, a, "four")
 	c := reopen(t, st, a)
 	got := contents(c.Messages)
