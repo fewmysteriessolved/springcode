@@ -64,15 +64,20 @@ func (w *wrapped) Stream(ctx context.Context, req provider.Request) (<-chan prov
 	out := make(chan provider.Event, 16)
 	go func() {
 		defer w.l.finish()
-		var got *provider.Event
+		var hasInput, hasOutput bool
 		streamed := 0
 		see := func(ev provider.Event) {
 			switch ev.Kind {
 			case provider.TextDelta, provider.ReasoningDelta, provider.ToolCallDelta:
 				streamed += len(ev.Text)
 			case provider.Usage:
-				u := ev
-				got = &u
+				if ev.PromptTokens > 0 || (ev.HasPromptTokens && ev.PromptTokens == 0) {
+					e.Input, hasInput = ev.PromptTokens, true
+				}
+				if ev.CompletionTokens > 0 || (ev.HasCompletionTokens && ev.CompletionTokens == 0) {
+					e.Output, hasOutput = ev.CompletionTokens, true
+				}
+				e.Cached, e.Reasoning = max(ev.CachedTokens, 0), max(ev.ReasoningTokens, 0)
 			}
 		}
 		closed := false
@@ -103,14 +108,10 @@ func (w *wrapped) Stream(ctx context.Context, req provider.Request) (<-chan prov
 			}
 		}
 		// Each count the server sent is used; the missing ones are estimated.
-		if got != nil {
-			e.Input, e.Output = max(got.PromptTokens, 0), max(got.CompletionTokens, 0)
-			e.Cached, e.Reasoning = max(got.CachedTokens, 0), max(got.ReasoningTokens, 0)
-		}
-		if e.Input == 0 {
+		if !hasInput {
 			e.Input, e.Estimated = estimate, true
 		}
-		if e.Output == 0 && streamed > 0 {
+		if !hasOutput && streamed > 0 {
 			e.Output, e.Estimated = max(streamed/4, 1), true
 		}
 		if err := w.l.Append(e); err != nil {

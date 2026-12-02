@@ -56,7 +56,11 @@ func compactionSummarizer(cfg *config.Config, ulog *usage.Log, defs []agents.Def
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), summarizerCheck)
 		defer cancel()
-		if lmstudio.IsLMStudio(ctx, p.BaseURL, p.APIKey) {
+		isLM, err := lmstudio.Detect(ctx, p.BaseURL, p.APIKey)
+		if err != nil {
+			return nil, ""
+		}
+		if isLM {
 			loaded, err := lmstudio.Loaded(ctx, p.BaseURL, p.APIKey)
 			if err != nil || !loaded[m.ModelID] {
 				return nil, ""

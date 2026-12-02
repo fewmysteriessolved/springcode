@@ -119,12 +119,14 @@ func TestStatsScreen(t *testing.T) {
 		if len(lines) != sz[1] {
 			t.Errorf("%dx%d: %d lines", sz[0], sz[1], len(lines))
 		}
-		for _, l := range lines {
+		for i, l := range lines {
 			if w := ansi.StringWidth(l); w > sz[0] {
 				t.Errorf("%dx%d: line of %d columns: %q", sz[0], sz[1], w, l)
 			}
+			// Check rendered width above; omit invisible right padding from fixtures.
+			lines[i] = strings.TrimRight(l, " ")
 		}
-		golden(t, fmt.Sprintf("stats_%dx%d.txt", sz[0], sz[1]), v+"\n")
+		golden(t, fmt.Sprintf("stats_%dx%d.txt", sz[0], sz[1]), strings.Join(lines, "\n")+"\n")
 	}
 }
 

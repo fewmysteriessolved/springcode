@@ -141,8 +141,8 @@ type chunk struct {
 	// with message, code and type, or a string.
 	Error json.RawMessage `json:"error"`
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
+		PromptTokens     *int `json:"prompt_tokens"`
+		CompletionTokens *int `json:"completion_tokens"`
 		PromptDetails    struct {
 			Cached int `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
@@ -234,9 +234,17 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 				}
 			}
 		}
-		if u := c.Usage; u != nil && !send(Event{Kind: Usage, PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens,
-			CachedTokens: u.PromptDetails.Cached, ReasoningTokens: u.CompletionDetails.Reasoning}) {
-			return nil
+		if u := c.Usage; u != nil {
+			ev := Event{Kind: Usage, CachedTokens: u.PromptDetails.Cached, ReasoningTokens: u.CompletionDetails.Reasoning}
+			if u.PromptTokens != nil {
+				ev.PromptTokens, ev.HasPromptTokens = *u.PromptTokens, true
+			}
+			if u.CompletionTokens != nil {
+				ev.CompletionTokens, ev.HasCompletionTokens = *u.CompletionTokens, true
+			}
+			if !send(ev) {
+				return nil
+			}
 		}
 	}
 	if err := sc.Err(); err != nil && !finished {

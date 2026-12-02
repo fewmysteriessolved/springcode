@@ -7,15 +7,41 @@ Read this first when resuming in a new session.
 - **Execution method (chosen by the owner):** subagent-driven, using `superpowers:subagent-driven-development`. A fresh implementer works on each task, and a reviewer checks it before the next task starts.
 - **Reference:** read-only opencode clone at `~/Documents/visual_code/opencode-ref`.
 
-## Resume here (paused 2026-12-02)
+## Resume here — Project 2 handoff (2026-12-02)
 
 Branch **`feat/complete-pending-plans`** (pushed to GitHub). It contains all of `feat/opencode-parity` plus `55d6949` (`docs/current-code-audit.md`, the owner's audit notes) and `2b2ae1c` (work in progress from outside the parity run: session transactions, usage, restore, agents front matter, a project 3 checklist; vet and full suite passed, not yet reviewed). Nothing is merged into `main`.
 
 - **Project 1** (config and permissions): complete (`54fbc1d`).
-- **Project 2** (long sessions): all 10 tasks complete and reviewed. **Open:** the final whole-branch review. It was started twice and stopped both times for the owner's pauses, with no result. Start it again from scratch on Opus over `2a641ae..HEAD`, reviewing `2b2ae1c` as fully as task work (ruling P31 in the ledger), with triage of the ledger's deferred minors and of `docs/current-code-audit.md`. Then one fix wave and one check, then report to the owner.
-- **Then:** write the full plan for project 3 (spec § Project 3; `docs/superpowers/plans/2026-12-02-parity-3-input-sessions.md` is a checklist to build it from), get the owner's approval, build it, then pause and report how far springcode has come.
-- **Owner's choices:** subagent-driven; Sonnet builds and does follow-up checks, Opus does main and final reviews (undo-related too); continue without stopping for routine choices; "pause" in the main chat stops everything; nothing is merged or pushed without asking.
+- **Project 2** (long sessions): all 10 implementation tasks were completed and reviewed; regression fixes are committed as **`ac10b5e` — `Fix Project 2 recovery and concurrency regressions`**, pushed to the branch above. **Project 2 is not signed off.** The targeted closeout is in `docs/superpowers/project-2-closeout.md`; it does not replace the independent whole-branch review.
+- **Project 3 has not started.** Finish Project 2 closeout first. Then write the full Project 3 plan from the spec and `docs/superpowers/plans/2026-12-02-parity-3-input-sessions.md`, obtain the owner's approval, implement it, and pause to report, as previously agreed.
+- **Owner's choices:** subagent-driven; Sonnet builds and does follow-up checks, main and final reviewers use the model currently selected by the owner at the time of review (undo-related too); continue without stopping for routine choices; "pause" in the main chat stops everything; nothing is merged or pushed without asking.
 - **Ledgers** (rulings, deferred minors, review history) are local and git-ignored: `.superpowers/sdd/<plan name>/progress.md`. Read the project 2 one first.
+
+### Verified repository state at handoff
+
+- `HEAD` is `ac10b5e`; `git status --short --branch` shows the feature branch tracking its origin with no ahead/behind indication.
+- Before this handoff edit, there were no tracked working-tree changes. The only untracked files were `.DS_Store` and `cmd/.DS_Store`; leave them alone.
+- Nothing has been merged into `main`. No PR existed at the last check; PR status was not rechecked during this handoff.
+- This handoff updates documentation locally; it has not been committed or pushed. Ask before further commits or pushes, per the owner's standing instruction.
+
+### What the next session must do
+
+1. Read this file, `project-2-closeout.md`, the Project 2 local ledger, and `docs/current-code-audit.md`. Check current git state before changing anything.
+2. The model the owner is using in the main chat performs the **whole-branch review from `2a641ae` through the current working tree** directly in the local checkout. This owner instruction supersedes earlier references to a separate independent reviewer: do not delegate the review, substitute another model, or use a sandbox. Review `2b2ae1c` as fully as task work (P31), the regression commit, uncommitted changes, deferred minors, and audit notes. If the active model cannot access the checkout, report the blocker. Sign-off requires the completed whole-branch review; targeted checks alone do not count.
+3. **Verify revised P20 in the final review:** the local ledger and `project-2-closeout.md` now record that `Commit` and `BeginStep` reject unfinished restoration without changing the journal or discarding recovery data. Normal commit behavior resumes after restoration finishes. The whole-branch reviewer must verify this recorded decision against implementation and regression coverage; targeted tests alone are not independent sign-off.
+4. **Verify the recorded recovery-ref decision:** `project-2-closeout.md` records retaining recovery refs after restoration completes and accepting disk growth for Project 2. Session-aware reclamation is deferred. Verify this decision in the whole-branch review; do not claim garbage collection is complete.
+5. Apply the resulting scoped Project 2 fix wave, run checks appropriate to changes, update closeout evidence and this status, and report to the owner. Keep Project 3 on hold and do not merge into `main`.
+
+### Validation already received
+
+- Reported passing after the implementation work: `go test ./...`, `go vet ./...`, `git diff --check`, full race tests, and focused race tests. The closeout notes some cached normal-suite results.
+- The closeout records a passing uncached focused race command: `go test -race -count=1 -p 1 ./internal/agent ./internal/session ./internal/snapshot ./internal/compact ./internal/ui`.
+- No tests were rerun for this documentation-only handoff. These are prior results, not a new independent review.
+- The closeout's opening statement that no commit/push was performed describes its earlier targeted review; the later commit/push of `ac10b5e` supersedes that repository-state description.
+
+### Reminder state
+
+The prior conversation reported the Project 2 progress reminder as active because Project 2 remains open. Its actual automation state was not verified during this handoff.
 
 ## How to resume a plan
 

@@ -279,9 +279,18 @@ func reasonOf(err error) string { return oneLine(err.Error()) }
 // the earliest Before that has them, after the current tree is saved. It runs
 // off the UI loop and touches no UI state.
 func runUndo(sess *session.Session, tr *snapshot.Tracker, last session.Step) opDoneMsg {
+	lease, err := sess.LockRecovery()
+	if err != nil {
+		return opDoneMsg{kind: opUndo, err: err}
+	}
+	defer lease.Close()
 	res := opDoneMsg{kind: opUndo, from: last.N, text: stepInputText(last)}
 	var snaps []session.Snap
-	for _, s := range sess.Snaps() {
+	plan := sess.Snaps()
+	if sess.Step() != last.N || sess.UndoPending() {
+		return opDoneMsg{kind: opUndo, refused: "step changed; retry undo"}
+	}
+	for _, s := range plan {
 		if s.Step == last.N {
 			snaps = append(snaps, s)
 		}
@@ -325,7 +334,7 @@ func runUndo(sess *session.Session, tr *snapshot.Tracker, last session.Step) opD
 		}
 		sort.Strings(u.Files)
 	}
-	if err := sess.Undo(u); err != nil {
+	if err := sess.UndoLatest(u, plan); err != nil {
 		return opDoneMsg{kind: opUndo, err: err}
 	}
 	restoreAndFinish(sess, tr, want, &res)
@@ -335,6 +344,11 @@ func runUndo(sess *session.Session, tr *snapshot.Tracker, last session.Step) opD
 // runRedo brings back the latest undo: the files it touched go back to the
 // tree saved before it restored them.
 func runRedo(sess *session.Session, tr *snapshot.Tracker) opDoneMsg {
+	lease, err := sess.LockRecovery()
+	if err != nil {
+		return opDoneMsg{kind: opRedo, err: err}
+	}
+	defer lease.Close()
 	res := opDoneMsg{kind: opRedo}
 	var u session.Undone
 	if k, pu, pending := sess.PendingOp(); pending && k == opRedo {

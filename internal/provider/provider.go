@@ -63,6 +63,8 @@ type Event struct {
 	Text                           string
 	Call                           ToolCall
 	PromptTokens, CompletionTokens int
+	// Presence flags distinguish a reported zero from a missing usage count.
+	HasPromptTokens, HasCompletionTokens bool
 	// CachedTokens and ReasoningTokens are the server's details of a Usage
 	// event, 0 when it sent none.
 	CachedTokens, ReasoningTokens int

@@ -44,6 +44,36 @@ func TestSummarizerNotLoaded(t *testing.T) {
 	}
 }
 
+func TestSummarizerDiscoveryFailure(t *testing.T) {
+	var status atomic.Int32
+	status.Store(http.StatusServiceUnavailable)
+	var completions atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/models":
+			w.WriteHeader(int(status.Load()))
+		case "/v1/chat/completions":
+			completions.Add(1)
+			fmt.Fprint(w, "data: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cfg := &config.Config{Providers: map[string]config.Provider{
+		"alt": {ID: "alt", BaseURL: srv.URL + "/v1", Supported: true,
+			Models: map[string]config.Model{"big": {ModelID: "big", Context: 4096}}},
+	}}
+	selectModel, _ := compactionSummarizer(cfg, nil, compactionDef("alt/big"), &agent.Agent{}, &tokens.Windows{}, func(s string) { t.Errorf("unexpected note: %s", s) })
+	if p, model := selectModel(); p != nil || model != "" || completions.Load() != 0 {
+		t.Fatalf("failed probe: provider %v, model %q, completions %d", p, model, completions.Load())
+	}
+	status.Store(http.StatusNotFound)
+	if p, model := selectModel(); p == nil || model != "big" {
+		t.Fatalf("known non-LM endpoint after retry: provider %v, model %q", p, model)
+	}
+}
+
 func TestSummarizerLoaded(t *testing.T) {
 	var loads atomic.Int32
 	cfg := lmsServer(t, &loads)

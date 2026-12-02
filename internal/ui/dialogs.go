@@ -696,7 +696,7 @@ func (a *app) resume(id string) {
 	if a.subsBusy() {
 		return
 	}
-	sess, err := a.deps.Store.Open(id)
+	sess, err := a.deps.Store.TryOpen(id)
 	if err != nil {
 		a.note("✗ " + err.Error())
 		return

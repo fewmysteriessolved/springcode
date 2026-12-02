@@ -40,6 +40,23 @@ func TestReviewCommitPreservesPendingOperation(t *testing.T) {
 	}
 }
 
+func TestSubmitCommitReturnsWhileJournalLocked(t *testing.T) {
+	_, x := newSess(t)
+	f, err := lockSession(x.path)
+	must(t, err)
+	defer f.Close()
+	done := make(chan error, 1)
+	go func() { done <- x.Commit() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("submit commit bypassed the journal lock")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("submit commit waited for the competing journal transaction")
+	}
+}
+
 func TestReviewMutationContentionReturns(t *testing.T) {
 	_, x := newSess(t)
 	f, e := lockSession(x.path)
@@ -52,7 +69,7 @@ func TestReviewMutationContentionReturns(t *testing.T) {
 		if e == nil {
 			t.Fatal("accepted while locked")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Second):
 		t.Fatal("mutation blocked on another handle")
 	}
 }

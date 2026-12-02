@@ -481,3 +481,25 @@ func TestOverflowNoProgressGoesToNextStep(t *testing.T) {
 		t.Fatalf("%d compactions: the first one made no progress, so a second comes before the retry", n)
 	}
 }
+
+func TestServerCountMatchesPromptContent(t *testing.T) {
+	a, _ := compactAgent(t, 0, nil)
+	defs := []provider.ToolDef{{Name: "read", Schema: []byte(`{}`)}}
+	view := []provider.Message{{Role: provider.User, Content: "hello"}}
+	nums := []int{1}
+	a.noteServer("instructions", defs, view, nums, 1234)
+	check := func(system string, want bool) {
+		t.Helper()
+		_, got := a.used(system, defs, view, nums)
+		if got != want {
+			t.Fatalf("used server count = %v, want %v", got, want)
+		}
+	}
+	check("instructions", true)
+	check("new instructions", false)
+	view[0].Content = "edited"
+	check("instructions", false)
+	view[0].Content = "hello"
+	defs[0].Schema = []byte(`{"type":"object"}`)
+	check("instructions", false)
+}

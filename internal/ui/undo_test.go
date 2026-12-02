@@ -328,7 +328,7 @@ func (d *driver) until(t *testing.T, cond func() bool) {
 			_, next := d.a.Update(msg)
 			d.start(next)
 		case <-deadline:
-			t.Fatal("timed out")
+			t.Fatalf("timed out: running=%t restoring=%t trackerReady=%t\n%s", d.a.running, d.a.restoring, d.a.trackerReady, plain(d.a.View()))
 		}
 	}
 }
@@ -554,6 +554,60 @@ func TestUndoNoTracker(t *testing.T) {
 	if len(e.texts()) != 1 {
 		t.Fatal("messages must be undone")
 	}
+}
+
+func TestUndoRefusesStepChangedByAnotherHandle(t *testing.T) {
+	e := newUndoEnv(t, true)
+	e.step("first", func() { e.write("a.txt", "first") })
+	last := e.sess.Steps()[0]
+	other, err := e.store.Open(e.sess.Meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.BeginStep("second", ""); err != nil {
+		t.Fatal(err)
+	}
+	res := runUndo(e.sess, e.tr, last)
+	if res.refused == "" || res.err != nil {
+		t.Fatalf("expected stale undo refusal, got %+v", res)
+	}
+	eq(t, "file after refused undo", e.read("a.txt"), "first")
+	if e.sess.Step() != 2 || e.sess.UndoPending() {
+		t.Fatal("refused undo changed session state")
+	}
+}
+
+func TestRedoCannotInterruptActiveUndo(t *testing.T) {
+	e := newUndoEnv(t, true)
+	e.step("make", func() { e.write("a.txt", "v1") })
+	other, err := e.store.Open(e.sess.Meta.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := e.sess.LockRecovery()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lease.Close() })
+	_, pending, _ := e.sess.PendingOp()
+	pending.From = 1
+	pending.Saved = e.take()
+	pending.Files = []string{"sub/a.txt"}
+	if err := e.sess.Undo(pending); err != nil {
+		t.Fatal(err)
+	}
+	e.write("a.txt", "partway")
+	if res := runRedo(other, e.tr); res.err == nil {
+		t.Fatalf("competing recovery did not report a lock error: %+v", res)
+	}
+	eq(t, "file during recovery", e.read("a.txt"), "partway")
+	if err := lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if res := runRedo(other, e.tr); res.err != nil {
+		t.Fatal(res.err)
+	}
+	eq(t, "file after recovery", e.read("a.txt"), "v1")
 }
 
 func TestKilledBetween(t *testing.T) {

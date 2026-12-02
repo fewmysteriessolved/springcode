@@ -30,7 +30,13 @@ even when file recovery was required. It now reports each file as failed and
 keeps the operation unfinished. `TestCloseoutMissingTrackerKeepsRecovery`
 reproduces that case and verifies no successful-file report or finish marker.
 
-## Checks
+## Whole-branch follow-up (2a641ae through the working tree)
+
+Project 2 remains open. Open, Append, and SetTitle now allow five seconds for cross-process transactions; interactive resume uses TryOpen to report contention immediately. Both session contention tests passed three consecutive times under the race detector. The post-change full uncached race suite passed, and `go vet ./...` reported no diagnostics.
+
+Neither of the two full uncached normal runs passed: the first exceeded the time limit in `TestPropertyLevels`; the second passed compact but timed out in `TestUndoRedoEndToEnd` while waiting for the initial agent turn, before undo began. An earlier background race run also reported that UI timeout and the transaction failure. The cause of the UI timeout is unconfirmed. `git diff --check 2a641ae` still reports trailing spaces in all three stats golden files. Independent whole-branch review remains outstanding; the reviewer must use the model currently selected by the owner at the time of review.
+
+## Earlier targeted checks
 
 - Latest full `go test ./...`: passed across all packages (some cached), confirmed by the completed background run.
 - New closeout tests in agent and UI: passed.
@@ -38,15 +44,12 @@ reproduces that case and verifies no successful-file report or finish marker.
 - `git diff --check`: passed.
 - `go test -race -count=1 -p 1 ./internal/agent ./internal/session ./internal/snapshot ./internal/compact ./internal/ui`: passed in all five packages, including UI; no reported races.
 
+## Recovery decisions for Project 2
+
+- P20 is superseded for unfinished restoration: `Commit` and `BeginStep` must return an error without appending a journal entry or discarding the saved recovery data. This applies after reopening the session and through a stale handle. The user can retry restoration; once it finishes, normal commit behavior resumes. This aligns the session API with P28 and P29.
+- Keep recovery refs pinned after restoration completes. Project 2 accepts the disk growth: elapsed time alone does not establish that no session still needs a tree. Session-aware reclamation is deferred. Ordinary snapshot expiry remains in scope.
+
 ## Remaining closeout requirements
 
-- Independent whole-branch review/sign-off required by STATUS.md has not been
-  supplied by this targeted review. Project 2 is not declared complete.
-- Resolve the contract conflict with ledger ruling P20: it says Commit clears
-  unfinished operations, whereas the current guard rejects them. Current tests
-  verify the stricter behavior, but passing tests do not approve that change to
-  the recorded contract. The final reviewer must explicitly resolve this.
-
-Recovery refs currently retain saved trees conservatively after completion;
-session-aware reclamation is not implemented. This trades disk retention for
-recoverability and is not a claim of completed lifecycle garbage collection.
+- Whole-branch sign-off remains open. The owner requires the model active in the main chat to review the local checkout directly, without a subagent, substitute model, or sandbox. This supersedes the earlier separate-reviewer requirement.
+- Verify the recovery decisions above in the whole-branch review.

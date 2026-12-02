@@ -123,12 +123,18 @@ func Load(ctx context.Context, baseURL, apiKey, modelID string) error {
 // and other statuses (5xx such as a 530 tunnel error) return false uncached,
 // so the next call asks again.
 func IsLMStudio(ctx context.Context, baseURL, apiKey string) bool {
+	isLM, _ := Detect(ctx, baseURL, apiKey)
+	return isLM
+}
+
+// Detect distinguishes a recognized non-LM endpoint from a failed probe.
+func Detect(ctx context.Context, baseURL, apiKey string) (bool, error) {
 	key := Root(baseURL)
 	cacheMu.Lock()
 	v, ok := cache[key]
 	cacheMu.Unlock()
 	if ok {
-		return v
+		return v, nil
 	}
 	_, err := list(ctx, baseURL, apiKey)
 	var se *statusError
@@ -138,10 +144,10 @@ func IsLMStudio(ctx context.Context, baseURL, apiKey string) bool {
 	case errors.Is(err, errShape), errors.As(err, &se) && se.code == http.StatusNotFound:
 		v = false
 	default:
-		return false
+		return false, err
 	}
 	cacheMu.Lock()
 	cache[key] = v
 	cacheMu.Unlock()
-	return v
+	return v, nil
 }

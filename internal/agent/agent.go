@@ -424,7 +424,7 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		if r.prompt > 0 {
 			total = r.prompt + r.completion
 		}
-		a.noteServer(nums, total)
+		a.noteServer(system, defs, chat, nums, total)
 		text, calls, prompt, completion, streamed := &r.text, r.calls, r.prompt, r.completion, r.streamed
 		b := tokens.Measure(a.SystemText(""), instr, defs, reg.Source, chat, prompt)
 		ue := UsageEvent{Breakdown: b, CompletionTokens: completion}

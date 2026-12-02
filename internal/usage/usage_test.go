@@ -186,6 +186,36 @@ func TestRecordsServerCounts(t *testing.T) {
 	}
 }
 
+func TestReportedZeroVersusMissing(t *testing.T) {
+	r := req("hi")
+	inputEstimate := tokens.Measure("be brief", "", nil, nil, r.Messages[1:], 0).Total
+	for _, tc := range []struct {
+		name, fields  string
+		input, output int
+		estimated     bool
+	}{
+		{"both zero", `"prompt_tokens":0,"completion_tokens":0`, 0, 0, false},
+		{"missing completion", `"prompt_tokens":0`, 0, 2, true},
+		{"missing prompt", `"completion_tokens":0`, inputEstimate, 0, true},
+		{"null counts", `"prompt_tokens":null,"completion_tokens":null`, inputEstimate, 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := testutil.NewMock(t, []string{text("abcdefgh"), stop, `{"choices":[],"usage":{` + tc.fields + `}}`, "[DONE]"})
+			l := Open(t.TempDir())
+			p := l.Wrap(provider.NewOpenAI(srv.URL, "", nil), "mock/m", meta("main"))
+			ch, streamErr := p.Stream(context.Background(), r)
+			if streamErr != nil {
+				t.Fatal(streamErr)
+			}
+			drain(t, ch)
+			es := readAll(t, l)
+			if len(es) != 1 || es[0].Input != tc.input || es[0].Output != tc.output || es[0].Estimated != tc.estimated {
+				t.Fatalf("entries = %+v; want input %d, output %d, estimated %t", es, tc.input, tc.output, tc.estimated)
+			}
+		})
+	}
+}
+
 func TestEstimatesWithoutUsage(t *testing.T) {
 	srv := testutil.NewMock(t, []string{text("abcdefgh"), text("ijklmnop"), stop, "[DONE]"})
 	l := Open(t.TempDir())

@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -41,6 +43,7 @@ var overflowFactors = []float64{0.85, 0.7, 0.5, 0.35}
 
 // serverCount is the last prompt the server counted.
 type serverCount struct {
+	fingerprint [sha256.Size]byte
 	sess, model string
 	nums        []int // numbers of the messages of that request
 	tokens      int   // prompt plus completion
@@ -82,12 +85,27 @@ func (a *Agent) summarizer() (provider.Provider, string, int) {
 	return a.Provider, a.Model, a.window()
 }
 
+// promptFingerprint identifies the content covered by the server count, including
+// system instructions and tool schemas, independently of session message numbers.
+func promptFingerprint(system string, defs []provider.ToolDef, view []provider.Message) ([sha256.Size]byte, bool) {
+	h := sha256.New()
+	e := json.NewEncoder(h).Encode(struct {
+		System   string
+		Tools    []provider.ToolDef
+		Messages []provider.Message
+	}{system, defs, view})
+	var key [sha256.Size]byte
+	copy(key[:], h.Sum(nil))
+	return key, e == nil
+}
+
 // noteServer remembers the server's count for the request just made.
 // A request being made also ends the "no two in a row" rule.
-func (a *Agent) noteServer(nums []int, total int) {
+func (a *Agent) noteServer(system string, defs []provider.ToolDef, view []provider.Message, nums []int, total int) {
 	a.cs.mu.Lock()
 	defer a.cs.mu.Unlock()
-	a.cs.server = serverCount{sess: a.Session.Metadata().ID, model: a.Model, nums: append([]int(nil), nums...), tokens: total, valid: total > 0}
+	key, valid := promptFingerprint(system, defs, view)
+	a.cs.server = serverCount{fingerprint: key, sess: a.Session.Metadata().ID, model: a.Model, nums: append([]int(nil), nums...), tokens: total, valid: valid && total > 0}
 	a.cs.justCompacted = false
 }
 
@@ -109,6 +127,13 @@ func (a *Agent) used(system string, defs []provider.ToolDef, view []provider.Mes
 	s := a.cs.server
 	a.cs.mu.Unlock()
 	if s.valid && s.sess == a.Session.Metadata().ID && s.model == a.Model && len(nums) >= len(s.nums) && equalInts(nums[:len(s.nums)], s.nums) {
+		if len(view) < len(s.nums) {
+			return max(n, floor), false
+		}
+		key, valid := promptFingerprint(system, defs, view[:len(s.nums)])
+		if !valid || key != s.fingerprint {
+			return max(n, floor), false
+		}
 		rest := view[len(s.nums):]
 		if len(rest) > 0 && rest[0].Role == provider.Assistant {
 			rest = rest[1:] // the reply: the server counted it

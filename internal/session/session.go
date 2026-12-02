@@ -187,7 +187,7 @@ func metaLine(m Meta) ([]byte, error) {
 func (x *Session) Append(m provider.Message) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	lock, err := x.startMutation()
+	lock, err := x.startMutationWithin(5*time.Second)
 	if err != nil {
 		return err
 	}
@@ -257,7 +257,7 @@ func (x *Session) SetTitle(t string) error {
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	lock, err := x.startMutation()
+	lock, err := x.startMutationWithin(5*time.Second)
 	if err != nil {
 		return err
 	}
@@ -364,8 +364,17 @@ func (s Store) List(dir string) ([]Meta, error) {
 // Open loads a session. A torn (unparseable or unterminated) final line is
 // dropped and truncated from the file so later appends stay line-aligned.
 func (s Store) Open(id string) (*Session, error) {
+	return s.openWithin(id, 5*time.Second)
+}
+
+// TryOpen lets interactive callers report contention without waiting.
+func (s Store) TryOpen(id string) (*Session, error) {
+	return s.openWithin(id, 0)
+}
+
+func (s Store) openWithin(id string, wait time.Duration) (*Session, error) {
 	p := s.file(id)
-	lock, err := lockSession(p)
+	lock, err := lockSessionWithin(p, wait)
 	if err != nil {
 		return nil, err
 	}
@@ -433,7 +442,12 @@ func writeTitlePart(f *os.File, b []byte) error {
 
 // The sidecar inode remains stable across title renames. Closing the descriptor releases flock.
 func lockSession(path string) (*os.File, error) {
-	deadline := time.Now().Add(5 * time.Second)
+	// Interactive mutations never wait for another process.
+	return lockSessionWithin(path, 0)
+}
+
+func lockSessionWithin(path string, wait time.Duration) (*os.File, error) {
+	deadline := time.Now().Add(wait)
 	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
@@ -455,7 +469,11 @@ func lockSession(path string) (*os.File, error) {
 	return f, nil
 }
 func (x *Session) startMutation() (*os.File, error) {
-	lock, err := lockSession(x.path)
+	return x.startMutationWithin(0)
+}
+
+func (x *Session) startMutationWithin(wait time.Duration) (*os.File, error) {
+	lock, err := lockSessionWithin(x.path, wait)
 	if err != nil {
 		return nil, err
 	}
@@ -519,4 +537,22 @@ func (x *Session) refreshLocked() error {
 	x.Messages = x.st.view()
 	x.readInfo = info
 	return nil
+}
+
+// LockRecovery serializes the UI file operation from planning through finish.
+// Process exit releases the lease without clearing any recovery marker.
+func (x *Session) LockRecovery() (*os.File, error) {
+	lease, err := lockSessionWithin(x.path+".recovery", 0)
+	if err != nil {
+		return nil, err
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	lock, err := x.startMutation()
+	if err != nil {
+		lease.Close()
+		return nil, err
+	}
+	lock.Close()
+	return lease, nil
 }

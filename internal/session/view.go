@@ -2,6 +2,7 @@ package session
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -344,7 +345,7 @@ func (x *Session) appendMsgLocked(m provider.Message, step int) error {
 func (x *Session) AppendStep(m provider.Message, step int) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	lock, err := x.startMutation()
+	lock, err := x.startMutationWithin(5 * time.Second)
 	if err != nil {
 		return err
 	}
@@ -430,6 +431,15 @@ func (x *Session) Compact(c Compaction) error {
 // Undo hides every message, compaction and step of step u.From or later
 // that is not hidden yet. Undos stack; Redo takes the latest back.
 func (x *Session) Undo(u Undone) error {
+	return x.undo(u, nil, false)
+}
+
+// UndoLatest validates a one-step file plan against the refreshed journal.
+func (x *Session) UndoLatest(u Undone, plan []Snap) error {
+	return x.undo(u, plan, true)
+}
+
+func (x *Session) undo(u Undone, plan []Snap, latest bool) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	lock, err := x.startMutation()
@@ -437,6 +447,9 @@ func (x *Session) Undo(u Undone) error {
 		return err
 	}
 	defer lock.Close()
+	if latest && (u.From != x.st.cur() || x.st.pendKind != "" || !slices.Equal(plan, x.st.snaps)) {
+		return errors.New("session: undo plan changed; retry undo")
+	}
 	if u.From < 1 || u.From > x.st.cur() {
 		return errors.New("session: nothing to undo from that step")
 	}
