@@ -31,6 +31,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
+	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/internal/ui"
 	"github.com/fewmysteriessolved/springcode/internal/usage"
@@ -254,6 +255,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	// --print can't take back text it has already written.
 	ag.KeepPartial = printMode
+	wins := &tokens.Windows{}
+	ag.Compaction = cfg.Compaction
+	ag.Window = wins.For(cfg, ref)
 	ag.Provider = ulog.Wrap(provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil), cfg.BaseRef(ref), ag.UsageMeta(kind))
 
 	// Instructions: read at the start of each turn; their notes come once.
@@ -284,7 +288,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	runner := agent.NewRunner(agent.RunnerOptions{
 		Defs: defs, Parent: ag, Store: store, MaxParallel: spring.MaxParallel,
 		Resolve: resolver(cfg, ulog, ag), Ensure: ensureModel(cfg, ask),
+		Window: func(ref string) int { return wins.For(cfg, ref)() },
 	})
+	var compNotes noteSink
+	ag.Summarizer, ag.SummarizerWindow = compactionSummarizer(cfg, ulog, defs, ag, wins, func(n string) { compNotes.send([]string{n}) })
 	// The usage of requests still running is written after the sub-agents
 	// stopped (defers run last in, first out).
 	defer ulog.Flush(ui.UsageFlushWait)
@@ -302,6 +309,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if printMode {
 		printNotes(stderr, notes)
 		instrNotes.set(func(n string) { fmt.Fprintln(stderr, oneLine(n)) })
+		compNotes.set(func(n string) { fmt.Fprintln(stderr, oneLine(n)) })
+		waitWindow(cfg, wins, ref)
 		loader.Start(context.Background()) // the URLs load while the servers connect
 		ulog.OnError(func(err error) { fmt.Fprintln(stderr, oneLine("usage log: "+err.Error())) })
 		// Scripts must see the tools: wait for every server (each bounded
@@ -340,6 +349,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		Usage:        ulog,
 
 		StartInstructions: func() { loader.Start(context.Background()) },
+		Windows:           wins,
 	}
 	// Cell motion is enough: the chat viewport only needs wheel events.
 	uiModel := ui.New(deps)
@@ -349,6 +359,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	defer ui.StopTurn(uiModel)
 	ulog.OnError(func(err error) { prog.Send(ui.NoteMsg(oneLine("usage log: " + err.Error()))) })
 	instrNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
+	compNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
 	if _, err := prog.Run(); err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitRuntime
@@ -581,6 +592,16 @@ func printTurn(ctx context.Context, ag *agent.Agent, prompt string, stdout, stde
 				n += "/" + fmt.Sprint(e.Max)
 			}
 			fmt.Fprintf(stderr, "retrying in %ds (%s): %s\n", int((e.Delay+time.Second-1)/time.Second), n, oneLine(e.Reason))
+		case agent.CompactEvent:
+			switch {
+			case e.Running || errors.Is(e.Err, context.Canceled):
+			case e.Err != nil:
+				if !e.Quiet {
+					fmt.Fprintln(stderr, oneLine("compaction failed: "+agent.FailReason(e.Err)))
+				}
+			default:
+				fmt.Fprintln(stderr, tokens.CompactLabel(e.Before, e.After, e.Estimated))
+			}
 		case agent.TurnDoneEvent:
 			fmt.Fprintln(stdout)
 			if e.Err != nil {

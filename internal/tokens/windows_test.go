@@ -66,3 +66,20 @@ func TestWindowsFailureRemembered60s(t *testing.T) {
 		t.Fatalf("%d lookups after 60 s", calls.Load())
 	}
 }
+
+func TestCompactLabel(t *testing.T) {
+	for _, c := range []struct {
+		before, after int
+		est           bool
+		want          string
+	}{
+		{91000, 18000, false, "compacted · 91k → ~18k tok"},
+		{91000, 18000, true, "compacted · ~91k → ~18k tok"},
+		{900, 120, false, "compacted · 900 → ~120 tok"},
+		{2100, 1500, false, "compacted · 2.1k → ~1.5k tok"},
+	} {
+		if got := CompactLabel(c.before, c.after, c.est); got != c.want {
+			t.Errorf("got %q, want %q", got, c.want)
+		}
+	}
+}

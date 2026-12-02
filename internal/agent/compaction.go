@@ -287,6 +287,10 @@ func (e *textErr) Error() string { return e.msg }
 func (e *textErr) Unwrap() error { return e.err }
 
 // failReason is a compaction failure as one short clause.
+// FailReason is a compaction failure as one short clause, for the row that
+// reports it.
+func FailReason(err error) string { return failReason(err) }
+
 func failReason(err error) string {
 	var pe *provider.Error
 	if errors.As(err, &pe) {

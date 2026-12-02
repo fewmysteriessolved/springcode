@@ -1,0 +1,105 @@
+package main
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/agents"
+	"github.com/fewmysteriessolved/springcode/internal/config"
+	"github.com/fewmysteriessolved/springcode/internal/lmstudio"
+	"github.com/fewmysteriessolved/springcode/internal/provider"
+	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/usage"
+)
+
+// summarizerCheck bounds the look at LM Studio before a summary.
+const summarizerCheck = 2 * time.Second
+
+// printWindowWait is the longest --print waits for a window lookup.
+const printWindowWait = 2 * time.Second
+
+// compactionSummarizer is where summaries are asked for: the model of the
+// agent named `compaction` (a config block or a file; hidden counts), else
+// nil, which is the current model. A model that cannot be used (unknown or
+// not supported) gives the current model with one note; one that LM Studio
+// has not loaded, or that cannot be checked in 2 s, gives it silently. It
+// never loads a model. The second function is the window of the model the
+// last call chose, 0 when it is the current one or unknown.
+func compactionSummarizer(cfg *config.Config, ulog *usage.Log, defs []agents.Def, parent *agent.Agent, wins *tokens.Windows, note func(string)) (func() (provider.Provider, string), func() int) {
+	var d *agents.Def
+	for i := range defs {
+		if defs[i].Name == "compaction" {
+			d = &defs[i]
+		}
+	}
+	if d == nil || d.Model == "" {
+		return nil, nil
+	}
+	var once sync.Once
+	var mu sync.Mutex
+	window := 0
+	choose := func(w int) {
+		mu.Lock()
+		window = w
+		mu.Unlock()
+	}
+	sum := func() (provider.Provider, string) {
+		choose(0)
+		p, m, err := cfg.Resolve(d.Model)
+		if err == nil && !p.Supported {
+			err = &unsupported{p.ID}
+		}
+		if err != nil {
+			once.Do(func() {
+				msg := d.ModelError(err).Error()
+				if !strings.HasPrefix(msg, "agent ") {
+					msg = "agent compaction: " + msg
+				}
+				note(msg + "; summaries use the current model")
+			})
+			return nil, ""
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), summarizerCheck)
+		defer cancel()
+		if lmstudio.IsLMStudio(ctx, p.BaseURL, p.APIKey) {
+			loaded, err := lmstudio.Loaded(ctx, p.BaseURL, p.APIKey)
+			if err != nil || !loaded[m.ModelID] {
+				return nil, ""
+			}
+		}
+		choose(wins.Get(d.Model, m, p.BaseURL, p.APIKey))
+		return ulog.Wrap(provider.NewOpenAI(p.BaseURL, p.APIKey, nil), cfg.BaseRef(d.Model), parent.UsageMeta("compact")), m.ModelID
+	}
+	return sum, func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return window
+	}
+}
+
+type unsupported struct{ id string }
+
+func (u *unsupported) Error() string { return "provider " + u.id + " is not supported yet" }
+
+// waitWindow starts the lookup of the window of ref, if it is not
+// configured, and waits for it, at most printWindowWait.
+func waitWindow(cfg *config.Config, wins *tokens.Windows, ref string) {
+	p, m, err := cfg.Resolve(ref)
+	if err != nil || m.Context > 0 {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		wins.Lookup(ref, m, p.BaseURL, p.APIKey)
+		close(done)
+	}()
+	t := time.NewTimer(printWindowWait)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	}
+}

@@ -33,6 +33,10 @@ func newPsrv(t *testing.T, reply func(n int, body string) []string) *psrv {
 	t.Helper()
 	s := &psrv{}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost { // the window lookup is not a model request
+			http.NotFound(w, r)
+			return
+		}
 		b, _ := io.ReadAll(r.Body)
 		s.mu.Lock()
 		defer s.mu.Unlock()

@@ -422,7 +422,11 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 			if err := a.add(provider.Message{Role: provider.Assistant, Content: text.String()}); err != nil {
 				return err, false
 			}
-			// The next message starts from a conversation that fits.
+			// The next message starts from a conversation that fits. A
+			// sub-agent's last answer is its report: it stays the last message.
+			if a.inbox != nil {
+				return nil, false
+			}
 			return nil, a.autoCompact(ctx, out, system, defs)
 		}
 		if intr, err := a.runTools(ctx, out, reg, text.String(), calls); intr || err != nil {

@@ -116,3 +116,13 @@ func (w *Windows) Lookup(ref string, m config.Model, baseURL, apiKey string) int
 	defer w.mu.Unlock()
 	return e.n
 }
+
+// For returns the window of model ref as a function that never waits (see
+// Get); it is 0 for a ref cfg does not know.
+func (w *Windows) For(cfg *config.Config, ref string) func() int {
+	p, m, err := cfg.Resolve(ref)
+	if err != nil {
+		return func() int { return 0 }
+	}
+	return func() int { return w.Get(ref, m, p.BaseURL, p.APIKey) }
+}
