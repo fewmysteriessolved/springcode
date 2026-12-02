@@ -333,11 +333,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	// A snapshot failure must not stop the app; the sidebar shows why.
 	var prog *tea.Program // set below; the tracker's notes go through it
 	deps := ui.Deps{
-		Agent:        ag,
-		Config:       cfg,
-		Spring:       spring,
-		MCP:          mgr,
-		SpringPath:   config.DefaultSpringPath(),
+		Agent:      ag,
+		Config:     cfg,
+		Spring:     spring,
+		MCP:        mgr,
+		SpringPath: config.DefaultSpringPath(),
 		StartTracker: func() (*snapshot.Tracker, error) {
 			t, err := snapshot.Start(proj, data)
 			if err != nil {
@@ -347,15 +347,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 			go t.Prune(time.Now()) // old refs and objects; at most once a day, bounded
 			return t, nil
 		},
-		Store:        store,
-		Window:       model.Context,
-		Runner:       runner,
-		Agents:       defs,
-		LoadAsks:     asks,
-		Skills:       allSkills,
-		Saved:        saved,
-		Notes:        notes,
-		Usage:        ulog,
+		Store:    store,
+		Window:   model.Context,
+		Runner:   runner,
+		Agents:   defs,
+		LoadAsks: asks,
+		Skills:   allSkills,
+		Saved:    saved,
+		Notes:    notes,
+		Usage:    ulog,
 
 		StartInstructions: func() { loader.Start(context.Background()) },
 		Windows:           wins,
