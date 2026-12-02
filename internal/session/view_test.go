@@ -549,3 +549,31 @@ func TestViewCopies(t *testing.T) {
 
 var _ = filepath.Join
 var _ = rand.Int
+
+func TestPeekRedo(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	x, err := s.New("/p", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := x.PeekRedo(); ok {
+		t.Fatal("nothing undone yet")
+	}
+	if err := x.Append(provider.Message{Role: provider.User, Content: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.Undo(Undone{From: 1, Saved: "s", Files: []string{"f"}}); err != nil {
+		t.Fatal(err)
+	}
+	u, ok := x.PeekRedo()
+	if !ok || u.From != 1 || u.Saved != "s" || len(u.Files) != 1 {
+		t.Fatalf("%+v %v", u, ok)
+	}
+	if _, ok := x.PeekRedo(); !ok {
+		t.Fatal("peeking must not pop")
+	}
+	x.Redo()
+	if _, ok := x.PeekRedo(); ok {
+		t.Fatal("redone")
+	}
+}

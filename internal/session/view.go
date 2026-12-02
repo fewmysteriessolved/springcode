@@ -439,6 +439,19 @@ func (x *Session) Redo() (Undone, bool, error) {
 	return u, true, nil
 }
 
+// PeekRedo is what Redo would bring back, without doing it; false when
+// there is nothing to redo.
+func (x *Session) PeekRedo() (Undone, bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if len(x.st.stack) == 0 {
+		return Undone{}, false
+	}
+	u := x.st.stack[len(x.st.stack)-1].u
+	u.Files = append([]string(nil), u.Files...)
+	return u, true
+}
+
 // FinishUndo records that the files of an undo or redo are restored.
 func (x *Session) FinishUndo() error {
 	x.mu.Lock()
