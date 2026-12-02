@@ -55,8 +55,8 @@ type Tracker struct {
 	index    string // this tracker's own index file
 	baseline string
 
-	lastCommit, lastTree string // what the next Take is compared with
-	off                  error  // set when snapshots were turned off
+	lastTree string // what the next Take is compared with
+	off      error  // set when snapshots were turned off (guarded by noteMu)
 
 	noteMu  sync.Mutex
 	notify  func(string)
@@ -132,18 +132,21 @@ func startAt(root, dir, dataDir string) (*Tracker, error) {
 		}
 		return nil, err
 	}
-	if _, err := git("commit", "-q", "--allow-empty", "--no-verify", "-m", "baseline"); err != nil {
-		return nil, err
-	}
-	out, err := git("rev-parse", "HEAD", "HEAD^{tree}")
+	// The baseline is a root commit under its own ref; HEAD is not used.
+	out, err := git("write-tree")
 	if err != nil {
 		return nil, err
 	}
-	f := strings.Fields(out)
-	if len(f) != 2 {
-		return nil, fmt.Errorf("rev-parse: unexpected %q", out)
+	tree := strings.TrimSpace(out)
+	out, err = git("commit-tree", tree, "-m", "baseline")
+	if err != nil {
+		return nil, err
 	}
-	t.baseline, t.lastCommit, t.lastTree = f[0], f[0], f[1]
+	commit := strings.TrimSpace(out)
+	if _, err := git("update-ref", fmt.Sprintf("refs/springcode/base/%d", time.Now().UnixNano()), commit); err != nil {
+		return nil, err
+	}
+	t.baseline, t.lastTree = commit, tree
 	return t, nil
 }
 
@@ -235,7 +238,7 @@ func (t *Tracker) DisplayPath(p string) string {
 func (t *Tracker) Stats() ([]FileStat, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	unlock, err := t.lockFile()
+	unlock, err := t.lockFile(context.Background())
 	if err != nil {
 		return nil, err
 	}
@@ -347,32 +350,70 @@ var hashRE = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 // fails or takes longer than five seconds turns snapshots off for this
 // tracker (a note says so), unless ctx ended it.
 func (t *Tracker) Take(ctx context.Context, label string) (string, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.off != nil {
-		return "", fmt.Errorf("%w: %v", ErrOff, t.off)
+	if err := t.offErr(); err != nil {
+		return "", err
 	}
 	tctx, cancel := context.WithTimeout(ctx, takeTimeout)
 	defer cancel()
-	tree, err := t.take(tctx, label)
-	if err != nil {
-		if ctx.Err() == nil {
-			reason := oneLine(err.Error())
-			if tctx.Err() == context.DeadlineExceeded {
-				reason = "took longer than " + takeTimeout.String()
-			}
-			t.off = errors.New(reason)
-			t.note("snapshots turned off: " + reason)
-		}
+	if err := t.lockMu(tctx); err != nil {
+		return "", t.failed(ctx, tctx, err)
+	}
+	defer t.mu.Unlock()
+	if err := t.offErr(); err != nil {
 		return "", err
 	}
+	tree, err := t.take(tctx, label)
+	if err != nil {
+		return "", t.failed(ctx, tctx, err)
+	}
 	return tree, nil
+}
+
+func (t *Tracker) offErr() error {
+	t.noteMu.Lock()
+	defer t.noteMu.Unlock()
+	if t.off != nil {
+		return fmt.Errorf("%w: %v", ErrOff, t.off)
+	}
+	return nil
+}
+
+var unreadableRE = regexp.MustCompile(`unable to index file '(.*)'`)
+
+// failed turns snapshots off after a failed Take, unless the caller's own ctx
+// ended it, and says why once. It returns err.
+func (t *Tracker) failed(ctx, tctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return err
+	}
+	reason := oneLine(err.Error())
+	if tctx.Err() == context.DeadlineExceeded {
+		reason = "took longer than " + takeTimeout.String()
+	} else if m := unreadableRE.FindStringSubmatch(err.Error()); m != nil {
+		f := filepath.Clean(m[1])
+		if filepath.IsAbs(f) {
+			if r, e := filepath.Rel(t.workTree, f); e == nil {
+				f = r
+			}
+		}
+		reason = "cannot read " + strings.Map(func(r rune) rune {
+			if r < ' ' || r == 0x7f {
+				return '?'
+			}
+			return r
+		}, filepath.ToSlash(f))
+	}
+	t.noteMu.Lock()
+	t.off = errors.New(reason)
+	t.noteMu.Unlock()
+	t.note("snapshots turned off: " + reason)
+	return err
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 func (t *Tracker) take(ctx context.Context, label string) (string, error) {
-	unlock, err := t.lockFile()
+	unlock, err := t.lockFile(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -392,9 +433,6 @@ func (t *Tracker) take(ctx context.Context, label string) (string, error) {
 		return tree, nil // the previous commit already keeps it
 	}
 	args := []string{"commit-tree", tree, "-m", "springcode " + sanitizeLabel(label)}
-	if t.lastCommit != "" {
-		args = append(args, "-p", t.lastCommit)
-	}
 	out, err = t.git(ctx, args...)
 	if err != nil {
 		return "", err
@@ -404,7 +442,7 @@ func (t *Tracker) take(ctx context.Context, label string) (string, error) {
 	if _, err := t.git(ctx, "update-ref", ref, commit); err != nil {
 		return "", err
 	}
-	t.lastCommit, t.lastTree = commit, tree
+	t.lastTree = tree
 	return tree, nil
 }
 

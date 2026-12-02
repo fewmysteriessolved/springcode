@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
@@ -33,7 +34,7 @@ func checkPath(p string) error {
 		switch {
 		case e == "..":
 			return errors.New("path leaves the root")
-		case strings.EqualFold(e, ".git"):
+		case isGitName(e):
 			return errors.New("path is inside a .git")
 		}
 	}
@@ -56,6 +57,8 @@ func checkParents(root, p string, strict bool) error {
 			return err
 		}
 		switch {
+		case sameAsGit(root, cur):
+			return errors.New("path is inside a .git")
 		case st.Mode()&os.ModeSymlink != 0:
 			return fmt.Errorf("%s is a link", path.Dir(p))
 		case !st.IsDir():
@@ -103,7 +106,7 @@ func (t *Tracker) Restore(ctx context.Context, files map[string]string) (map[str
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	unlock, err := t.lockFile()
+	unlock, err := t.lockFile(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -157,10 +160,11 @@ func (t *Tracker) Restore(ctx context.Context, files map[string]string) (map[str
 		}
 		mode, ok := has[files[p]][p]
 		if !ok {
-			if err := removeFile(root, p); err != nil {
+			gone, err := removeFile(root, p)
+			if err != nil {
 				errs[p] = err
-			} else {
-				removed = append(removed, p)
+			} else if gone {
+				removed = append(removed, p) // only these emptied their folders
 			}
 			continue
 		}
@@ -218,9 +222,8 @@ func filterOut(paths []string, drop map[string]bool) []string {
 
 // ignored returns which of paths the project's ignore rules cover.
 func (t *Tracker) ignored(ctx context.Context, paths []string) (map[string]bool, error) {
-	out := map[string]bool{}
 	if len(paths) == 0 {
-		return out, nil
+		return map[string]bool{}, nil
 	}
 	// "./" keeps a name that starts with ':' from being read as pathspec magic
 	// (check-ignore cannot take --literal-pathspecs).
@@ -229,15 +232,7 @@ func (t *Tracker) ignored(ctx context.Context, paths []string) (map[string]bool,
 		in[i] = "./" + p
 	}
 	stdout, _, err := t.run(ctx, []byte(strings.Join(in, "\x00")+"\x00"), t.index, "check-ignore", "--no-index", "-z", "--stdin")
-	if err != nil && stdout == "" && !strings.Contains(err.Error(), "exit status 1") {
-		return nil, err
-	}
-	for _, p := range strings.Split(stdout, "\x00") {
-		if p != "" {
-			out[strings.TrimPrefix(p, "./")] = true
-		}
-	}
-	return out, nil
+	return parseIgnored(stdout, err)
 }
 
 // runLiteral is run with every pathspec taken literally.
@@ -265,22 +260,25 @@ func (t *Tracker) listTree(ctx context.Context, tree string) (map[string]string,
 	return m, nil
 }
 
-// removeFile removes the file or link at p. A folder is left alone.
-func removeFile(root, p string) error {
+// removeFile removes the file or link at p and reports whether it was there.
+// A folder is left alone.
+func removeFile(root, p string) (bool, error) {
 	if err := checkParents(root, p, true); err != nil {
-		return err
+		return false, err
 	}
 	full := filepath.Join(root, filepath.FromSlash(p))
 	st, err := os.Lstat(full)
 	switch {
 	case os.IsNotExist(err):
-		return nil
+		return false, nil
 	case err != nil:
-		return err
+		return false, err
 	case st.IsDir():
-		return errors.New("is a folder, left alone")
+		return false, errors.New("is a folder, left alone")
+	case sameAsGit(root, full):
+		return false, errors.New("path is inside a .git")
 	}
-	return os.Remove(full)
+	return true, os.Remove(full)
 }
 
 // pruneEmpty removes the folders above p that are empty, up to but not
@@ -305,6 +303,10 @@ func (t *Tracker) checkout(ctx context.Context, root, tree string, paths []strin
 	for _, p := range paths {
 		if err := checkParents(root, p, true); err != nil {
 			errs[p] = err
+			continue
+		}
+		if sameAsGit(root, filepath.Join(root, filepath.FromSlash(p))) {
+			errs[p] = errors.New("path is inside a .git")
 			continue
 		}
 		if st, err := os.Lstat(filepath.Join(root, filepath.FromSlash(p))); err == nil && st.IsDir() {
@@ -345,9 +347,36 @@ const pruneAge = 30 * 24 * time.Hour
 // pruneEvery is how often Prune does its work for one shadow repo.
 const pruneEvery = 24 * time.Hour
 
-// Prune deletes the refs older than 30 days, then the objects nothing keeps.
-// It does its work at most once every 24 hours per shadow repo (a stamp file
-// holds the time) and is bounded to 60 seconds.
+// exclusive runs f holding the tracker and the shadow repo's lock, for the
+// length of f only.
+func (t *Tracker) exclusive(ctx context.Context, f func() error) error {
+	if err := t.lockMu(ctx); err != nil {
+		return err
+	}
+	defer t.mu.Unlock()
+	unlock, err := t.lockFile(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return f()
+}
+
+// lockMu is t.mu.Lock that gives up when ctx ends.
+func (t *Tracker) lockMu(ctx context.Context) error {
+	for !t.mu.TryLock() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	return nil
+}
+
+// Prune deletes the step and baseline refs older than 30 days (the newest
+// baseline always stays), then the objects nothing keeps. It does its work at
+// most once every 24 hours per shadow repo (a stamp file holds the time) and
+// is bounded to 60 seconds. It holds the repo for one git command at a time.
 func (t *Tracker) Prune(now time.Time) error {
 	stamp := filepath.Join(t.gitDir, "springcode-prune")
 	if b, err := os.ReadFile(stamp); err == nil {
@@ -359,34 +388,107 @@ func (t *Tracker) Prune(now time.Time) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	unlock, err := t.lockFile()
-	if err != nil {
-		return err
-	}
-	defer unlock()
 	if err := os.WriteFile(stamp, []byte(strconv.FormatInt(now.Unix(), 10)), 0o644); err != nil {
 		return err
 	}
-	out, err := t.git(ctx, "for-each-ref", "--format=%(refname)", "refs/springcode/")
-	if err != nil {
+	var out string
+	if err := t.exclusive(ctx, func() (err error) {
+		out, err = t.git(ctx, "for-each-ref", "--format=%(refname)", "refs/springcode/")
+		return
+	}); err != nil {
 		return err
 	}
-	var del strings.Builder
-	for _, ref := range strings.Fields(out) {
-		name := strings.TrimPrefix(ref, "refs/springcode/")
-		num, _, _ := strings.Cut(name, "-")
+	const basePrefix = "refs/springcode/base/"
+	type ref struct {
+		name string
+		at   int64
+		base bool
+	}
+	var refs []ref
+	newestBase := int64(-1)
+	for _, name := range strings.Fields(out) {
+		r := ref{name: name}
+		num := strings.TrimPrefix(name, "refs/springcode/")
+		if strings.HasPrefix(name, basePrefix) {
+			r.base, num = true, strings.TrimPrefix(name, basePrefix)
+		}
+		num, _, _ = strings.Cut(num, "-")
 		n, err := strconv.ParseInt(num, 10, 64)
-		if err == nil && now.Sub(time.Unix(0, n)) > pruneAge {
-			del.WriteString("delete " + ref + "\n")
+		if err != nil {
+			continue
+		}
+		r.at = n
+		if r.base && n > newestBase {
+			newestBase = n
+		}
+		refs = append(refs, r)
+	}
+	var del strings.Builder
+	for _, r := range refs {
+		if r.base && r.at == newestBase {
+			continue
+		}
+		if now.Sub(time.Unix(0, r.at)) > pruneAge {
+			del.WriteString("delete " + r.name + "\n")
 		}
 	}
 	if del.Len() > 0 {
-		if _, _, err := t.run(ctx, []byte(del.String()), t.index, "update-ref", "--stdin"); err != nil {
+		if err := t.exclusive(ctx, func() error {
+			_, _, err := t.run(ctx, []byte(del.String()), t.index, "update-ref", "--stdin")
+			return err
+		}); err != nil {
 			return err
 		}
 	}
-	_, err = t.git(ctx, "prune", "--expire=@"+strconv.FormatInt(now.Add(-pruneAge).Unix(), 10))
-	return err
+	return t.exclusive(ctx, func() error {
+		_, err := t.git(ctx, "prune", "--expire=@"+strconv.FormatInt(now.Add(-pruneAge).Unix(), 10))
+		return err
+	})
+}
+
+// sameAsGit reports whether p is the project's own .git, however it is
+// spelled (the file system decides: case, dots, short names).
+func sameAsGit(root, p string) bool {
+	g, err := os.Lstat(filepath.Join(root, ".git"))
+	if err != nil {
+		return false
+	}
+	st, err := os.Lstat(p)
+	return err == nil && os.SameFile(g, st)
+}
+
+// isGitName reports whether one path element names a .git on some file
+// system: trailing dots and spaces (NTFS), a short name (git~1), a stream
+// suffix, characters HFS+ ignores, and case.
+func isGitName(e string) bool {
+	e = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0x200c && r <= 0x200f, r >= 0x202a && r <= 0x202e, r >= 0x206a && r <= 0x206f, r == 0xfeff:
+			return -1
+		}
+		return r
+	}, e)
+	if i := strings.IndexByte(e, ':'); i >= 0 {
+		e = e[:i]
+	}
+	e = strings.ToLower(strings.TrimRight(e, ". "))
+	return e == ".git" || e == "git~1"
+}
+
+// parseIgnored reads check-ignore's answer. Exit status 1 with no output
+// means nothing is ignored; any other failure is an error.
+func parseIgnored(stdout string, err error) (map[string]bool, error) {
+	if err != nil {
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) || ee.ExitCode() != 1 || stdout != "" {
+			return nil, err
+		}
+	}
+	out := map[string]bool{}
+	for _, p := range strings.Split(stdout, "\x00") {
+		if p != "" {
+			out[strings.TrimPrefix(p, "./")] = true
+		}
+	}
+	return out, nil
 }

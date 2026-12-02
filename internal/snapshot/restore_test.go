@@ -508,60 +508,212 @@ func gitOut(t *testing.T, tr *Tracker, args ...string) string {
 	return out
 }
 
-func TestPrune(t *testing.T) {
-	proj := t.TempDir()
-	write(t, filepath.Join(proj, "a.txt"), "a\n")
-	tr := startIn(t, proj, t.TempDir())
-	write(t, filepath.Join(proj, "old.txt"), "this content is only in the old tree\n")
-	oldTree := take(t, tr, "old")
-	write(t, filepath.Join(proj, "new.txt"), "this content is only in the new tree\n")
-	newTree := take(t, tr, "new")
-	// Age the first ref past 30 days: its name carries the time.
-	refs := strings.Fields(gitOut(t, tr, "for-each-ref", "--format=%(refname)", "refs/springcode/"))
-	if len(refs) != 2 {
-		t.Fatalf("refs %v", refs)
+// refAt makes a step ref for commit that looks like it was made age ago.
+func refAt(t *testing.T, tr *Tracker, commit, kind string, age time.Duration) string {
+	t.Helper()
+	ref := fmt.Sprintf("refs/springcode/%d-x", time.Now().Add(-age).UnixNano())
+	if kind == "base" {
+		ref = fmt.Sprintf("refs/springcode/base/%d", time.Now().Add(-age).UnixNano())
 	}
-	sort.Strings(refs)
-	oldRef := refs[0]
-	oldCommit := strings.TrimSpace(gitOut(t, tr, "rev-parse", oldRef))
-	gitOut(t, tr, "update-ref", "-d", oldRef)
-	aged := fmt.Sprintf("refs/springcode/%d-old", time.Now().Add(-31*24*time.Hour).UnixNano())
-	gitOut(t, tr, "update-ref", aged, oldCommit)
-	// The second tree's commit has the first as its parent: cut that link by
-	// re-making it without a parent so only the ref holds the old tree.
-	newCommit := strings.TrimSpace(gitOut(t, tr, "commit-tree", newTree, "-m", "x"))
-	for _, r := range strings.Fields(gitOut(t, tr, "for-each-ref", "--format=%(refname)", "refs/springcode/")) {
-		if r != aged {
-			gitOut(t, tr, "update-ref", r, newCommit)
+	gitOut(t, tr, "update-ref", ref, commit)
+	return ref
+}
+
+func refsOf(t *testing.T, tr *Tracker) []string {
+	t.Helper()
+	return strings.Fields(gitOut(t, tr, "for-each-ref", "--format=%(refname)", "refs/springcode/"))
+}
+
+func TestPrune(t *testing.T) {
+	proj, data := t.TempDir(), t.TempDir()
+	write(t, filepath.Join(proj, "a.txt"), "a\n")
+	old := startIn(t, proj, data)
+	// A second Start makes a newer baseline; the repo's HEAD is not a chain.
+	tr := startIn(t, proj, data)
+	if n := strings.TrimSpace(gitOut(t, tr, "rev-list", "--count", "--all")); n == "" {
+		t.Fatal("rev-list")
+	}
+	write(t, filepath.Join(proj, "aged.txt"), "only in the aged tree\n")
+	agedTree := take(t, tr, "aged")
+	write(t, filepath.Join(proj, "mid.txt"), "only in the 29 day tree\n")
+	midTree := take(t, tr, "mid")
+	write(t, filepath.Join(proj, "new.txt"), "only in the fresh tree\n")
+	freshTree := take(t, tr, "fresh")
+	// Re-date the step refs: the commits are roots, so each ref keeps only its tree.
+	var byTree = map[string]string{}
+	for _, r := range refsOf(t, tr) {
+		if strings.HasPrefix(r, "refs/springcode/base/") {
+			continue
+		}
+		c := strings.TrimSpace(gitOut(t, tr, "rev-parse", r))
+		byTree[strings.TrimSpace(gitOut(t, tr, "rev-parse", c+"^{tree}"))] = c
+		gitOut(t, tr, "update-ref", "-d", r)
+	}
+	if len(byTree) != 3 {
+		t.Fatalf("each step ref must keep its tree alone: %v", byTree)
+	}
+	refAt(t, tr, byTree[agedTree], "step", 31*24*time.Hour)
+	refAt(t, tr, byTree[midTree], "step", 29*24*time.Hour)
+	refAt(t, tr, byTree[freshTree], "step", time.Hour)
+	// Both baselines are older than 30 days: the newest must stay anyway.
+	for _, r := range refsOf(t, tr) {
+		if strings.HasPrefix(r, "refs/springcode/base/") {
+			c := strings.TrimSpace(gitOut(t, tr, "rev-parse", r))
+			gitOut(t, tr, "update-ref", "-d", r)
+			age := 50 * 24 * time.Hour
+			if c == old.baseline {
+				age = 60 * 24 * time.Hour
+			}
+			refAt(t, tr, c, "base", age)
 		}
 	}
 	setAge(t, tr.gitDir, 40*24*time.Hour)
 	if err := tr.Prune(time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	left := strings.Fields(gitOut(t, tr, "for-each-ref", "--format=%(refname)", "refs/springcode/"))
-	if len(left) != 1 || left[0] == aged {
-		t.Fatalf("refs after prune: %v", left)
+	has := func(tree string) bool {
+		_, err := tr.git(context.Background(), "cat-file", "-e", tree)
+		return err == nil
 	}
-	if _, err := tr.git(context.Background(), "cat-file", "-e", oldTree); err == nil {
-		t.Error("the old tree's objects must be pruned")
+	if has(agedTree) {
+		t.Error("the 31 day tree must be gone")
 	}
-	if _, err := tr.git(context.Background(), "cat-file", "-e", newTree); err != nil {
-		t.Errorf("the recent tree must stay: %v", err)
+	if !has(midTree) || !has(freshTree) {
+		t.Error("trees whose ref is younger than 30 days must stay")
+	}
+	bases := 0
+	for _, r := range refsOf(t, tr) {
+		if strings.HasPrefix(r, "refs/springcode/base/") {
+			bases++
+		}
+	}
+	if bases != 1 {
+		t.Errorf("want only the newest baseline kept, got %d", bases)
+	}
+	if _, err := tr.git(context.Background(), "cat-file", "-e", tr.baseline); err != nil {
+		t.Errorf("the newest baseline must stay: %v", err)
 	}
 	// Once per 24 hours.
-	gitOut(t, tr, "update-ref", aged, newCommit)
+	refAt(t, tr, byTree[freshTree], "step", 32*24*time.Hour)
 	if err := tr.Prune(time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if len(strings.Fields(gitOut(t, tr, "for-each-ref", "refs/springcode/"))) < 6 { // 2 refs, 3 fields each
-		t.Error("a second prune within 24 h must do nothing")
+	if len(refsOf(t, tr)) != 4 {
+		t.Errorf("a second prune within 24 h must do nothing: %v", refsOf(t, tr))
 	}
 	if err := tr.Prune(time.Now().Add(25 * time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(gitOut(t, tr, "for-each-ref", "refs/springcode/"), aged) {
-		t.Error("prune after 24 h must run")
+	if len(refsOf(t, tr)) != 2 { // the 29 day ref is 30 days old by now
+		t.Errorf("prune after 24 h must run: %v", refsOf(t, tr))
+	}
+}
+
+func TestCheckIgnoreFailureFailsRestore(t *testing.T) {
+	proj := t.TempDir()
+	write(t, filepath.Join(proj, "a.txt"), "a\n")
+	tr := startIn(t, proj, t.TempDir())
+	t0 := take(t, tr, "b")
+	write(t, filepath.Join(proj, "a.txt"), "changed\n")
+	// A broken .gitignore-independent failure: the shadow repo is damaged.
+	os.WriteFile(filepath.Join(tr.gitDir, "info", "exclude"), []byte("\x00"), 0o644)
+	os.Remove(filepath.Join(tr.gitDir, "HEAD"))
+	os.RemoveAll(filepath.Join(tr.gitDir, "objects"))
+	errs, err := tr.Restore(context.Background(), map[string]string{"a.txt": t0})
+	if err == nil {
+		t.Fatalf("a failing check-ignore must fail Restore (errs %v)", errs)
+	}
+	if read(t, filepath.Join(proj, "a.txt")) != "changed\n" {
+		t.Fatal("nothing may be touched")
+	}
+}
+
+func TestGitNameAliasesRefused(t *testing.T) {
+	proj := t.TempDir()
+	write(t, filepath.Join(proj, "a.txt"), "a")
+	tr := startIn(t, proj, t.TempDir())
+	t0 := take(t, tr, "b")
+	for _, bad := range []string{
+		".git ", ".git.", ".git. .", "GIT~1/config", "git~1/x", "Git~1", ".GiT/x", "d/.git./x",
+		".g\u200cit/config", ".git\u200d/x", "\ufeff.git/x", ".git::$INDEX_ALLOCATION/x", ".gi\u202at/x",
+	} {
+		if errs, err := tr.Restore(context.Background(), map[string]string{bad: t0}); err == nil || errs[bad] == nil {
+			t.Errorf("%q must be refused", bad)
+		}
+	}
+	// Ordinary look-alikes are fine.
+	for _, ok := range []string{".gitignore", ".github/x", "git", "a.git", ".gitx"} {
+		if err := checkPath(ok); err != nil {
+			t.Errorf("%q: %v", ok, err)
+		}
+	}
+	if !sameAsGit(proj, filepath.Join(proj, ".git")) && exists(filepath.Join(proj, ".git")) {
+		t.Error("sameAsGit")
+	}
+	os.MkdirAll(filepath.Join(proj, ".git"), 0o755)
+	if !sameAsGit(proj, filepath.Join(proj, "sub", "..", ".git")) || sameAsGit(proj, proj) {
+		t.Error("sameAsGit must tell the project's .git from other folders")
+	}
+}
+
+func TestPruneEmptyOnlyWhatWeEmptied(t *testing.T) {
+	proj := t.TempDir()
+	write(t, filepath.Join(proj, "keep.txt"), "k")
+	os.MkdirAll(filepath.Join(proj, "empty", "inner"), 0o755) // empty before, and not ours
+	tr := startIn(t, proj, t.TempDir())
+	t0 := take(t, tr, "b")
+	write(t, filepath.Join(proj, "d", "new.txt"), "n")
+	errs, err := tr.Restore(context.Background(), map[string]string{"d/new.txt": t0, "empty/inner/ghost.txt": t0})
+	if err != nil || len(errs) != 0 {
+		t.Fatalf("%v %v", err, errs)
+	}
+	if exists(filepath.Join(proj, "d")) {
+		t.Error("d became empty through the restore")
+	}
+	if !exists(filepath.Join(proj, "empty", "inner")) {
+		t.Error("a folder that was already empty is not ours to remove")
+	}
+}
+
+func TestUnreadableFileTurnsOffAndNamesIt(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	proj := t.TempDir()
+	write(t, filepath.Join(proj, "a.txt"), "a")
+	tr := startIn(t, proj, t.TempDir())
+	var notes []string
+	tr.SetNotify(func(s string) { notes = append(notes, s) })
+	secret := filepath.Join(proj, "sub", "secret.txt")
+	write(t, secret, "s")
+	os.Chmod(secret, 0)
+	defer os.Chmod(secret, 0o644)
+	if _, err := tr.Take(context.Background(), "x"); err == nil {
+		t.Fatal("want an error")
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "sub/secret.txt") || strings.Contains(notes[0], proj) || strings.Contains(notes[0], "git add") {
+		t.Fatalf("the note must name the file, relative: %q", notes)
+	}
+}
+
+func TestTakeWaitHonoursContext(t *testing.T) {
+	proj, data := t.TempDir(), t.TempDir()
+	tr := startIn(t, proj, data)
+	other := startIn(t, proj, data)
+	unlock, err := other.lockFile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	old := takeTimeout
+	takeTimeout = 100 * time.Millisecond
+	defer func() { takeTimeout = old }()
+	s := time.Now()
+	if _, err := tr.Take(context.Background(), "x"); err == nil {
+		t.Fatal("want an error")
+	}
+	if d := time.Since(s); d > 2*time.Second {
+		t.Fatalf("the lock wait must stop with the 5 s limit, took %v", d)
 	}
 }
 
@@ -691,13 +843,13 @@ func TestLockTimesOut(t *testing.T) {
 	old := lockWait
 	lockWait = 50 * time.Millisecond
 	defer func() { lockWait = old }()
-	unlock, err := tr.lockFile()
+	unlock, err := tr.lockFile(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unlock()
 	// A second holder in the same process (another open file) must wait and fail.
-	if _, err := tr.lockFile(); err == nil {
+	if _, err := tr.lockFile(context.Background()); err == nil {
 		t.Fatal("want a lock error")
 	}
 }
@@ -805,5 +957,29 @@ func TestPerformance(t *testing.T) {
 		s := time.Now()
 		take(t, tr, "one")
 		t.Logf("Take, one changed:  %v", time.Since(s))
+	}
+}
+
+func TestParseIgnored(t *testing.T) {
+	exit := func(code int) error {
+		err := exec.Command("sh", "-c", fmt.Sprintf("exit %d", code)).Run()
+		if err == nil {
+			t.Fatal("want a failure")
+		}
+		return fmt.Errorf("git check-ignore: %w", err)
+	}
+	if m, err := parseIgnored("", exit(1)); err != nil || len(m) != 0 {
+		t.Errorf("exit 1, no output means nothing is ignored: %v %v", m, err)
+	}
+	for _, code := range []int{128, 10, 2} {
+		if _, err := parseIgnored("", exit(code)); err == nil {
+			t.Errorf("exit %d must be an error", code)
+		}
+	}
+	if _, err := parseIgnored("./a\x00", exit(1)); err == nil {
+		t.Error("exit 1 with output is not an answer")
+	}
+	if m, err := parseIgnored("./a\x00./b c\x00", nil); err != nil || !m["a"] || !m["b c"] {
+		t.Errorf("%v %v", m, err)
 	}
 }

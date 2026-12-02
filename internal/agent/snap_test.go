@@ -211,3 +211,34 @@ func TestSubagentSnapsInParent(t *testing.T) {
 		t.Fatalf("snaps %+v", got)
 	}
 }
+
+func TestSnapSubagentCallAloneIsReadOnly(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	withStub(a, mcpStub{name: "srv_do", src: "srv"})
+	sn := &snapper{}
+	a.Snap = sn.take
+	a.Provider = seqProv(callsReply(provider.ToolCall{ID: "c1", Name: "subagent", Args: `{"agent":"muse","description":"d","prompt":"p"}`}))
+	muse := seqProv(textReply("nothing to change"))
+	r := newRunner(t, a, []agents.Def{museDef()}, map[string]provider.Provider{"local/muse": muse}, 3, nil)
+	col := collect(t, r, nil)
+	drain(t, run(context.Background(), a, "first"))
+	col.waitFor(t, "child done", func(e SubEvent) bool { _, ok := e.Ev.(SubDoneEvent); return ok })
+	if sn.calls() != 0 {
+		t.Fatalf("launching a sub-agent is not a change: %d snapshots", sn.calls())
+	}
+}
+
+func TestSnapNoStepNoRecord(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	withStub(a, mcpStub{name: "srv_do", src: "srv"})
+	sn := &snapper{}
+	a.Snap = sn.take
+	out := make(chan Event, 100)
+	stopped, err := a.runTools(context.Background(), out, a.Tools, "", []provider.ToolCall{{ID: "c1", Name: "srv_do", Args: `{}`}})
+	if err != nil || stopped {
+		t.Fatalf("%v %v", stopped, err)
+	}
+	if len(a.Session.Snaps()) != 0 {
+		t.Fatalf("without a step nothing is recorded: %+v", a.Session.Snaps())
+	}
+}
