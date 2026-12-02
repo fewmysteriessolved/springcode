@@ -3,6 +3,7 @@ package ui
 import (
 	"errors"
 	"os/exec"
+	"sort"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -59,6 +60,11 @@ func (a *app) refreshFiles() tea.Cmd {
 	a.filesBusy = true
 	return func() tea.Msg {
 		stats, err := t.Stats()
+		// Paths are shown from the working directory: ../b/x for a sibling.
+		for i := range stats {
+			stats[i].Path = t.DisplayPath(stats[i].Path)
+		}
+		sort.Slice(stats, func(i, j int) bool { return stats[i].Path < stats[j].Path })
 		return filesMsg{stats: stats, err: err}
 	}
 }

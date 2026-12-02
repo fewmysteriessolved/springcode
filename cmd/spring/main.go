@@ -331,13 +331,22 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	// Snapshot and window lookup run inside the UI, after the first frame.
 	// A snapshot failure must not stop the app; the sidebar shows why.
+	var prog *tea.Program // set below; the tracker's notes go through it
 	deps := ui.Deps{
 		Agent:        ag,
 		Config:       cfg,
 		Spring:       spring,
 		MCP:          mgr,
 		SpringPath:   config.DefaultSpringPath(),
-		StartTracker: func() (*snapshot.Tracker, error) { return snapshot.Start(cwd, data) },
+		StartTracker: func() (*snapshot.Tracker, error) {
+			t, err := snapshot.Start(proj, data)
+			if err != nil {
+				return nil, err
+			}
+			t.SetNotify(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
+			go t.Prune(time.Now()) // old refs and objects; at most once a day, bounded
+			return t, nil
+		},
 		Store:        store,
 		Window:       model.Context,
 		Runner:       runner,
@@ -353,7 +362,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	// Cell motion is enough: the chat viewport only needs wheel events.
 	uiModel := ui.New(deps)
-	prog := tea.NewProgram(uiModel, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	prog = tea.NewProgram(uiModel, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	// Whatever ended the program, a turn still running is cancelled so the
 	// deferred shutdown can write its usage.
 	defer ui.StopTurn(uiModel)
