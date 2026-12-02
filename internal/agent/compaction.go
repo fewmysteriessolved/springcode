@@ -87,7 +87,7 @@ func (a *Agent) summarizer() (provider.Provider, string, int) {
 func (a *Agent) noteServer(nums []int, total int) {
 	a.cs.mu.Lock()
 	defer a.cs.mu.Unlock()
-	a.cs.server = serverCount{sess: a.Session.Meta.ID, model: a.Model, nums: append([]int(nil), nums...), tokens: total, valid: total > 0}
+	a.cs.server = serverCount{sess: a.Session.Metadata().ID, model: a.Model, nums: append([]int(nil), nums...), tokens: total, valid: total > 0}
 	a.cs.justCompacted = false
 }
 
@@ -108,7 +108,7 @@ func (a *Agent) used(system string, defs []provider.ToolDef, view []provider.Mes
 	a.cs.mu.Lock()
 	s := a.cs.server
 	a.cs.mu.Unlock()
-	if s.valid && s.sess == a.Session.Meta.ID && s.model == a.Model && len(nums) >= len(s.nums) && equalInts(nums[:len(s.nums)], s.nums) {
+	if s.valid && s.sess == a.Session.Metadata().ID && s.model == a.Model && len(nums) >= len(s.nums) && equalInts(nums[:len(s.nums)], s.nums) {
 		rest := view[len(s.nums):]
 		if len(rest) > 0 && rest[0].Role == provider.Assistant {
 			rest = rest[1:] // the reply: the server counted it

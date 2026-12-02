@@ -134,6 +134,7 @@ func (a *app) opPending() bool {
 
 // opDoneMsg is what an undo or redo did, sent back from its command.
 type opDoneMsg struct {
+	session *session.Session
 	kind    string
 	refused string // a note: nothing was done
 	err     error  // the session could not be written
@@ -236,11 +237,11 @@ func (a *app) startOp(kind string) tea.Cmd {
 	sess, tr := ag.Session, a.tracker
 	a.restoring = true
 	if kind == opRedo {
-		return func() tea.Msg { return runRedo(sess, tr) }
+		return func() tea.Msg { m := runRedo(sess, tr); m.session = sess; return m }
 	}
 	steps := sess.Steps()
 	last := steps[len(steps)-1]
-	return func() tea.Msg { return runUndo(sess, tr, last) }
+	return func() tea.Msg { m := runUndo(sess, tr, last); m.session = sess; return m }
 }
 
 // byBefore orders a step's snapshots by when their Before was taken, the
@@ -372,6 +373,11 @@ func restoreAndFinish(sess *session.Session, tr *snapshot.Tracker, want map[stri
 		return p
 	}
 	failed := map[string]error{}
+	if tr == nil {
+		for p := range want {
+			failed[p] = fmt.Errorf("snapshots are unavailable; recovery remains unfinished")
+		}
+	}
 	if len(want) > 0 && tr != nil {
 		errs, err := tr.Restore(context.Background(), want)
 		for p, e := range errs {
@@ -405,6 +411,9 @@ func restoreAndFinish(sess *session.Session, tr *snapshot.Tracker, want map[stri
 // onOpDone shows an undo or redo that ended: the chat is rebuilt from the
 // session, the step's text goes into the input (or leaves it).
 func (a *app) onOpDone(m opDoneMsg) (tea.Model, tea.Cmd) {
+	if m.session != nil && (a.deps.Agent == nil || a.deps.Agent.Session != m.session) {
+		return a, nil
+	}
 	a.restoring = false
 	var cmds []tea.Cmd
 	switch {

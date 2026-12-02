@@ -50,6 +50,9 @@ func TestTypedTurnCommitsUndo(t *testing.T) {
 	if err := a.Session.Undo(session.Undone{From: 2}); err != nil {
 		t.Fatal(err)
 	}
+	if e := a.Session.FinishUndo(); e != nil {
+		t.Fatal(e)
+	}
 	drain(t, run(context.Background(), a, "third"))
 	if _, ok, _ := a.Session.Redo(); ok {
 		t.Fatal("a typed message must make the undo final")
@@ -234,6 +237,9 @@ func TestAutoTurnOnHiddenReportsIsQuiet(t *testing.T) {
 	reqs := len(parent.requests())
 	if err := a.Session.Undo(session.Undone{From: 1}); err != nil {
 		t.Fatal(err)
+	}
+	if e := a.Session.FinishUndo(); e != nil {
+		t.Fatal(e)
 	}
 	if err := a.Session.Commit(); err != nil {
 		t.Fatal(err)

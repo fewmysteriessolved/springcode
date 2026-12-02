@@ -75,8 +75,9 @@ type RunnerOptions struct {
 // MaxParallel at once, the rest queued in order. Its methods are safe for
 // concurrent use.
 type Runner struct {
-	opts RunnerOptions
-	defs map[string]agents.Def
+	opts      RunnerOptions
+	admission sync.Mutex // serializes admission side effects with shutdown
+	defs      map[string]agents.Def
 
 	mu       sync.Mutex
 	children map[string]*child
@@ -162,6 +163,8 @@ func (r *Runner) Start(ctx context.Context, def, description, prompt, sessionID 
 // before that leaves no step and begins nothing. nil begin: the step the
 // launch happens in (the running turn's for the model, else the newest).
 func (r *Runner) StartWith(ctx context.Context, def, description, prompt, sessionID string, fromModel bool, begin func() (int, error)) (string, error) {
+	r.admission.Lock()
+	defer r.admission.Unlock()
 	if r.isClosed() {
 		return "", errClosed
 	}
@@ -199,7 +202,7 @@ func (r *Runner) StartWith(ctx context.Context, def, description, prompt, sessio
 	}
 	parentID := ""
 	if p.Session != nil {
-		parentID = p.Session.Meta.ID
+		parentID = p.Session.Metadata().ID
 	}
 	step := 0
 	if begin == nil {
@@ -543,6 +546,7 @@ func (r *Runner) Wait(ctx context.Context) error {
 // Runner has ended, even if Events is no longer read. Safe to call twice.
 func (r *Runner) Close() {
 	r.once.Do(func() {
+		r.admission.Lock()
 		r.mu.Lock()
 		r.closed = true
 		queued := r.queue
@@ -556,6 +560,7 @@ func (r *Runner) Close() {
 			}
 		}
 		r.mu.Unlock()
+		r.admission.Unlock()
 		r.wg.Wait()
 		r.evMu.Lock()
 		r.evClosed = true

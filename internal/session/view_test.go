@@ -113,6 +113,7 @@ func TestOldFileSteps(t *testing.T) {
 	if err == nil {
 		t.Fatalf("BeginStep after undo = %d, want error", n)
 	}
+	must(t, x.FinishUndo())
 	must(t, x.Commit())
 	n, err = x.BeginStep("three", "")
 	if err != nil || n != 3 {
@@ -173,6 +174,7 @@ func TestCommitDropsRedo(t *testing.T) {
 	turn(t, x, "one")
 	turn(t, x, "two")
 	must(t, x.Undo(Undone{From: 2}))
+	must(t, x.FinishUndo())
 	must(t, x.Commit())
 	if _, ok, _ := x.Redo(); ok {
 		t.Fatal("redo after commit")
@@ -201,6 +203,7 @@ func TestBeginStepAfterUndoErrors(t *testing.T) {
 	if _, err := x.BeginStep("two", ""); err == nil {
 		t.Fatal("want error")
 	}
+	must(t, x.FinishUndo())
 	must(t, x.Commit())
 	if _, err := x.BeginStep("two", ""); err != nil {
 		t.Fatal(err)

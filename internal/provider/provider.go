@@ -21,6 +21,8 @@ type ToolCall struct {
 }
 
 type Message struct {
+	// Checkpoint identifies a generated session summary, never user text.
+	Checkpoint bool `json:"-"`
 	Role       Role
 	Content    string
 	ToolCalls  []ToolCall

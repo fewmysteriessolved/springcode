@@ -71,7 +71,11 @@ func TestStaleHandleRequiresCommit(t *testing.T) {
 	b := reopen(t, st, a)
 	must(t, b.Undo(Undone{From: 2}))
 	must(t, b.FinishUndo())
-	if _, err := a.BeginStep("three", ""); err == nil { t.Fatal("stale handle ignored pending undo") }; must(t, a.Commit()); turn(t,a,"three")
+	if _, err := a.BeginStep("three", ""); err == nil {
+		t.Fatal("stale handle ignored pending undo")
+	}
+	must(t, a.Commit())
+	turn(t, a, "three")
 	turn(t, a, "four")
 	c := reopen(t, st, a)
 	got := contents(c.Messages)
@@ -119,6 +123,7 @@ func TestAppendAfterTornFragment(t *testing.T) {
 	f, _ := os.OpenFile(st.file(x.Meta.ID), os.O_APPEND|os.O_WRONLY, 0)
 	f.WriteString(`{"fin`)
 	f.Close()
+	must(t, x.FinishUndo())
 	must(t, x.Commit())
 	turn(t, x, "three")
 	y := reopen(t, st, x)
@@ -219,6 +224,15 @@ func TestPendingRedoAndCommit(t *testing.T) {
 			t.Fatalf("%s %+v %v", k, u, ok)
 		}
 	}
+	if e := x.Commit(); e == nil {
+		t.Fatal("commit accepted unfinished restoration")
+	}
+	for _, y := range []*Session{x, reopen(t, st, x)} {
+		if _, u, ok := y.PendingOp(); !ok || u.Saved != "S" || u.From != 2 {
+			t.Fatal("rejected commit lost recovery state")
+		}
+	}
+	must(t, x.FinishUndo())
 	must(t, x.Commit())
 	for _, y := range []*Session{x, reopen(t, st, x)} {
 		if _, _, ok := y.PendingOp(); ok || y.UndoPending() {
@@ -295,6 +309,7 @@ func TestAppendUserAfterUndoInOldFile(t *testing.T) {
 	if !bytes.Equal(before, after) || len(x.Messages) != 1 {
 		t.Fatal("state changed")
 	}
+	must(t, x.FinishUndo())
 	must(t, x.Commit())
 	must(t, x.Append(um("typed")))
 	if s := x.Steps(); len(s) != 2 || s[1].N != 3 {
@@ -435,7 +450,9 @@ func (o *evOracle) view() []provider.Message {
 	k := 0
 	if c != nil {
 		k = c.Keep
-		out = append(out, um("<conversation-checkpoint>\n<summary>\n"+c.Summary+"\n</summary>\n</conversation-checkpoint>"))
+		checkpoint := um("<conversation-checkpoint>\n<summary>\n" + c.Summary + "\n</summary>\n</conversation-checkpoint>")
+		checkpoint.Checkpoint = true
+		out = append(out, checkpoint)
 	}
 	for _, e := range o.ents {
 		if e.comp == nil && !o.hidden(e.step) && e.n >= k {
@@ -504,6 +521,12 @@ func runEvents(t *testing.T, seed int64) {
 		w := fmt.Sprintf("seed %d op %d(%d)", seed, i, op)
 		switch {
 		case op <= 1 && len(o.undos) == 0:
+			if _, _, unfinished := x.PendingOp(); unfinished {
+				if _, e := x.BeginStep("t", ""); e == nil {
+					t.Fatalf("%s BeginStep accepted unfinished restoration", w)
+				}
+				break
+			}
 			n, err := x.BeginStep("t", "")
 			must(t, err)
 			o.lastStep++
@@ -563,6 +586,12 @@ func runEvents(t *testing.T, seed int64) {
 				o.redo()
 			}
 		case op == 8:
+			if _, _, unfinished := x.PendingOp(); unfinished {
+				if e := x.Commit(); e == nil {
+					t.Fatal("commit accepted unfinished restoration")
+				}
+				break
+			}
 			must(t, x.Commit())
 			o.undos = nil
 			o.pending = false

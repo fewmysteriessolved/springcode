@@ -61,7 +61,7 @@ const checkpointOpen = "<conversation-checkpoint>"
 // IsCheckpoint reports whether m is the user message a session renders a
 // compaction as.
 func IsCheckpoint(m provider.Message) bool {
-	return m.Role == provider.User && strings.HasPrefix(m.Content, checkpointOpen)
+	return m.Role == provider.User && m.Checkpoint
 }
 
 // ---- Split ----
@@ -311,7 +311,9 @@ func fit(msgs []provider.Message, fixed, budget int) ([]provider.Message, error)
 		}),
 		whole(func(_ int, e *exchange) { // 5
 			if e.hasCheckpoint() {
-				e.msgs = append([]provider.Message{{Role: provider.User, Content: cutText(e.msgs[0].Content)}}, e.msgs[1:]...)
+				m := e.msgs[0]
+				m.Content = cutText(m.Content)
+				e.msgs = append([]provider.Message{m}, e.msgs[1:]...)
 			}
 		}),
 	}

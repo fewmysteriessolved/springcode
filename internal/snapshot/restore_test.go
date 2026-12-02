@@ -609,6 +609,39 @@ func TestPrune(t *testing.T) {
 	}
 }
 
+func TestRecoverySurvivesCrossProcessPrune(t *testing.T) {
+	if os.Getenv("SPRING_RECOVERY_PRUNE_HELPER") == "1" {
+		tr, e := Start(pj(os.Getenv("SPRING_RECOVERY_PROJECT")), os.Getenv("SPRING_RECOVERY_DATA"))
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e := tr.Prune(time.Now().Add(2 * pruneAge)); e != nil {
+			t.Fatal(e)
+		}
+		return
+	}
+	proj, data := t.TempDir(), t.TempDir()
+	path := filepath.Join(proj, "original.txt")
+	write(t, path, "baseline\n")
+	tr := startIn(t, proj, data)
+	want := "user bytes\r\nwith mixed endings\n\x00tail"
+	write(t, path, want)
+	// Exercise the unchanged-tree fast path as well as normal snapshotting.
+	take(t, tr, "step")
+	saved := take(t, tr, "undo")
+	write(t, path, "restored older version\n")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRecoverySurvivesCrossProcessPrune$")
+	cmd.Env = append(os.Environ(), "SPRING_RECOVERY_PRUNE_HELPER=1", "SPRING_RECOVERY_PROJECT="+proj, "SPRING_RECOVERY_DATA="+data)
+	if out, e := cmd.CombinedOutput(); e != nil {
+		t.Fatalf("second-process cleanup: %v\n%s", e, out)
+	}
+	reopened := startIn(t, proj, data)
+	restoreAll(t, reopened, []string{"original.txt"}, saved)
+	if got := read(t, path); got != want {
+		t.Fatalf("recovery bytes = %q, want %q", got, want)
+	}
+}
+
 func TestCheckIgnoreFailureFailsRestore(t *testing.T) {
 	proj := t.TempDir()
 	write(t, filepath.Join(proj, "a.txt"), "a\n")

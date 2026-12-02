@@ -198,7 +198,7 @@ func (a *Agent) UsageMeta(kind string) func() usage.Meta {
 	return func() usage.Meta {
 		m := usage.Meta{Project: a.Project.Root, Kind: kind}
 		if a.Session != nil {
-			m.Session = a.Session.Meta.ID
+			m.Session = a.Session.Metadata().ID
 		}
 		return m
 	}
@@ -353,7 +353,7 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		if err := a.add(provider.Message{Role: provider.User, Content: userText}); err != nil {
 			return err, false
 		}
-		if a.Session.Meta.Title == "" {
+		if a.Session.Metadata().Title == "" {
 			if err := a.Session.SetTitle(userText); err != nil {
 				return err, false
 			}
@@ -485,14 +485,23 @@ func (a *Agent) request(ctx context.Context, out chan<- Event, build func() prov
 			return r, nil, false
 		}
 		sent := r.text.Len() > 0
-		if provider.Classify(r.err) == provider.Overflow {
+		if provider.Classify(r.err) == provider.Overflow && !(a.KeepPartial && sent) {
 			retry, err, cancelled := a.onOverflow(ctx, out, &ov, req, system, r.err)
 			switch {
 			case cancelled:
-				return nil, a.saveInterrupted(""), true
+				return nil, a.saveInterrupted(r.text.String()), true
 			case err != nil:
+				if sent {
+					if saveErr := a.saveInterrupted(r.text.String()); saveErr != nil {
+						return nil, saveErr, false
+					}
+					return nil, err, true
+				}
 				return nil, err, false
 			case retry:
+				if !a.emit(ctx, out, RetryEvent{Reason: provider.Reason(r.err)}) {
+					return nil, a.saveInterrupted(""), true
+				}
 				req = build() // the summary changed the conversation
 				continue
 			}
@@ -673,7 +682,7 @@ func (a *Agent) runTools(ctx context.Context, out chan<- Event, reg *tool.Regist
 		ran = append(ran, c)
 		results = append(results, provider.Message{Role: provider.ToolRole, ToolCallID: c.ID, Content: content})
 	}
-	snap.finish() // also after a cancel: the files may have changed
+	snapErr := snap.finish() // also after a cancel: the files may have changed
 	if stopped {
 		text = strings.TrimSpace(text + " " + interrupted)
 	}
@@ -685,7 +694,7 @@ func (a *Agent) runTools(ctx context.Context, out chan<- Event, reg *tool.Regist
 			return stopped, err
 		}
 	}
-	return stopped, nil
+	return stopped, snapErr
 }
 
 // runOne handles permission and execution of one call. It returns the

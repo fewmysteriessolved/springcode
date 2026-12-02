@@ -72,9 +72,20 @@ func TestProcessTransactions(t *testing.T) {
 		cmd.Stdout = os.Stdout
 		must(t, cmd.Start())
 		cmds = append(cmds, cmd)
+		t.Cleanup(func() {
+			if cmd.ProcessState == nil {
+				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+			}
+		})
 	}
 	for _, cmd := range cmds {
-		must(t, cmd.Wait())
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("transaction child: %v", err)
+		}
+	}
+	if t.Failed() {
+		return
 	}
 	x = reopen(t, st, x)
 	steps := x.Steps()

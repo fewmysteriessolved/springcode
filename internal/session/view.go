@@ -255,7 +255,7 @@ func (s *state) numbered() ([]provider.Message, []int) {
 	keep := 0
 	if comp != nil {
 		keep = comp.Keep
-		out = append(out, provider.Message{Role: provider.User,
+		out = append(out, provider.Message{Role: provider.User, Checkpoint: true,
 			Content: "<conversation-checkpoint>\n<summary>\n" + comp.Summary + "\n</summary>\n</conversation-checkpoint>"})
 		nums = append(nums, 0)
 	}
@@ -373,6 +373,9 @@ func (x *Session) NextStep() int {
 }
 
 func (x *Session) beginLocked(text, agent string) (int, error) {
+	if x.st.pendKind != "" {
+		return 0, errors.New("session: restoration is unfinished; finish recovery before starting a step")
+	}
 	if len(x.st.stack) > 0 {
 		return 0, errors.New("session: undone steps are pending; commit first")
 	}
@@ -534,6 +537,9 @@ func (x *Session) Commit() error {
 		return err
 	}
 	defer lock.Close()
+	if x.st.pendKind != "" {
+		return errors.New("session: restoration is unfinished; finish recovery before committing")
+	}
 	if len(x.st.stack) == 0 && x.st.pendKind == "" {
 		return nil
 	}

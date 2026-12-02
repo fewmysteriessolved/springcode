@@ -200,7 +200,7 @@ func TestLevelsCheckpoint(t *testing.T) {
 		}
 		if got[0].Content == cp.Content {
 			lastWhole = got
-		} else if !strings.Contains(got[0].Content, "characters cut") || !IsCheckpoint(provider.Message{Role: provider.User, Content: got[0].Content}) {
+		} else if !strings.Contains(got[0].Content, "characters cut") || !IsCheckpoint(got[0]) {
 			t.Fatalf("budget %d: checkpoint is %.80q", budget, got[0].Content)
 		}
 		if err := valid(got); err != nil {

@@ -51,9 +51,18 @@ type Session struct {
 	// Readers that may run while a turn writes use View.
 	Messages []provider.Message
 
-	path string
-	mu   sync.Mutex
-	st   state
+	path       string
+	mu         sync.Mutex
+	st         state
+	readOffset int64
+	readInfo   os.FileInfo
+}
+
+// Metadata returns a consistent copy of the metadata while a turn writes.
+func (x *Session) Metadata() Meta {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.Meta
 }
 
 // On-disk records (provider types carry no JSON tags).
@@ -234,6 +243,8 @@ func (x *Session) appendLocked(l line) error {
 		f.Close()
 		return err
 	}
+	x.readOffset = size + int64(n)
+	x.readInfo, _ = f.Stat()
 	return f.Close()
 }
 
@@ -407,6 +418,8 @@ func loadSession(p string) (*Session, error) {
 		}
 	}
 	x.Messages = x.st.view()
+	x.readOffset = good
+	x.readInfo, _ = os.Stat(p)
 	return x, nil
 }
 
@@ -420,12 +433,17 @@ func writeTitlePart(f *os.File, b []byte) error {
 
 // The sidecar inode remains stable across title renames. Closing the descriptor releases flock.
 func lockSession(path string) (*os.File, error) {
+	deadline := time.Now().Add(5 * time.Second)
 	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if (err == syscall.EWOULDBLOCK || err == syscall.EAGAIN) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+			continue
+		}
 		if err != syscall.EINTR {
 			break
 		}
@@ -441,11 +459,64 @@ func (x *Session) startMutation() (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	fresh, err := loadSession(x.path)
-	if err != nil {
+	if e := x.refreshLocked(); e != nil {
 		lock.Close()
-		return nil, err
+		return nil, e
 	}
-	x.st, x.Messages = fresh.st, fresh.Messages
 	return lock, nil
+}
+
+// refreshLocked consumes only other handles' appended records. Renames and
+// truncations invalidate the cursor. The sidecar transaction protects repair.
+func (x *Session) refreshLocked() error {
+	f, e := os.Open(x.path)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	info, e := f.Stat()
+	if e != nil {
+		return e
+	}
+	if x.readInfo == nil || !os.SameFile(x.readInfo, info) || info.Size() < x.readOffset {
+		fresh, e := loadSession(x.path)
+		if e != nil {
+			return e
+		}
+		x.st, x.Messages, x.Meta = fresh.st, fresh.Messages, fresh.Meta
+		x.readOffset, x.readInfo = fresh.readOffset, fresh.readInfo
+		return nil
+	}
+	if info.Size() == x.readOffset {
+		return nil
+	}
+	if _, e := f.Seek(x.readOffset, io.SeekStart); e != nil {
+		return e
+	}
+	r := bufio.NewReader(f)
+	for {
+		b, e := r.ReadBytes('\n')
+		if len(b) > 0 {
+			if b[len(b)-1] != '\n' {
+				if e := os.Truncate(x.path, x.readOffset); e != nil {
+					return e
+				}
+			} else {
+				var l line
+				if json.Unmarshal(b, &l) == nil {
+					x.st.replay(l)
+				}
+				x.readOffset += int64(len(b))
+			}
+		}
+		if e != nil {
+			if e != io.EOF {
+				return e
+			}
+			break
+		}
+	}
+	x.Messages = x.st.view()
+	x.readInfo = info
+	return nil
 }

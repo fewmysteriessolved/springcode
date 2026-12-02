@@ -176,7 +176,18 @@ const UsageFlushWait = 500 * time.Millisecond
 const QuitWait = 3 * time.Second
 
 // newSession starts a fresh session in the same directory.
+func (a *app) restorationBusy() bool {
+	if a.restoring {
+		a.note("busy: restoring files")
+		return true
+	}
+	return false
+}
+
 func (a *app) newSession() tea.Cmd {
+	if a.restorationBusy() {
+		return nil
+	}
 	if a.running {
 		a.note("busy: wait for the turn to finish before starting a new session")
 		return nil

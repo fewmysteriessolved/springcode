@@ -441,6 +441,13 @@ func (t *Tracker) take(ctx context.Context, label string) (string, error) {
 		return "", err
 	}
 	tree := strings.TrimSpace(out)
+	if label == "undo" {
+		// Persist before publishing Saved, including when the tree is unchanged.
+		// Session-aware GC can reclaim these roots once recovery is complete.
+		if _, e := t.git(ctx, "update-ref", "refs/springcode/recovery/"+tree, tree); e != nil {
+			return "", e
+		}
+	}
 	if tree == t.lastTree {
 		return tree, nil // the previous commit already keeps it
 	}

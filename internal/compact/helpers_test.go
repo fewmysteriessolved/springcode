@@ -25,7 +25,9 @@ func call(id, args string) provider.ToolCall {
 }
 
 func checkpoint(s string) provider.Message {
-	return user("<conversation-checkpoint>\n<summary>\n" + s + "\n</summary>\n</conversation-checkpoint>")
+	m := user("<conversation-checkpoint>\n<summary>\n" + s + "\n</summary>\n</conversation-checkpoint>")
+	m.Checkpoint = true
+	return m
 }
 
 // valid reports why ms is not a valid conversation: every call is answered

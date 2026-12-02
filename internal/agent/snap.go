@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/fewmysteriessolved/springcode/internal/provider"
@@ -70,19 +71,22 @@ func (a *Agent) snapBefore(ctx context.Context, reg *tool.Registry, calls []prov
 
 // finish takes the snapshot after the last tool and records the pair when
 // the trees differ.
-func (s *stepSnap) finish() {
+func (s *stepSnap) finish() error {
 	if s == nil {
-		return
+		return nil
 	}
 	after, _, _, err := s.a.takeSnap(context.Background())
 	if err != nil || after == "" || after == s.before {
-		return
+		return nil
 	}
 	sess, step := s.a.snapTarget()
 	if sess == nil || step <= 0 {
-		return
+		return nil
 	}
-	sess.AddSnap(session.Snap{Step: step, Before: s.before, After: after, Seq: s.seq, At: s.at})
+	if err := sess.AddSnap(session.Snap{Step: step, Before: s.before, After: after, Seq: s.seq, At: s.at}); err != nil {
+		return fmt.Errorf("record recovery snapshots: %w", err)
+	}
+	return nil
 }
 
 // snapTarget is the session and step a snapshot pair belongs to.

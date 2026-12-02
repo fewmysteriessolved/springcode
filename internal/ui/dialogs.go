@@ -539,6 +539,9 @@ func (a *app) openPicker() {
 
 // openSessions shows this directory's sessions, or a notice when busy.
 func (a *app) openSessions() {
+	if a.restorationBusy() {
+		return
+	}
 	if a.running {
 		a.note("busy: wait for the turn to finish before resuming a session")
 		return
@@ -687,6 +690,9 @@ func (a *app) windowCmd(ref string, m config.Model, p config.Provider) tea.Cmd {
 
 // resume loads a stored session into the agent and rebuilds the chat.
 func (a *app) resume(id string) {
+	if a.restorationBusy() {
+		return
+	}
 	if a.subsBusy() {
 		return
 	}
@@ -706,7 +712,7 @@ func (a *app) resume(id string) {
 // syncTitle copies the session title for the sidebar.
 func (a *app) syncTitle() {
 	if ag := a.deps.Agent; ag != nil && ag.Session != nil {
-		a.sessionTitle = ag.Session.Meta.Title
+		a.sessionTitle = ag.Session.Metadata().Title
 	}
 }
 
