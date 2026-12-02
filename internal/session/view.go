@@ -30,6 +30,9 @@ type Compaction struct {
 	Request int
 	Auto    bool
 	Step    int
+	// Estimated says Before was an estimate, not the server's count (After
+	// always is one).
+	Estimated bool
 }
 
 // Undone is what an undo took back: the steps from From on, the tree saved
@@ -70,6 +73,7 @@ type compactRec struct {
 	Request int    `json:"request,omitempty"`
 	Auto    bool   `json:"auto,omitempty"`
 	Step    int    `json:"step,omitempty"`
+	Est     bool   `json:"est,omitempty"`
 }
 
 type undoRec struct {
@@ -162,7 +166,7 @@ func (s *state) applyStep(r stepRec) {
 }
 
 func (s *state) applyCompact(r compactRec) {
-	c := Compaction{r.Summary, r.Keep, r.Before, r.After, r.Request, r.Auto, r.Step}
+	c := Compaction{r.Summary, r.Keep, r.Before, r.After, r.Request, r.Auto, r.Step, r.Est}
 	s.lastStep = max(s.lastStep, c.Step)
 	s.ents = append(s.ents, &ent{step: c.Step, comp: &c})
 	s.markers = true
@@ -390,7 +394,7 @@ func (x *Session) Compact(c Compaction) error {
 			c.Step = max(c.Step, e.step)
 		}
 	}
-	r := compactRec{c.Summary, c.Keep, c.Before, c.After, c.Request, c.Auto, c.Step}
+	r := compactRec{c.Summary, c.Keep, c.Before, c.After, c.Request, c.Auto, c.Step, c.Estimated}
 	if err := x.appendLocked(line{Compact: &r}); err != nil {
 		return err
 	}
@@ -557,4 +561,13 @@ func (x *Session) ViewNumbers() []int {
 	defer x.mu.Unlock()
 	_, nums := x.st.numbered()
 	return nums
+}
+
+// ViewWithNumbers is View and ViewNumbers read together under one lock, so
+// the two always agree.
+func (x *Session) ViewWithNumbers() ([]provider.Message, []int) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	msgs, nums := x.st.numbered()
+	return msgs, nums
 }
