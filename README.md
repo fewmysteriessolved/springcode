@@ -68,11 +68,86 @@ auto / manual. `ctrl+c` twice quits.
 | `/skills` | turn skills on or off |
 | `/config` | settings |
 | `/copy` | copy the last answer |
+| `/stats`, `/usage` | usage statistics: tokens per model |
+| `/compact` | summarize the conversation to free context |
+| `/undo`, `/redo` | take back the last message and its file changes, or bring it back |
 | `/expand`, `/collapse` | open or close folded rows |
 | `/help` | all keys and commands |
 | `/exit` | quit |
 
 `ctrl+p` opens all commands as a menu.
+
+## Instructions
+
+springcode sends your instruction files to the model with every request. The
+global one is the first that exists of `~/.config/springcode/AGENTS.md`,
+`~/.config/opencode/AGENTS.md` and `~/.claude/CLAUDE.md` (`--config-source`
+leaves out the first or the second). The project's are the `AGENTS.md` of
+every folder from the working folder up to the project root, nearest first; a
+folder without one gives its `CLAUDE.md` instead. The `instructions` list in
+the config adds paths, globs and URLs:
+
+```jsonc
+"instructions": ["docs/rules.md", "docs/**/*.md", "https://example.com/rules.md"]
+```
+
+Relative entries are looked for from the working folder up to the project
+root; one that leaves the project is skipped with a note. A URL gets 5 seconds
+and no credentials, and a failure is a note. Files are read again at the
+start of every turn, URLs once at startup. Each file is sent as
+`Instructions from: <path>` and its text, and the sidebar counts them as
+`instructions`.
+
+## Long sessions
+
+When the conversation reaches the model's window minus a buffer, springcode
+asks the model for a summary, keeps the newest messages word for word and
+goes on from there; the chat shows one `compacted` row you can expand, and
+the full chat stays in the session file. A session opened again (`-c`)
+continues from the summary. `/compact` does it now; during a turn it waits
+for the turn to end. With a window springcode doesn't know, it compacts only
+when the server says a request is too long.
+
+```jsonc
+"compaction": {
+  "auto": true,        // false: only /compact and too-long requests
+  "buffer": "20%",     // or a token count, e.g. "12000"; default: the larger of 15% and 16k tokens
+  "keep": { "tokens": 15000 }  // the newest messages kept word for word
+}
+```
+
+A buffer is never more than 40% of the window, and what is kept never more
+than a quarter of it, so small local models still work. To have another model
+write the summaries, add an agent named `compaction` with a `model:` (see
+Create an agent); a model LM Studio hasn't loaded isn't used.
+
+A request that fails because of the connection, a 408, a 429, a 5xx or a
+stream that breaks off is sent again, up to 10 times, with waits that grow
+from 2 to 10 seconds (a `Retry-After` is honoured, up to 15 minutes); the chat
+shows `retrying in 4s (2/10): <reason>` and `esc` stops it. Other 4xx answers
+and quota or billing errors are not retried. `--print` doesn't retry once it
+has printed text.
+
+`/stats` (or `ctrl+p`) shows the tokens used, per model,
+for today, 7 days, 30 days, this year or all time (left and right change the
+period). Every request is counted, including sub-agents, summaries and
+retries; the log holds times, models, counts and no prompt text, and an
+estimate is marked `~`.
+
+## Undo
+
+`/undo` takes back your last message: the files the agent changed during it
+go back to how they were, and the message returns to the input. Repeat it to
+go further back. `/redo` brings it all back. Typing a new message makes the
+undo final. A message and the sub-agent work it started are one step. `/undo` stops a running turn first and
+refuses while sub-agents work.
+
+Your own edits are left alone, unless they touch a file the agent changed in
+the same step. Not restored: git-ignored files, files outside the project,
+what commands did anywhere but in the project's files, and nested
+repositories; steps with no snapshot (old sessions) lose only their messages.
+Snapshots are kept for 30 days. If an undo or redo stops half way, new
+messages wait until `/redo` has brought the files back.
 
 ## Auto and manual
 
@@ -140,6 +215,8 @@ when your global file says manual (with a note).
 
 ### Upgrading from v0.1.0
 
+- Instruction files (`AGENTS.md`, `CLAUDE.md`, `instructions`) are now sent to the model.
+- Token usage is recorded from this version on (no prompt text); older sessions have none.
 - Edits, shell commands and MCP tools run without asking by default, and `--print` runs them.
 - Patterned and list rules that were ignored are now enforced.
 - Reading `.env` files asks (`--print` refuses).

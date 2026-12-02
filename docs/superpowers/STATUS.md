@@ -49,3 +49,19 @@ Read this first when resuming in a new session.
     | binary | 25.9 MB | 26.7 MB (+3.0%) |
 
     Startup to first frame needs a terminal, so it was not measured; the two rows above are what was. The whole first request body is byte-identical between the two.
+- Opencode parity project 2 (instructions, usage statistics, retries, compaction, snapshots per step, /undo and /redo): done on branch `feat/opencode-parity`, not merged. Spec: `docs/superpowers/specs/2026-11-30-opencode-parity-1-3-design.md`. `cmd/spring/long_test.go` runs a long session through the binary (window 16384); `internal/ui/undo_e2e_test.go` runs /undo and /redo with a real agent and tracker.
+  - Next: project 3 (input and sessions), then a pause.
+  - Measured against 54fbc1d (project 1's end), same machine, mock server, empty HOME, 20 runs each, base and branch alternating (median, range). The machine was busy (load average about 12), so the absolute times are higher than in the project 1 table; read the difference, not the level. A second pass of the first two rows gave base 92.9 / 108.6 ms and branch 98.3 / 120.1 ms.
+
+    | | 54fbc1d | branch |
+    |---|---|---|
+    | `--version` | 105.0 ms (68.9-631.5) | 100.7 ms (80.1-577.9) |
+    | `--print` start to first request | 115.0 ms (93.0-168.0) | 132.3 ms (94.3-154.5) |
+    | first request body, no instruction files | 5914 B | 5914 B, byte-identical in all 20 runs |
+    | system message / tool definitions (bytes / 4) | 211 / 1229 tokens | 211 / 1229 tokens |
+    | tracker start in a repo of 5,000 files (once per session) | 7071 ms (6685-7504) | 7011 ms (6560-7986) |
+    | modified-files check (`Stats`) after one edit | 85 ms (63-117) | 75 ms (62-99) |
+    | one step's two snapshots (before and after), one edit each | none | 279 ms (244-339) |
+    | binary | 26,771,410 B | 27,469,778 B (+2.6%) |
+
+    54fbc1d took no snapshots per step, so the step row has no base value. Startup to first frame needs a terminal, so it was not measured. The tracker start runs off the UI loop, and messages wait for it, in both versions.
