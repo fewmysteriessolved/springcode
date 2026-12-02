@@ -262,7 +262,7 @@ func (r *Runner) StartWith(ctx context.Context, def, description, prompt, sessio
 	c := &child{id: sess.Meta.ID, def: d, ag: ag, base: context.WithoutCancel(ctx), fromModel: fromModel, step: step, next: prompt}
 	// Its snapshots belong to the parent's session, under the step that
 	// launched it (or last followed it up).
-	ag.Snap = p.Snap
+	ag.Snap, ag.SnapAt = p.Snap, p.SnapAt
 	if p.Session != nil {
 		ag.snapTo = func() (*session.Session, int) {
 			r.mu.Lock()

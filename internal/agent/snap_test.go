@@ -242,3 +242,22 @@ func TestSnapNoStepNoRecord(t *testing.T) {
 		t.Fatalf("without a step nothing is recorded: %+v", a.Session.Snaps())
 	}
 }
+
+// SnapAt's sequence number and time are those of the Before, and they are
+// recorded with the pair.
+func TestSnapRecordsWhenBeforeWasTaken(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	withStub(a, mcpStub{name: "srv_do", src: "srv"})
+	var n int64
+	a.SnapAt = func(ctx context.Context) (string, int64, int64, error) {
+		n++
+		return fmt.Sprintf("tree%d", n), 100 + n, 1000 + n, nil
+	}
+	a.Provider = seqProv(callsReply(provider.ToolCall{ID: "c1", Name: "srv_do", Args: `{}`}))
+	drain(t, run(context.Background(), a, "go"))
+	got := a.Session.Snaps()
+	want := []session.Snap{{Step: 1, Before: "tree1", After: "tree2", Seq: 101, At: 1001}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("snaps %+v, want %+v", got, want)
+	}
+}

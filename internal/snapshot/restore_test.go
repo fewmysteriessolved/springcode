@@ -983,3 +983,118 @@ func TestParseIgnored(t *testing.T) {
 		t.Errorf("%v %v", m, err)
 	}
 }
+
+// Within one step a path can turn from a file into a folder and back. Both
+// directions restore cleanly, with no false "not a folder" or "is a folder".
+func TestRestoreFileFolderSwaps(t *testing.T) {
+	swaps := map[string][]func(x string){
+		"file to folder": {func(x string) { os.Remove(x); write(t, filepath.Join(x, "y"), "in\n") }},
+		"folder to file": {func(x string) { os.RemoveAll(x); write(t, x, "f2\n") }},
+		"folder to file to folder": {
+			func(x string) { os.RemoveAll(x); write(t, x, "f2\n") },
+			func(x string) { os.Remove(x); write(t, filepath.Join(x, "y2"), "in2\n") },
+		},
+		"file to folder to file": {
+			func(x string) { os.Remove(x); write(t, filepath.Join(x, "y"), "in\n") },
+			func(x string) { os.RemoveAll(x); write(t, x, "f3\n") },
+		},
+	}
+	for name, steps := range swaps {
+		for _, folderFirst := range []bool{false, true} {
+			t.Run(fmt.Sprint(name, folderFirst), func(t *testing.T) {
+				proj := t.TempDir()
+				x := filepath.Join(proj, "x")
+				if folderFirst {
+					write(t, filepath.Join(x, "y"), "in0\n")
+				} else {
+					write(t, x, "f0\n")
+				}
+				write(t, filepath.Join(proj, "keep.txt"), "k\n")
+				tr := startIn(t, proj, t.TempDir())
+				t0 := take(t, tr, "b")
+				for _, f := range steps {
+					// An earlier shape may be gone: make x whatever the swap expects.
+					if st, err := os.Lstat(x); err == nil && st.IsDir() != folderFirst && len(steps) == 1 {
+						t.Skip("this swap does not apply to this start")
+					}
+					f(x)
+				}
+				t1 := take(t, tr, "a")
+				paths := changed(t, tr, t0, t1)
+				if len(paths) == 0 {
+					t.Skip("nothing changed")
+				}
+				restoreAll(t, tr, paths, t0)
+				if got := take(t, tr, "c"); got != t0 {
+					t.Fatalf("undo: tree differs (paths %q)", paths)
+				}
+				restoreAll(t, tr, paths, t1)
+				if got := take(t, tr, "d"); got != t1 {
+					t.Fatalf("redo: tree differs (paths %q)", paths)
+				}
+			})
+		}
+	}
+}
+
+// x is a folder before and after (its entry changed in between): the path x
+// itself is in the set but only as a name the tree holds as a folder.
+func TestRestoreNameHeldAsFolder(t *testing.T) {
+	proj := t.TempDir()
+	x := filepath.Join(proj, "x")
+	write(t, filepath.Join(x, "y"), "y0\n")
+	tr := startIn(t, proj, t.TempDir())
+	t0 := take(t, tr, "b")
+	os.RemoveAll(x)
+	write(t, x, "now a file\n")
+	t1 := take(t, tr, "m")
+	os.Remove(x)
+	write(t, filepath.Join(x, "y"), "y2\n")
+	t2 := take(t, tr, "a")
+	m := map[string]string{"x": t0, "x/y": t0}
+	if errs, err := tr.Restore(context.Background(), m); err != nil || len(errs) != 0 {
+		t.Fatalf("undo: %v %v", err, errs)
+	}
+	if got := take(t, tr, "c"); got != t0 {
+		t.Fatal("undo: tree differs")
+	}
+	m = map[string]string{"x": t2, "x/y": t2}
+	if errs, err := tr.Restore(context.Background(), m); err != nil || len(errs) != 0 {
+		t.Fatalf("redo: %v %v", err, errs)
+	}
+	if got := take(t, tr, "d"); got != t2 {
+		t.Fatal("redo: tree differs")
+	}
+	_ = t1
+}
+
+// A path under a file (its folder became a file) is already gone.
+func TestRestoreRemovePathUnderFile(t *testing.T) {
+	proj := t.TempDir()
+	write(t, filepath.Join(proj, "x", "y"), "y0\n")
+	tr := startIn(t, proj, t.TempDir())
+	os.RemoveAll(filepath.Join(proj, "x"))
+	write(t, filepath.Join(proj, "x"), "file\n")
+	// x/y does not exist in t_new; restore it from a tree without it.
+	t1 := take(t, tr, "a")
+	if errs, err := tr.Restore(context.Background(), map[string]string{"x/y": t1}); err != nil || len(errs) != 0 {
+		t.Fatalf("%v %v", err, errs)
+	}
+}
+
+func TestTakeAtSequence(t *testing.T) {
+	proj := t.TempDir()
+	write(t, filepath.Join(proj, "a"), "1\n")
+	tr := startIn(t, proj, t.TempDir())
+	_, s1, a1, err := tr.TakeAt(context.Background(), "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, s2, a2, err := tr.TakeAt(context.Background(), "y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1 <= 0 || s2 != s1+1 || a1 <= 0 || a2 < a1 {
+		t.Fatalf("%d %d %d %d", s1, s2, a1, a2)
+	}
+}

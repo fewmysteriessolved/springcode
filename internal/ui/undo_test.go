@@ -576,7 +576,7 @@ func TestKilledBetween(t *testing.T) {
 	e.a = e.newApp(re, true)
 	n := 0
 	for _, s := range e.notes() {
-		if s == "the last undo may be incomplete: /redo brings the files back" {
+		if s == pendingText {
 			n++
 		}
 	}
@@ -606,7 +606,7 @@ func TestPendingRedoNote(t *testing.T) {
 	}
 	re, _ := e.store.Open(e.sess.Meta.ID)
 	e.a = e.newApp(re, true)
-	if !e.hasNote("the last redo may be incomplete: /undo brings the files back") {
+	if !e.hasNote(pendingText) {
 		t.Fatalf("notes %q", e.notes())
 	}
 }
@@ -632,7 +632,7 @@ func TestRestoreErrorReported(t *testing.T) {
 	e.a.input.SetValue("next")
 	_, cmd := press(e.a, "enter")
 	e.do(cmd)
-	if !e.hasNote("the last undo is incomplete: /redo brings the files back first") {
+	if !e.hasNote(pendingText) {
 		t.Fatalf("notes %q", e.notes())
 	}
 	if _, ok := e.sess.PeekRedo(); !ok {
@@ -771,5 +771,229 @@ func TestUndoHidesSubRowsRedoShowsThem(t *testing.T) {
 	e.redo()
 	if subRow(e.a, "muse") == nil {
 		t.Fatal("redo must show the row again")
+	}
+}
+
+// reopen is the session opened again by a new app, as after a kill.
+func (e *undoEnv) reopen() {
+	e.t.Helper()
+	re, err := e.store.Open(e.sess.Meta.ID)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.sess = re
+	e.a = e.newApp(re, true)
+}
+
+// takeAt is take with the sequence number and time of the Take.
+func (e *undoEnv) takeAt() (string, int64, int64) {
+	e.t.Helper()
+	tree, seq, at, err := e.tr.TakeAt(context.Background(), "test")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return tree, seq, at
+}
+
+// A redo that died after its marker: /redo retries it, the user's version
+// comes back (the Saved tree is not lost to the popped stack).
+func TestRedoCrashRetries(t *testing.T) {
+	e := newUndoEnv(t, true)
+	e.step("make", func() { e.write("a.txt", "v1") })
+	e.step("edit", func() { e.write("a.txt", "v2") })
+	e.write("a.txt", "mine")
+	e.undo()
+	eq(t, "after undo", e.read("a.txt"), "v1")
+	if _, _, err := e.sess.Redo(); err != nil { // killed after the redo marker
+		t.Fatal(err)
+	}
+	e.reopen()
+	if !e.hasNote(pendingText) {
+		t.Fatalf("notes %q", e.notes())
+	}
+	e.redo()
+	eq(t, "retried redo", e.read("a.txt"), "mine")
+	if e.sess.UndoPending() {
+		t.Fatal("the retried redo must finish")
+	}
+	if got := e.texts(); len(got) != 2 {
+		t.Fatalf("steps %q", got)
+	}
+}
+
+// A redo whose restore fails keeps the pending op; work is refused until
+// /redo has brought the files back.
+func TestRedoFailureKeepsPending(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores file modes")
+	}
+	e := newUndoEnv(t, true)
+	e.step("make", func() { e.write("d/a.txt", "v1") })
+	e.step("edit", func() { e.write("d/a.txt", "v2") })
+	e.write("d/a.txt", "mine")
+	e.undo()
+	eq(t, "after undo", e.read("d/a.txt"), "v1")
+	os.Chmod(e.path("d"), 0o555)
+	t.Cleanup(func() { os.Chmod(e.path("d"), 0o755) })
+	e.redo()
+	os.Chmod(e.path("d"), 0o755)
+	if !strings.Contains(e.screen(), "not restored: d/a.txt (") || !e.sess.UndoPending() {
+		t.Fatalf("pending %v\n%s", e.sess.UndoPending(), e.screen())
+	}
+	// Meanwhile: no new message, no /undo, no /compact.
+	e.a.input.SetValue("next")
+	_, c := press(e.a, "enter")
+	e.do(c)
+	e.a.input.Reset()
+	e.undo()
+	e.do(e.a.compactCmd())
+	n := 0
+	for _, s := range e.notes() {
+		if s == pendingText {
+			n++
+		}
+	}
+	if n != 3 {
+		t.Fatalf("want the pending text 3 times, notes %q", e.notes())
+	}
+	if got := e.texts(); len(got) != 2 {
+		t.Fatalf("steps %q", got)
+	}
+	e.redo()
+	eq(t, "retry", e.read("d/a.txt"), "mine")
+	if e.sess.UndoPending() {
+		t.Fatal("finished")
+	}
+	e.undo() // allowed again
+	eq(t, "undo again", e.read("d/a.txt"), "v1")
+}
+
+// Overlapping snapshots of one step: a sub-agent's Before is taken first,
+// the main agent's pair is recorded first; the oldest Before wins.
+func TestUndoOverlapOldestBefore(t *testing.T) {
+	e := newUndoEnv(t, true)
+	e.step("make", func() { e.write("f.txt", "orig") })
+	e.sess.Append(provider.Message{Role: provider.User, Content: "go"})
+	bS, sSeq, sAt := e.takeAt()
+	e.write("f.txt", "sub")
+	bM, mSeq, mAt := e.takeAt()
+	e.write("f.txt", "main")
+	aM, _, _ := e.takeAt()
+	step := e.sess.Step()
+	e.sess.AddSnap(session.Snap{Step: step, Before: bM, After: aM, Seq: mSeq, At: mAt})
+	aS, _, _ := e.takeAt()
+	e.sess.AddSnap(session.Snap{Step: step, Before: bS, After: aS, Seq: sSeq, At: sAt})
+	e.undo()
+	eq(t, "undo", e.read("f.txt"), "orig")
+	e.redo()
+	eq(t, "redo", e.read("f.txt"), "main")
+}
+
+func TestByBeforeOldRecordsKeepFileOrder(t *testing.T) {
+	a := session.Snap{Before: "a", Seq: 5, At: 50}
+	b := session.Snap{Before: "b", Seq: 2, At: 20}
+	got := byBefore([]session.Snap{a, b})
+	if got[0].Before != "b" {
+		t.Fatalf("with times the older Before comes first: %+v", got)
+	}
+	old := session.Snap{Before: "o"}
+	got = byBefore([]session.Snap{a, old, b})
+	if got[0].Before != "a" || got[1].Before != "o" || got[2].Before != "b" {
+		t.Fatalf("one record without a time keeps file order: %+v", got)
+	}
+}
+
+// A sub-agent that starts while /undo waits for the turn to stop: noted, no
+// undo, the pending-op flag is clear.
+func TestUndoSubStartsDuringCancel(t *testing.T) {
+	e := newUndoEnv(t, true)
+	e.step("make", func() { e.write("a.txt", "v1") })
+	started, release := make(chan struct{}), make(chan struct{})
+	e.run = func(ctx context.Context, text string, out chan<- agent.Event) {
+		e.sess.Append(provider.Message{Role: provider.User, Content: text})
+		close(started)
+		<-ctx.Done()
+		<-release
+		out <- agent.TurnDoneEvent{Interrupted: true}
+	}
+	d := newDriver(e.a)
+	e.a.input.SetValue("change it")
+	_, cmd := press(e.a, "enter")
+	d.start(cmd)
+	<-started
+	d.start(e.a.undoCmd())
+	e.a.Update(subEv("s1", "muse", agent.SubStateEvent{ID: "s1", State: agent.StateRunning}))
+	close(release)
+	d.until(t, func() bool { return !e.a.running })
+	if !e.hasNote("sub-agents are still working: wait or press esc first") || e.a.restoring {
+		t.Fatalf("notes %q restoring %v", e.notes(), e.a.restoring)
+	}
+	if len(e.texts()) != 2 {
+		t.Fatalf("nothing may be undone: %q", e.texts())
+	}
+}
+
+func TestAtLaunchClearsUndoInputs(t *testing.T) {
+	e := newUndoEnv(t, true)
+	e.step("one", func() { e.write("a.txt", "1") })
+	e.undo()
+	if len(e.a.undoInputs) != 1 {
+		t.Fatal("setup")
+	}
+	if !e.a.beforeNewWork(true) || len(e.a.undoInputs) != 0 {
+		t.Fatalf("undoInputs %v", e.a.undoInputs)
+	}
+}
+
+func TestHelpStatesUndoLimits(t *testing.T) {
+	h := helpText()
+	for _, w := range []string{"ignored files", "files outside the project", "effects of commands elsewhere", "nested repositories"} {
+		if !strings.Contains(h, w) {
+			t.Fatalf("help lacks %q", w)
+		}
+	}
+}
+
+// A name that turns from a folder into a file and back inside one step:
+// /undo and /redo have no false "not restored", also after a kill.
+func TestUndoFileFolderSwapsInOneStep(t *testing.T) {
+	e := newUndoEnv(t, true)
+	e.step("setup", func() { e.write("x/y", "y0") })
+	e.sess.Append(provider.Message{Role: provider.User, Content: "swap"})
+	b1, s1, a1 := e.takeAt()
+	os.RemoveAll(e.path("x"))
+	e.write("x", "now a file")
+	m := e.take()
+	e.sess.AddSnap(session.Snap{Step: e.sess.Step(), Before: b1, After: m, Seq: s1, At: a1})
+	b2, s2, a2 := e.takeAt()
+	os.Remove(e.path("x"))
+	e.write("x/y", "y2")
+	e.sess.AddSnap(session.Snap{Step: e.sess.Step(), Before: b2, After: e.take(), Seq: s2, At: a2})
+	for i := 0; i < 2; i++ {
+		e.undo()
+		eq(t, "undo", e.read("x/y"), "y0")
+		if strings.Contains(e.screen(), "not restored") {
+			t.Fatalf("screen:\n%s", e.screen())
+		}
+		e.redo()
+		eq(t, "redo", e.read("x/y"), "y2")
+		if strings.Contains(e.screen(), "not restored") {
+			t.Fatalf("screen:\n%s", e.screen())
+		}
+	}
+	// Killed after the marker of an undo: reopen, /redo, then /undo again.
+	e.undo()
+	e.redo()
+	saved := e.take()
+	if err := e.sess.Undo(session.Undone{From: e.sess.Step(), Saved: saved, Files: []string{"sub/x", "sub/x/y"}}); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	e.redo()
+	eq(t, "redo after kill", e.read("x/y"), "y2")
+	e.undo()
+	eq(t, "undo after kill", e.read("x/y"), "y0")
+	if strings.Contains(e.screen(), "not restored") {
+		t.Fatalf("screen:\n%s", e.screen())
 	}
 }

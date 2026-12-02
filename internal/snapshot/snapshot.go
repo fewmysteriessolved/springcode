@@ -55,6 +55,7 @@ type Tracker struct {
 	index    string // this tracker's own index file
 	baseline string
 
+	seq      int64  // Takes made so far (guarded by mu)
 	lastTree string // what the next Take is compared with
 	off      error  // set when snapshots were turned off (guarded by noteMu)
 
@@ -350,23 +351,34 @@ var hashRE = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 // fails or takes longer than five seconds turns snapshots off for this
 // tracker (a note says so), unless ctx ended it.
 func (t *Tracker) Take(ctx context.Context, label string) (string, error) {
+	tree, _, _, err := t.TakeAt(ctx, label)
+	return tree, err
+}
+
+// TakeAt is Take that also says when the tree was taken: a sequence number
+// that grows with every successful Take of this tracker, and the time in
+// Unix nanoseconds read as the Take got hold of the repo. Snapshot pairs
+// record them to tell which of two overlapping pairs began first.
+func (t *Tracker) TakeAt(ctx context.Context, label string) (tree string, seq, at int64, err error) {
 	if err := t.offErr(); err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
 	tctx, cancel := context.WithTimeout(ctx, takeTimeout)
 	defer cancel()
 	if err := t.lockMu(tctx); err != nil {
-		return "", t.failed(ctx, tctx, err)
+		return "", 0, 0, t.failed(ctx, tctx, err)
 	}
 	defer t.mu.Unlock()
 	if err := t.offErr(); err != nil {
-		return "", err
+		return "", 0, 0, err
 	}
-	tree, err := t.take(tctx, label)
+	at = time.Now().UnixNano()
+	tree, err = t.take(tctx, label)
 	if err != nil {
-		return "", t.failed(ctx, tctx, err)
+		return "", 0, 0, t.failed(ctx, tctx, err)
 	}
-	return tree, nil
+	t.seq++
+	return tree, t.seq, at, nil
 }
 
 func (t *Tracker) offErr() error {

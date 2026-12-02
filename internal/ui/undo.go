@@ -24,6 +24,9 @@ func (a *app) compactCmd() tea.Cmd {
 	case a.restoring:
 		a.note("busy: restoring files")
 		return nil
+	case a.opPending():
+		a.note(pendingText)
+		return nil
 	case a.compacting:
 		a.note("already compacting")
 		return nil
@@ -113,7 +116,21 @@ func (a *app) onCompactDone(e compactDoneEvent) (tea.Model, tea.Cmd) {
 const (
 	opUndo = "undo"
 	opRedo = "redo"
+
+	// pendingText is said, on opening a session and whenever work is
+	// refused, while an undo or redo has not finished its files.
+	pendingText = "the last undo or redo may be incomplete: /redo brings the files back"
 )
+
+// opPending reports an undo or redo whose files are not all restored.
+func (a *app) opPending() bool {
+	ag := a.deps.Agent
+	if ag == nil || ag.Session == nil {
+		return false
+	}
+	_, _, ok := ag.Session.PendingOp()
+	return ok
+}
 
 // opDoneMsg is what an undo or redo did, sent back from its command.
 type opDoneMsg struct {
@@ -154,6 +171,9 @@ func (a *app) opCmd(kind string) tea.Cmd {
 	case a.afterIdle != "":
 		a.note("busy: " + a.afterIdle + " waits for the turn to end")
 		return nil
+	case kind == opUndo && a.opPending():
+		a.note(pendingText)
+		return nil
 	}
 	if !a.opPossible(kind) {
 		return nil
@@ -180,6 +200,10 @@ func (a *app) opPossible(kind string) bool {
 		return true
 	}
 	u, ok := sess.PeekRedo()
+	if k, pu, pending := sess.PendingOp(); pending && k == opRedo {
+		// An unfinished redo is retried: its files go back to its Saved.
+		u, ok = pu, true
+	}
 	switch {
 	case !ok:
 		a.note("nothing to redo")
@@ -195,7 +219,18 @@ func (a *app) opPossible(kind string) bool {
 // files. Until it is done sends, /undo, /redo and /compact wait.
 func (a *app) startOp(kind string) tea.Cmd {
 	ag := a.deps.Agent
-	if ag == nil || ag.Session == nil || a.restoring || a.subsWorking() || !a.opPossible(kind) {
+	if ag == nil || ag.Session == nil || a.restoring {
+		return nil
+	}
+	if a.subsWorking() { // one started while the turn was stopping
+		a.note("sub-agents are still working: wait or press esc first")
+		return nil
+	}
+	if kind == opUndo && a.opPending() {
+		a.note(pendingText)
+		return nil
+	}
+	if !a.opPossible(kind) {
 		return nil
 	}
 	sess, tr := ag.Session, a.tracker
@@ -206,6 +241,27 @@ func (a *app) startOp(kind string) tea.Cmd {
 	steps := sess.Steps()
 	last := steps[len(steps)-1]
 	return func() tea.Msg { return runUndo(sess, tr, last) }
+}
+
+// byBefore orders a step's snapshots by when their Before was taken, the
+// oldest first, so that per file the oldest Before wins even when
+// overlapping snapshots (a sub-agent's and the main agent's) were recorded
+// in another order. Records without the time (old files) keep file order,
+// and so do all of them when any lacks it.
+func byBefore(snaps []session.Snap) []session.Snap {
+	out := append([]session.Snap(nil), snaps...)
+	for _, s := range out {
+		if s.Seq <= 0 || s.At <= 0 {
+			return out
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].At != out[j].At {
+			return out[i].At < out[j].At
+		}
+		return out[i].Seq < out[j].Seq
+	})
+	return out
 }
 
 func stepInputText(s session.Step) string {
@@ -237,7 +293,7 @@ func runUndo(sess *session.Session, tr *snapshot.Tracker, last session.Step) opD
 		res.extra = append(res.extra, "messages only: no snapshots for this step")
 	default:
 		gone := false
-		for _, s := range snaps {
+		for _, s := range byBefore(snaps) {
 			if s.Before == "" || s.After == "" {
 				continue
 			}
@@ -279,12 +335,21 @@ func runUndo(sess *session.Session, tr *snapshot.Tracker, last session.Step) opD
 // tree saved before it restored them.
 func runRedo(sess *session.Session, tr *snapshot.Tracker) opDoneMsg {
 	res := opDoneMsg{kind: opRedo}
-	u, ok, err := sess.Redo()
-	switch {
-	case err != nil:
-		return opDoneMsg{kind: opRedo, err: err}
-	case !ok:
-		return opDoneMsg{kind: opRedo, refused: "nothing to redo"}
+	var u session.Undone
+	if k, pu, pending := sess.PendingOp(); pending && k == opRedo {
+		// The last redo did not finish (killed, or a file failed): it is
+		// not redone again, its files are restored once more.
+		u = pu
+	} else {
+		var ok bool
+		var err error
+		u, ok, err = sess.Redo()
+		switch {
+		case err != nil:
+			return opDoneMsg{kind: opRedo, err: err}
+		case !ok:
+			return opDoneMsg{kind: opRedo, refused: "nothing to redo"}
+		}
 	}
 	res.from = u.From
 	want := map[string]string{}
@@ -439,22 +504,16 @@ func (a *app) pendingNote() {
 	if ag == nil || ag.Session == nil {
 		return
 	}
-	kind, _, ok := ag.Session.PendingOp()
-	if !ok {
+	if _, _, ok := ag.Session.PendingOp(); !ok {
 		return
 	}
-	other := opRedo
-	if kind == opRedo {
-		other = opUndo
-	}
-	a.chat.items = append(a.chat.items, &item{kind: itemNote,
-		text: fmt.Sprintf("the last %s may be incomplete: /%s brings the files back", kind, other)})
+	a.chat.items = append(a.chat.items, &item{kind: itemNote, text: pendingText})
 }
 
 // beforeNewWork is what a typed message or an @ launch needs first. It
 // reports false (with a note) when the send must wait; otherwise pending
-// undos are made final, unless one is incomplete: /redo has to bring its
-// files back first.
+// undos are made final, unless an undo or redo is incomplete: /redo has to
+// bring its files back first.
 func (a *app) beforeNewWork(at bool) bool {
 	if a.restoring {
 		a.note("busy: restoring files")
@@ -464,16 +523,15 @@ func (a *app) beforeNewWork(at bool) bool {
 	if ag == nil || ag.Session == nil {
 		return true
 	}
-	if kind, _, ok := ag.Session.PendingOp(); ok && kind == opUndo {
-		a.note("the last undo is incomplete: /redo brings the files back first")
+	if a.opPending() {
+		a.note(pendingText)
 		return false
 	}
-	if at {
-		return true // the launch commits when it starts
-	}
-	if err := ag.Session.Commit(); err != nil {
-		a.note("✗ " + reasonOf(err))
-		return false
+	if !at { // the launch commits when it starts
+		if err := ag.Session.Commit(); err != nil {
+			a.note("✗ " + reasonOf(err))
+			return false
+		}
 	}
 	a.undoInputs = nil
 	return true

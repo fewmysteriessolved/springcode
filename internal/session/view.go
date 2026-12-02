@@ -48,6 +48,11 @@ type Snap struct {
 	Step   int    `json:"step"`
 	Before string `json:"before,omitempty"`
 	After  string `json:"after,omitempty"`
+	// Seq and At say when Before was taken: the tracker's Take counter and
+	// Unix nanoseconds (0: an old record). Overlapping pairs of a step are
+	// told apart by them; the oldest Before of a file wins.
+	Seq int64 `json:"seq,omitempty"`
+	At  int64 `json:"at,omitempty"`
 }
 
 // Item is one thing shown in the chat: a message, or a compaction.

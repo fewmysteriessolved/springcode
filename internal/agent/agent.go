@@ -170,6 +170,9 @@ type Agent struct {
 	// sub-agent call it: before the first and after the last, and the pair
 	// is written to the session when the trees differ.
 	Snap func(ctx context.Context) (string, error)
+	// SnapAt is Snap that also returns when the tree was taken (a sequence
+	// number and Unix nanoseconds); when set it is used instead of Snap.
+	SnapAt func(ctx context.Context) (tree string, seq, at int64, err error)
 
 	// snapTo is where a sub-agent's snapshots go: its parent's session and
 	// the step that launched it. nil means this agent's own session and step.

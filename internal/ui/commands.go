@@ -141,6 +141,9 @@ func helpText() string {
 	b.WriteString("keys: enter send · alt+enter newline · tab mode · esc stop turn · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\nagents: tab cycles build, plan and primary agents · @name <task> runs a sub-agent · esc when idle stops the ones the model started\napproval: shift+tab auto/manual, also while a turn runs\ncommands:")
 	for _, c := range commandList() {
 		b.WriteString("\n  /" + c.Name + "  " + c.Desc)
+		if c.Name == "undo" {
+			b.WriteString("\n    not restored: ignored files, files outside the project, effects of commands elsewhere, nested repositories")
+		}
 	}
 	return b.String()
 }

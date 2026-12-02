@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -160,6 +161,13 @@ func (t *Tracker) Restore(ctx context.Context, files map[string]string) (map[str
 		}
 		mode, ok := has[files[p]][p]
 		if !ok {
+			// A folder the tree has entries under (or whose entries this
+			// call handles) is no conflict: p is a name the tree only
+			// holds as a folder, and its entries are restored on their own.
+			if st, err := os.Lstat(filepath.Join(root, filepath.FromSlash(p))); err == nil && st.IsDir() &&
+				(treeUnder(has[files[p]], p) || pathUnder(todo, p)) {
+				continue
+			}
 			gone, err := removeFile(root, p)
 			if err != nil {
 				errs[p] = err
@@ -186,6 +194,27 @@ func (t *Tracker) Restore(ctx context.Context, files map[string]string) (map[str
 		return errs, fmt.Errorf("restore: %d path(s) failed", len(errs))
 	}
 	return nil, nil
+}
+
+// treeUnder reports whether the tree (path to mode) has an entry below the
+// folder p.
+func treeUnder(tree map[string]string, p string) bool {
+	for q := range tree {
+		if strings.HasPrefix(q, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// pathUnder reports whether one of paths is below the folder p.
+func pathUnder(paths []string, p string) bool {
+	for _, q := range paths {
+		if strings.HasPrefix(q, p+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func uniqueTrees(files map[string]string, paths []string) []string {
@@ -263,13 +292,13 @@ func (t *Tracker) listTree(ctx context.Context, tree string) (map[string]string,
 // removeFile removes the file or link at p and reports whether it was there.
 // A folder is left alone.
 func removeFile(root, p string) (bool, error) {
-	if err := checkParents(root, p, true); err != nil {
+	if err := checkParents(root, p, false); err != nil {
 		return false, err
 	}
 	full := filepath.Join(root, filepath.FromSlash(p))
 	st, err := os.Lstat(full)
 	switch {
-	case os.IsNotExist(err):
+	case os.IsNotExist(err), errors.Is(err, syscall.ENOTDIR): // a file where its folder was: gone
 		return false, nil
 	case err != nil:
 		return false, err

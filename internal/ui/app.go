@@ -403,6 +403,7 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// copy Snap when they start.
 			t := m.tracker
 			a.deps.Agent.Snap = func(ctx context.Context) (string, error) { return t.Take(ctx, "step") }
+			a.deps.Agent.SnapAt = func(ctx context.Context) (string, int64, int64, error) { return t.TakeAt(ctx, "step") }
 		}
 		if m.err != nil {
 			a.filesErr = fmt.Errorf("modified files unavailable: %s", trackerReason(m.err))
