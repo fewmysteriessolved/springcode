@@ -171,6 +171,10 @@ type app struct {
 	autoAfterComp bool // an auto-turn waits for the compaction that follows the turn
 	otherReq      int  // tokens of the visible compactions' own requests, for the sidebar
 
+	restoring  bool        // an undo or redo is writing files: sends wait
+	afterIdle  string      // "undo" or "redo" typed while a turn runs: it follows the turn
+	undoInputs []undoInput // what undos put in the input, newest last
+
 	// sessionTitle is copied from the agent's session on the UI goroutine
 	// (on load and on each agent event), never read from the session while a
 	// turn may be writing it.
@@ -221,6 +225,7 @@ func New(d Deps) tea.Model {
 	for _, n := range d.Notes {
 		a.chat.items = append(a.chat.items, &item{kind: itemNote, text: n})
 	}
+	a.pendingNote()
 	return a
 }
 
@@ -433,6 +438,8 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a.onAgent(m.ev)
 	case subMsg:
 		return a.onSub(m.ev)
+	case opDoneMsg:
+		return a.onOpDone(m)
 	case statsMsg:
 		a.onStatsMsg(m)
 		return a, nil
@@ -547,6 +554,11 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 	case "esc":
+		if a.restoring {
+			// Stopping half way would leave half-restored files.
+			a.note("restoring files: wait")
+			return a, nil
+		}
 		// Esc interrupts the turn: thinking and tool processing stop at once.
 		if a.running && !a.cancelled {
 			return a, a.cancelTurn()
@@ -635,6 +647,10 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 		return a, cmd
 	}
 	at := a.deps.Runner != nil && strings.HasPrefix(text, "@")
+	if a.restoring {
+		a.note("busy: restoring files")
+		return a, nil
+	}
 	if a.running && !at {
 		return a, nil
 	}
@@ -644,6 +660,9 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 			a.queued = true
 			a.note("waiting for snapshot…")
 		}
+		return a, nil
+	}
+	if !a.beforeNewWork(at) {
 		return a, nil
 	}
 	if at {

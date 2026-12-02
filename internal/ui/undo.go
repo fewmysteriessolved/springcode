@@ -3,10 +3,15 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sort"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/session"
+	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 )
 
 // compactDoneEvent ends a manual compaction's events, like TurnDoneEvent
@@ -16,6 +21,9 @@ type compactDoneEvent struct{ err error }
 // compactCmd is /compact. While a turn runs it waits for the turn to end.
 func (a *app) compactCmd() tea.Cmd {
 	switch {
+	case a.restoring:
+		a.note("busy: restoring files")
+		return nil
 	case a.compacting:
 		a.note("already compacting")
 		return nil
@@ -72,7 +80,14 @@ func (a *app) endActivity() []tea.Cmd {
 		a.applySkills()
 	}
 	a.refresh()
-	return []tea.Cmd{a.refreshFiles(), modeCmd}
+	cmds := []tea.Cmd{a.refreshFiles(), modeCmd}
+	if kind := a.afterIdle; kind != "" {
+		// /undo or /redo typed while this ran: the activity has ended (its
+		// closing snapshot is written), so the files can go back now.
+		a.afterIdle = ""
+		cmds = append(cmds, a.startOp(kind))
+	}
+	return cmds
 }
 
 // onCompactDone ends a manual compaction. A model-launched sub-agent that
@@ -91,4 +106,375 @@ func (a *app) onCompactDone(e compactDoneEvent) (tea.Model, tea.Cmd) {
 	}
 	a.layout()
 	return a, tea.Batch(cmds...)
+}
+
+// ---- /undo and /redo ----
+
+const (
+	opUndo = "undo"
+	opRedo = "redo"
+)
+
+// opDoneMsg is what an undo or redo did, sent back from its command.
+type opDoneMsg struct {
+	kind    string
+	refused string // a note: nothing was done
+	err     error  // the session could not be written
+	from    int    // the step undone or redone
+	text    string // undo: the step's text, for the input
+	files   []string
+	failed  []string // "not restored: <path> (<reason>)" lines
+	extra   []string
+}
+
+// undoInput remembers what an undo put in the input, so redo can take it
+// out again, but only while it is still exactly that.
+type undoInput struct {
+	from          int
+	before, after string
+}
+
+func (a *app) undoCmd() tea.Cmd { return a.opCmd(opUndo) }
+func (a *app) redoCmd() tea.Cmd { return a.opCmd(opRedo) }
+
+// opCmd is /undo or /redo. While a turn or a compaction runs it stops that
+// first and goes on when it has ended.
+func (a *app) opCmd(kind string) tea.Cmd {
+	ag := a.deps.Agent
+	switch {
+	case a.restoring:
+		a.note("busy: restoring files")
+		return nil
+	case ag == nil || ag.Session == nil:
+		a.note("nothing to " + kind)
+		return nil
+	case a.subsWorking():
+		a.note("sub-agents are still working: wait or press esc first")
+		return nil
+	case a.afterIdle != "":
+		a.note("busy: " + a.afterIdle + " waits for the turn to end")
+		return nil
+	}
+	if !a.opPossible(kind) {
+		return nil
+	}
+	if a.running {
+		a.afterIdle = kind
+		a.compactLater, a.autoAfterComp = false, false
+		if a.cancelled {
+			return nil
+		}
+		return a.cancelTurn()
+	}
+	return a.startOp(kind)
+}
+
+// opPossible notes why there is nothing to undo or redo.
+func (a *app) opPossible(kind string) bool {
+	sess := a.deps.Agent.Session
+	if kind == opUndo {
+		if len(sess.Steps()) == 0 {
+			a.note("nothing to undo")
+			return false
+		}
+		return true
+	}
+	u, ok := sess.PeekRedo()
+	switch {
+	case !ok:
+		a.note("nothing to redo")
+		return false
+	case a.tracker == nil && len(u.Files) > 0:
+		a.note("snapshots are off: can't bring the files back")
+		return false
+	}
+	return true
+}
+
+// startOp runs the undo or redo off the loop: the snapshots, the marker, the
+// files. Until it is done sends, /undo, /redo and /compact wait.
+func (a *app) startOp(kind string) tea.Cmd {
+	ag := a.deps.Agent
+	if ag == nil || ag.Session == nil || a.restoring || a.subsWorking() || !a.opPossible(kind) {
+		return nil
+	}
+	sess, tr := ag.Session, a.tracker
+	a.restoring = true
+	if kind == opRedo {
+		return func() tea.Msg { return runRedo(sess, tr) }
+	}
+	steps := sess.Steps()
+	last := steps[len(steps)-1]
+	return func() tea.Msg { return runUndo(sess, tr, last) }
+}
+
+func stepInputText(s session.Step) string {
+	if s.Agent != "" {
+		return s.Agent + " " + s.Text
+	}
+	return s.Text
+}
+
+// reasonOf is an error as one line.
+func reasonOf(err error) string { return oneLine(err.Error()) }
+
+// runUndo takes the step back: the files of every snapshot of the step go to
+// the earliest Before that has them, after the current tree is saved. It runs
+// off the UI loop and touches no UI state.
+func runUndo(sess *session.Session, tr *snapshot.Tracker, last session.Step) opDoneMsg {
+	res := opDoneMsg{kind: opUndo, from: last.N, text: stepInputText(last)}
+	var snaps []session.Snap
+	for _, s := range sess.Snaps() {
+		if s.Step == last.N {
+			snaps = append(snaps, s)
+		}
+	}
+	want := map[string]string{} // root-relative path -> tree to restore it from
+	switch {
+	case tr == nil:
+		res.extra = append(res.extra, "snapshots are off: messages only")
+	case len(snaps) == 0:
+		res.extra = append(res.extra, "messages only: no snapshots for this step")
+	default:
+		gone := false
+		for _, s := range snaps {
+			if s.Before == "" || s.After == "" {
+				continue
+			}
+			files, err := tr.Changed(s.Before, s.After)
+			if err != nil {
+				gone = true
+				continue
+			}
+			for _, p := range files {
+				if _, ok := want[p]; !ok {
+					want[p] = s.Before
+				}
+			}
+		}
+		if gone {
+			res.extra = append(res.extra, "files not restored: snapshot no longer available")
+		}
+	}
+	u := session.Undone{From: last.N}
+	if len(want) > 0 {
+		saved, err := tr.Take(context.Background(), "undo")
+		if err != nil {
+			return opDoneMsg{kind: opUndo, refused: "can't save the current files: " + reasonOf(err) + "; nothing was undone"}
+		}
+		u.Saved = saved
+		for p := range want {
+			u.Files = append(u.Files, p)
+		}
+		sort.Strings(u.Files)
+	}
+	if err := sess.Undo(u); err != nil {
+		return opDoneMsg{kind: opUndo, err: err}
+	}
+	restoreAndFinish(sess, tr, want, &res)
+	return res
+}
+
+// runRedo brings back the latest undo: the files it touched go back to the
+// tree saved before it restored them.
+func runRedo(sess *session.Session, tr *snapshot.Tracker) opDoneMsg {
+	res := opDoneMsg{kind: opRedo}
+	u, ok, err := sess.Redo()
+	switch {
+	case err != nil:
+		return opDoneMsg{kind: opRedo, err: err}
+	case !ok:
+		return opDoneMsg{kind: opRedo, refused: "nothing to redo"}
+	}
+	res.from = u.From
+	want := map[string]string{}
+	if u.Saved != "" {
+		for _, p := range u.Files {
+			want[p] = u.Saved
+		}
+	}
+	restoreAndFinish(sess, tr, want, &res)
+	return res
+}
+
+// restoreAndFinish restores want and writes the finish line when every file
+// went back. A failure leaves the marker, so /redo (or /undo) can finish it.
+func restoreAndFinish(sess *session.Session, tr *snapshot.Tracker, want map[string]string, res *opDoneMsg) {
+	display := func(p string) string {
+		if tr != nil {
+			return tr.DisplayPath(p)
+		}
+		return p
+	}
+	failed := map[string]error{}
+	if len(want) > 0 && tr != nil {
+		errs, err := tr.Restore(context.Background(), want)
+		for p, e := range errs {
+			failed[p] = e
+		}
+		if err != nil && len(errs) == 0 {
+			for p := range want {
+				failed[p] = err
+			}
+		}
+	}
+	var paths []string
+	for p := range want {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		if e, bad := failed[p]; bad {
+			res.failed = append(res.failed, fmt.Sprintf("not restored: %s (%s)", display(p), reasonOf(e)))
+		} else {
+			res.files = append(res.files, display(p))
+		}
+	}
+	if len(failed) == 0 {
+		if err := sess.FinishUndo(); err != nil {
+			res.extra = append(res.extra, "✗ "+reasonOf(err))
+		}
+	}
+}
+
+// onOpDone shows an undo or redo that ended: the chat is rebuilt from the
+// session, the step's text goes into the input (or leaves it).
+func (a *app) onOpDone(m opDoneMsg) (tea.Model, tea.Cmd) {
+	a.restoring = false
+	var cmds []tea.Cmd
+	switch {
+	case m.refused != "":
+		a.note(m.refused)
+	case m.err != nil:
+		a.note("✗ " + reasonOf(m.err))
+	default:
+		a.rebuildChat()
+		a.chat.items = append(a.chat.items, undoRow(m))
+		a.moveInput(m)
+		a.layout()
+		cmds = append(cmds, a.refreshFiles())
+	}
+	if a.autoPending && !a.stopped && !a.running {
+		a.autoPending = false
+		cmds = append(cmds, a.startTurn(""))
+	}
+	return a, tea.Batch(cmds...)
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+// undoRow is the row for a finished undo or redo.
+func undoRow(m opDoneMsg) *item {
+	verb := "undone"
+	if m.kind == opRedo {
+		verb = "redone"
+	}
+	it := &item{kind: itemUndo, files: m.files}
+	switch {
+	case len(m.files) > 0:
+		it.text = verb + ": " + plural(len(m.files), "file", "files") + " restored"
+	case len(m.failed) > 0:
+		it.text = verb + ": no files restored"
+	default:
+		it.text = verb + ": messages only (no file changes)"
+	}
+	it.lines = append(append([]string(nil), m.extra...), m.failed...)
+	return it
+}
+
+// moveInput puts an undone step's text in the input, below a draft that is
+// already there; a redo takes it out again when the input is still exactly
+// what the undo made.
+func (a *app) moveInput(m opDoneMsg) {
+	if m.kind == opUndo {
+		before := a.input.Value()
+		after := m.text
+		if strings.TrimSpace(before) != "" {
+			after = before + "\n\n" + m.text
+		}
+		a.input.SetValue(after)
+		a.undoInputs = append(a.undoInputs, undoInput{from: m.from, before: before, after: a.input.Value()})
+		a.slashOff, a.slashSel, a.atOff, a.atSel = "", 0, "", 0
+		return
+	}
+	for i := len(a.undoInputs) - 1; i >= 0; i-- {
+		if u := a.undoInputs[i]; u.from == m.from {
+			a.undoInputs = a.undoInputs[:i]
+			if a.input.Value() == u.after {
+				a.input.SetValue(u.before)
+			}
+			return
+		}
+	}
+}
+
+// rebuildChat redraws the transcript from the session, with the sub-agent
+// rows of the steps that are not undone.
+func (a *app) rebuildChat() {
+	a.showSession()
+	ag := a.deps.Agent
+	for _, s := range a.subOrder {
+		if s.step > 0 && !ag.Session.StepVisible(s.step) {
+			continue
+		}
+		it := a.subs[s.id]
+		if it == nil {
+			continue
+		}
+		if s.callID == "" || !a.chat.placeAgent(s.callID, it) {
+			a.chat.items = append(a.chat.items, it)
+		}
+	}
+}
+
+// pendingNote says once, on opening a session, that its last undo or redo
+// did not finish. Nothing is done about it.
+func (a *app) pendingNote() {
+	ag := a.deps.Agent
+	if ag == nil || ag.Session == nil {
+		return
+	}
+	kind, _, ok := ag.Session.PendingOp()
+	if !ok {
+		return
+	}
+	other := opRedo
+	if kind == opRedo {
+		other = opUndo
+	}
+	a.chat.items = append(a.chat.items, &item{kind: itemNote,
+		text: fmt.Sprintf("the last %s may be incomplete: /%s brings the files back", kind, other)})
+}
+
+// beforeNewWork is what a typed message or an @ launch needs first. It
+// reports false (with a note) when the send must wait; otherwise pending
+// undos are made final, unless one is incomplete: /redo has to bring its
+// files back first.
+func (a *app) beforeNewWork(at bool) bool {
+	if a.restoring {
+		a.note("busy: restoring files")
+		return false
+	}
+	ag := a.deps.Agent
+	if ag == nil || ag.Session == nil {
+		return true
+	}
+	if kind, _, ok := ag.Session.PendingOp(); ok && kind == opUndo {
+		a.note("the last undo is incomplete: /redo brings the files back first")
+		return false
+	}
+	if at {
+		return true // the launch commits when it starts
+	}
+	if err := ag.Session.Commit(); err != nil {
+		a.note("✗ " + reasonOf(err))
+		return false
+	}
+	a.undoInputs = nil
+	return true
 }

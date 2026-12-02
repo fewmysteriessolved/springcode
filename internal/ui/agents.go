@@ -80,7 +80,9 @@ type subAgent struct {
 	model          string // provider/model ref, for the sidebar
 	state          string
 	err            error
-	fromModel      bool // launched by the main model (not with @)
+	fromModel      bool   // launched by the main model (not with @)
+	step           int    // the undo step of the session it belongs to; 0 none
+	callID         string // the parent's subagent tool call that launched it
 	calls, tokens  int
 	compacting     bool // writing a summary of its conversation
 	started, ended time.Time
@@ -213,6 +215,9 @@ func (a *app) sub(id, name string) *subAgent {
 	}
 	s := &subAgent{id: id, name: name, model: model, state: agent.StateQueued, fromModel: true}
 	s.chat.now = a.chat.now
+	if ag := a.deps.Agent; ag != nil && ag.Session != nil {
+		s.step = ag.Session.Step()
+	}
 	it := &item{kind: itemAgent, sub: s}
 	if a.subs == nil {
 		a.subs = map[string]*item{}
@@ -257,7 +262,7 @@ func (a *app) onSub(e agent.SubEvent) (tea.Model, tea.Cmd) {
 		case !ev.FromModel, a.stopped:
 			// @ launches never start a turn, and after the user stopped
 			// work the result waits for the next message.
-		case a.running, a.queued, !a.trackerReady:
+		case a.running, a.queued, !a.trackerReady, a.restoring:
 			a.autoPending = true // the turn's end (or the snapshot) starts it
 		default:
 			cmds = append(cmds, a.startTurn(""))
@@ -326,6 +331,7 @@ func (a *app) mergeSubagentCall(e agent.ToolEndEvent) {
 	}
 	s := a.sub(id, name)
 	s.fromModel = true
+	s.callID = e.ID
 	if args.Description != "" {
 		s.desc = args.Description
 	}

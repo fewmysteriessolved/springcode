@@ -30,6 +30,7 @@ const (
 	itemGroup   // consecutive read-only tool calls, collapsible
 	itemAgent   // a sub-agent: one row, collapsible to its transcript
 	itemCompact // a summary of the conversation: running, then collapsible to the summary
+	itemUndo    // an undo or redo: the label, collapsible to the files, then extra lines
 )
 
 // thinkMaxLines caps an expanded reasoning text.
@@ -62,7 +63,9 @@ type item struct {
 	reasoning string  // think row: the request's reasoning text (UI only)
 	children  []*item // group: tool calls and think rows, in order
 	sub       *subAgent
-	summary   string // compact row: the summary, shown as markdown when open
+	summary   string   // compact row: the summary, shown as markdown when open
+	files     []string // undo row: the restored paths, shown when open
+	lines     []string // undo row: lines that always show under it
 
 	// markdown render cache for assistant items
 	cacheWidth int
@@ -431,6 +434,8 @@ func (c *chat) collapsible(it *item) bool {
 		return true
 	case itemCompact:
 		return !it.running && it.summary != ""
+	case itemUndo:
+		return len(it.files) > 0
 	}
 	return false
 }
@@ -564,6 +569,8 @@ func (c *chat) render(it *item, width int) string {
 		return c.renderAgent(it, width)
 	case itemCompact:
 		return c.renderCompact(it, width)
+	case itemUndo:
+		return c.renderUndo(it, width)
 	}
 	return c.renderTool(it, width, "  ")
 }
@@ -590,6 +597,23 @@ func (c *chat) renderCompact(it *item, width int) string {
 	out := []string{row, "    " + styleDim.Render("summary")}
 	for _, l := range splitLines(it.cacheOut) {
 		out = append(out, "    "+l)
+	}
+	return joinLines(out)
+}
+
+// renderUndo is the undo row: "▸ undone: 3 files restored"; open, the files
+// follow. The extra lines (what was not restored, why only messages) always
+// show.
+func (c *chat) renderUndo(it *item, width int) string {
+	w := max(width-6, 10)
+	out := []string{"  " + styleDim.Render(truncate(marker(len(it.files) > 0, it.open)+it.text, max(width-4, 10)))}
+	if it.open {
+		for _, f := range it.files {
+			out = append(out, "    "+styleDim.Render(truncate(f, w)))
+		}
+	}
+	for _, l := range it.lines {
+		out = append(out, "    "+styleDim.Render(truncate(l, w)))
 	}
 	return joinLines(out)
 }

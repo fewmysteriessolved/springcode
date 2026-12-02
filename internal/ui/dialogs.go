@@ -698,6 +698,8 @@ func (a *app) resume(id string) {
 	a.leaveSession()
 	a.deps.Agent.Session = sess
 	a.showSession()
+	a.pendingNote()
+	a.undoInputs = nil
 	a.refresh()
 }
 

@@ -96,6 +96,7 @@ func TestAtLaunchMakesUndoFinal(t *testing.T) {
 	if err := s.Undo(session.Undone{From: 1}); err != nil {
 		t.Fatal(err)
 	}
+	s.FinishUndo() // a finished undo; an incomplete one blocks new work
 	typeText(a, "@muse fix the typo")
 	_, cmd := press(a, "enter")
 	env.drive(t, func() bool { r := subRow(a, "muse"); return r != nil && r.state == agent.StateDone }, cmd, a.waitSub())

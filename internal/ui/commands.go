@@ -49,6 +49,8 @@ func commandList() []command {
 			Run: func(a *app) tea.Cmd { a.openConfig(); return nil }},
 		{Name: "new", Desc: "start a new session", Run: (*app).newSession},
 		{Name: "compact", Desc: "summarize the conversation to free context", Run: (*app).compactCmd},
+		{Name: "undo", Desc: "take back the last message and its file changes", Run: (*app).undoCmd},
+		{Name: "redo", Desc: "bring it back", Run: (*app).redoCmd},
 		{Name: "plan", Desc: "plan mode: no file changes",
 			Run: func(a *app) tea.Cmd { return a.setMode(modePlan) }},
 		{Name: "build", Desc: "build mode: full tools",
@@ -187,6 +189,7 @@ func (a *app) newSession() tea.Cmd {
 	}
 	a.leaveSession()
 	ag.Session = sess
+	a.undoInputs = nil
 	a.showSession()
 	a.refresh()
 	return nil
