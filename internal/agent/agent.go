@@ -164,6 +164,17 @@ type Agent struct {
 	// Now is the clock of the retry policy; nil means time.Now.
 	Now func() time.Time
 
+	// Snap saves the project's files as a tree and returns its hash (the
+	// tracker's Take); nil means no snapshots. Around the tool calls of a
+	// model response that may change files, the main agent and every
+	// sub-agent call it: before the first and after the last, and the pair
+	// is written to the session when the trees differ.
+	Snap func(ctx context.Context) (string, error)
+
+	// snapTo is where a sub-agent's snapshots go: its parent's session and
+	// the step that launched it. nil means this agent's own session and step.
+	snapTo func() (*session.Session, int)
+
 	// inbox returns follow-up messages queued for a sub-agent while it
 	// runs; they join the history like Runner's results.
 	inbox func() []provider.Message
@@ -642,6 +653,7 @@ func (a *Agent) saveInterrupted(partial string) error {
 // results are saved together afterwards, keeping only calls that got a
 // result, so the stored history is always valid for the next request.
 func (a *Agent) runTools(ctx context.Context, out chan<- Event, reg *tool.Registry, text string, calls []provider.ToolCall) (bool, error) {
+	snap := a.snapBefore(ctx, reg, calls)
 	var ran []provider.ToolCall
 	var results []provider.Message
 	stopped := false
@@ -658,6 +670,7 @@ func (a *Agent) runTools(ctx context.Context, out chan<- Event, reg *tool.Regist
 		ran = append(ran, c)
 		results = append(results, provider.Message{Role: provider.ToolRole, ToolCallID: c.ID, Content: content})
 	}
+	snap.finish() // also after a cancel: the files may have changed
 	if stopped {
 		text = strings.TrimSpace(text + " " + interrupted)
 	}

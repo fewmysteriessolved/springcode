@@ -260,6 +260,16 @@ func (r *Runner) StartWith(ctx context.Context, def, description, prompt, sessio
 		ag.Extra = func() []tool.Tool { return filterTools(extra(), allowed) }
 	}
 	c := &child{id: sess.Meta.ID, def: d, ag: ag, base: context.WithoutCancel(ctx), fromModel: fromModel, step: step, next: prompt}
+	// Its snapshots belong to the parent's session, under the step that
+	// launched it (or last followed it up).
+	ag.Snap = p.Snap
+	if p.Session != nil {
+		ag.snapTo = func() (*session.Session, int) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			return p.Session, c.step
+		}
+	}
 	ag.inbox = func() []provider.Message { return r.takeInbox(c) }
 
 	r.mu.Lock()

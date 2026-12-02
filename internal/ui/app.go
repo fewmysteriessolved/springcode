@@ -393,6 +393,12 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	case trackerMsg:
 		a.tracker, a.trackerReady = m.tracker, true
+		if m.tracker != nil && a.deps.Agent != nil {
+			// No turn runs yet: messages wait for the tracker. Sub-agents
+			// copy Snap when they start.
+			t := m.tracker
+			a.deps.Agent.Snap = func(ctx context.Context) (string, error) { return t.Take(ctx, "step") }
+		}
 		if m.err != nil {
 			a.filesErr = fmt.Errorf("modified files unavailable: %s", trackerReason(m.err))
 		}
