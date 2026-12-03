@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fewmysteriessolved/springcode/internal/compact"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/prompts"
 )
@@ -114,6 +115,7 @@ type state struct {
 	ents     []*ent
 	steps    []*stepEnt
 	snaps    []Snap
+	todos    []todoRec // every list written, in file order
 	lastN    int
 	lastStep int // the highest step number any line mentions
 	seenStep bool
@@ -143,7 +145,7 @@ func (s *state) cur() int {
 const legacyAgentReport = "You have used all your steps. Stop calling tools and write your final report now: what you did, what you found, what is left."
 
 func isReportOrRequest(m provider.Message) bool {
-	return strings.HasPrefix(m.Content, "<background-result") || m.Content == legacyAgentReport || m.Content == prompts.AgentReport()
+	return strings.HasPrefix(m.Content, "<background-result") || strings.HasPrefix(m.Content, "<"+compact.TagStall+">") || m.Content == legacyAgentReport || m.Content == prompts.AgentReport()
 }
 
 func (s *state) applyMsg(m provider.Message, n, step int) {
@@ -226,6 +228,8 @@ func (s *state) replay(l line) {
 	case l.Commit != nil:
 		s.stack = nil
 		s.pendKind = ""
+	case l.Todo != nil:
+		s.todos = append(s.todos, *l.Todo)
 	case l.Snap != nil:
 		s.snaps = append(s.snaps, *l.Snap)
 		s.lastStep = max(s.lastStep, l.Snap.Step)
@@ -257,7 +261,7 @@ func (s *state) numbered() ([]provider.Message, []int) {
 	if comp != nil {
 		keep = comp.Keep
 		out = append(out, provider.Message{Role: provider.User, Checkpoint: true,
-			Content: "<conversation-checkpoint>\n<summary>\n" + comp.Summary + "\n</summary>\n</conversation-checkpoint>"})
+			Content: compact.Checkpoint(comp.Summary)})
 		nums = append(nums, 0)
 	}
 	for _, e := range s.ents {

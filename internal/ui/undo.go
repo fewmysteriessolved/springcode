@@ -169,6 +169,9 @@ func (a *app) opCmd(kind string) tea.Cmd {
 	case a.subsWorking():
 		a.note("sub-agents are still working: wait or press esc first")
 		return nil
+	case a.jobsRunning():
+		a.note("background shell jobs are still running: stop them with /shells first")
+		return nil
 	case a.afterIdle != "":
 		a.note("busy: " + a.afterIdle + " waits for the turn to end")
 		return nil

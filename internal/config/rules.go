@@ -56,6 +56,12 @@ func loadRules(docs []*doc) (permission.Set, error) {
 		if r.switches {
 			set.Locked = r.takeSwitches(set.Switches, set.Global)
 		}
+		for k, on := range r.fileTools {
+			if set.ToolSwitches == nil {
+				set.ToolSwitches = map[string]bool{}
+			}
+			set.ToolSwitches[k] = on
+		}
 		if d.global {
 			set.Global = append(set.Global, r.rules...)
 		} else {
@@ -79,6 +85,7 @@ type ruleReader struct {
 	lineOffset int
 	literal    bool
 	toolMap    map[string]bool
+	fileTools  map[string]bool // tools: apply_patch, edit, write as written
 	soft       func(key, msg string)
 	// What takeSwitches needs of the rules read under permission: which are
 	// an action's string or the first entry of its map, where the members
@@ -164,10 +171,25 @@ func (r *ruleReader) tools(v *hujson.Value) error {
 		}
 		if r.toolMap != nil {
 			r.toolMap[name] = effect == permission.Allow
+		} else if name == "apply_patch" {
+			// A switch of its own: as a rule it would be edit's, and false
+			// would deny edit for the models that are then given it. (The
+			// older spelling patch stays what it was: edit's rule.)
+			r.noteFileTool("apply_patch", effect == permission.Allow)
+			continue
+		} else if name == "edit" || name == "write" {
+			r.noteFileTool(name, effect == permission.Allow)
 		}
 		r.add(permission.NormalizeAction(name), "*", effect)
 	}
 	return nil
+}
+
+func (r *ruleReader) noteFileTool(name string, on bool) {
+	if r.fileTools == nil {
+		r.fileTools = map[string]bool{}
+	}
+	r.fileTools[name] = on
 }
 
 func (r *ruleReader) permission(v *hujson.Value) error {

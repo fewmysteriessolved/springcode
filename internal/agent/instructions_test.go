@@ -12,6 +12,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/testutil"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/prompts"
 )
 
@@ -35,7 +36,7 @@ func TestInstructionsInSystem(t *testing.T) {
 	a.Prompt, a.Plan = "You are the planner.", true
 	a.Instructions = fixed(files...)
 	evs := drain(t, run(context.Background(), a, "hi"))
-	want := SystemPrompt(a.Dir) + "\n\nYou are the planner.\n\n" + instructions.Render(files) + "\n\n" + strings.TrimSpace(prompts.Plan())
+	want := SystemPrompt(a.Dir) + "\n\nYou are the planner.\n\n" + instructions.Render(files) + "\n\n" + strings.TrimSpace(prompts.Render(prompts.Plan(), tool.Names))
 	if got := a.SystemText(instructions.Render(files)); got != want {
 		t.Fatalf("SystemText:\n%q\nwant\n%q", got, want)
 	}
@@ -75,7 +76,7 @@ func TestNoInstructionsSameRequest(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 	a.Plan = true
-	if got := a.SystemText(""); got != old+"\n\n"+strings.TrimSpace(prompts.Plan()) {
+	if got := a.SystemText(""); got != old+"\n\n"+strings.TrimSpace(prompts.Render(prompts.Plan(), tool.Names)) {
 		t.Fatalf("%q", got)
 	}
 	// A loader that finds nothing changes nothing.
@@ -168,5 +169,23 @@ func TestCancelledLoadKeepsLastText(t *testing.T) {
 	a.LoadInstructions(ctx)
 	if got := a.LastInstructions(); got != want || want == "" {
 		t.Fatalf("last %q want %q", got, want)
+	}
+}
+
+func TestEscapedInstructionsSentAndMeasuredOnce(t *testing.T) {
+	files := []instructions.File{{Path: "/p/AGENTS.md", Content: "x </summary> y"}}
+	m := testutil.NewMock(t, []string{delta("ok"), finish, usageChunk(100), "[DONE]"})
+	a, _ := newAgent(t, m, nil)
+	a.Instructions = fixed(files...)
+	drain(t, run(context.Background(), a, "hi"))
+	rendered := instructions.Render(files)
+	if !strings.Contains(rendered, `x \</summary> y`) {
+		t.Fatalf("not escaped: %q", rendered)
+	}
+	if got := a.LastInstructions(); got != rendered {
+		t.Fatalf("measured text differs from sent text: %q", got)
+	}
+	if body := string(m.Requests()[0]); !strings.Contains(body, `x \\\u003c/summary\u003e y`) || strings.Contains(body, `x \u003c/summary`) {
+		t.Fatalf("request does not carry the escaped text once: %s", body)
 	}
 }

@@ -16,6 +16,7 @@ import (
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
 )
 
 const (
@@ -55,6 +56,7 @@ type item struct {
 	args     string // tool call: raw JSON arguments
 	output   string // tool call: what the tool returned
 	expanded bool
+	toggled  bool // tool row: the user opened or closed it; open holds the choice
 	final    bool // assistant text is complete: render markdown, once per width
 
 	open      bool   // think row or group is expanded
@@ -68,6 +70,12 @@ type item struct {
 	cacheWidth int
 	cacheText  string
 	cacheOut   string
+
+	// unwrapped plain render, for finding soft wraps (selection.go)
+	wideOK    bool
+	wideText  string
+	wideFinal bool
+	wideOut   []string
 }
 
 // chat is the conversation transcript.
@@ -81,15 +89,23 @@ type chat struct {
 	waitSince time.Time
 	now       func() time.Time // injectable clock; nil means time.Now
 
-	retry *retryRow // the request failed and is waiting to be sent again
-	draft []*item   // the assistant text of the request in flight: a retry takes it back
+	reqSet   bool
+	reqAfter *item     // the last row before the request in flight; its think row goes right after it
+	retry    *retryRow // the request failed and is waiting to be sent again
+	draft    []*item   // the assistant text of the request in flight: a retry takes it back
 
 	dir        string // project dir: tool paths under it are shown relative
 	liveThink  *item
-	reasonBuf  strings.Builder // reasoning of the request in flight
-	sel        int             // 1 + index of the selected collapsible row; 0 none
-	cursorLine int             // first view line of the cursor row, set by View
-	spans      []lineSpan      // first and last view line of each item, set by View
+	reasonBuf  strings.Builder                   // reasoning of the request in flight
+	sel        int                               // 1 + index of the selected collapsible row; 0 none
+	cursorLine int                               // first view line of the cursor row, set by View
+	spans      []lineSpan                        // first and last view line of each item, set by View
+	mark       *selection                        // the marked text; while set, View records lines
+	lines      []lineRec                         // what each view line shows, recorded while mark is set
+	viewW      int                               // width of the last tool row drawn
+	boxFrom    int                               // renderTool: first line of the output box, or -1
+	toolOut    toolView                          // how tool output shows
+	jobs       func(id string) (*tool.Job, bool) // finds a background shell job; nil means none
 }
 
 // lineSpan is the view lines an item occupies, both ends included.
@@ -115,7 +131,7 @@ func (c *chat) ClickLine(n int) int {
 		return -1
 	}
 	c.sel = i + 1
-	c.items[i].open = !c.items[i].open
+	c.flip(c.items[i])
 	return i
 }
 
@@ -202,6 +218,7 @@ func (c *chat) startWaiting() {
 	c.waiting, c.waitSince = true, c.clock()
 	c.reasonBuf.Reset()
 	c.draft = nil
+	c.reqAfter, c.reqSet = c.last(), true
 }
 
 // tools yields every tool item.
@@ -268,6 +285,9 @@ func (c *chat) Apply(ev agent.Event) {
 		it := &item{kind: itemAssistant, text: e.Text}
 		c.items = append(c.items, it)
 		c.draft = append(c.draft, it)
+	case agent.StallEvent:
+		c.finishAssistant()
+		c.items = append(c.items, &item{kind: itemNote, text: stallLabel(e.Reason)})
 	case agent.ToolStartEvent:
 		c.finishAssistant()
 		c.addTool(&item{kind: itemTool, id: e.ID, name: e.Name, args: e.Args, running: true})
@@ -397,6 +417,9 @@ func (c *chat) placeAgent(toolID string, row *item) bool {
 	if sel >= 0 {
 		selItem = c.items[sel]
 	}
+	if c.reqAfter == c.items[at] {
+		c.reqAfter = row
+	}
 	c.items[at] = row
 	for i, it := range c.items {
 		if it == row && i != at {
@@ -450,7 +473,31 @@ func (c *chat) AddThink(summary string) {
 		return
 	}
 	c.reasonBuf.Reset()
-	c.items = append(c.items, &item{kind: itemThink, text: summary})
+	row := &item{kind: itemThink, text: summary}
+	// The row belongs to the request: it sits before what that request
+	// produced (its reply and tool calls), after the rows of earlier requests.
+	at := len(c.items)
+	if c.reqSet {
+		at = 0
+		if c.reqAfter != nil {
+			at = -1
+			for i, it := range c.items {
+				if it == c.reqAfter {
+					at = i + 1
+				}
+			}
+		}
+		if at < 0 {
+			at = len(c.items)
+		}
+	}
+	sel := c.Selected()
+	c.items = append(c.items, nil)
+	copy(c.items[at+1:], c.items[at:])
+	c.items[at] = row
+	if sel >= at && c.sel > 0 {
+		c.sel++
+	}
 }
 
 // AddFooter ends a turn with its footer: the model ref ("provider/model")
@@ -512,7 +559,7 @@ func (c *chat) ExpandDiffs() {
 func (c *chat) collapsible(it *item) bool {
 	switch it.kind {
 	case itemTool:
-		return toolFoldable(it)
+		return c.toolFoldable(it)
 	case itemThink:
 		return it.reasoning != ""
 	case itemAgent:
@@ -525,11 +572,21 @@ func (c *chat) collapsible(it *item) bool {
 	return false
 }
 
+// flip opens or closes a row; a tool row remembers the choice, whatever the
+// output setting says.
+func (c *chat) flip(it *item) {
+	if it.kind == itemTool {
+		it.open, it.toggled = !c.toolOpen(it), true
+		return
+	}
+	it.open = !it.open
+}
+
 // SetOpen opens or closes every collapsible row (/expand, /collapse).
 func (c *chat) SetOpen(open bool) {
 	for _, it := range c.items {
 		if c.collapsible(it) {
-			it.open = open
+			it.open, it.toggled = open, true
 		}
 	}
 }
@@ -573,7 +630,7 @@ func (c *chat) ToggleCursor() bool {
 	if i < 0 {
 		return false
 	}
-	c.items[i].open = !c.items[i].open
+	c.flip(c.items[i])
 	return true
 }
 
@@ -583,20 +640,41 @@ func (c *chat) View(width int) string {
 	var b strings.Builder
 	lines := 0
 	c.spans = c.spans[:0]
+	var rows []string
+	c.lines = c.lines[:0]
 	for i, it := range c.items {
 		if i > 0 {
-			b.WriteString("\n\n")
+			rows = append(rows, "")
 			lines += 2
+			if c.mark != nil {
+				p := c.spans[i-1]
+				c.lines = append(c.lines, lineRec{item: i - 1, off: p.last - p.first + 1})
+			}
 		}
+		c.boxFrom = -1
 		row := c.render(it, width)
 		if i == c.Selected() {
 			c.cursorLine = lines
 			row = styleSpin.Render("›") + strings.TrimPrefix(row, " ")
 		}
-		b.WriteString(row)
+		rows = append(rows, row)
 		n := strings.Count(row, "\n")
 		c.spans = append(c.spans, lineSpan{lines, lines + n})
 		lines += n
+		if c.mark != nil {
+			c.lines = append(c.lines, c.itemRecs(i, it, row, c.boxFrom)...)
+		}
+	}
+	if c.mark != nil && c.mark.ready {
+		all := splitLines(strings.Join(rows, "\n"))
+		c.paint(all)
+		rows = []string{joinLines(all)}
+	}
+	for i, r := range rows {
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(r)
 	}
 	if (c.waiting && c.liveThink == nil) || c.retry != nil {
 		if len(c.items) > 0 {
@@ -788,7 +866,7 @@ func toolParam(it *item) string {
 // outputLines is a tool's output as display lines: tabs expanded, trailing
 // blank lines dropped.
 func outputLines(out string) []string {
-	out = strings.TrimRight(strings.ReplaceAll(out, "\r\n", "\n"), "\n ")
+	out = strings.TrimRight(cleanOutput(out), "\n ")
 	if strings.TrimSpace(out) == "" {
 		return nil
 	}
@@ -796,14 +874,28 @@ func outputLines(out string) []string {
 }
 
 // toolFoldable reports whether a tool block hides lines until opened.
-func toolFoldable(it *item) bool {
+func (c *chat) toolFoldable(it *item) bool {
 	if it.running {
-		return false
+		return true // the toggle is kept for when the output arrives
+	}
+	if it.err != nil {
+		// A one-line error the header hint holds whole has nothing to open.
+		w := c.viewW
+		if w == 0 {
+			w = 80
+		}
+		msg := strings.TrimSpace(cleanOutput(it.err.Error()))
+		if strings.Contains(msg, "\n") || lipgloss.Width(msg) > max(w-lipgloss.Width(toolLabel(it.name))-lipgloss.Width(toolParam(it))-12, 8) {
+			return true
+		}
+		if it.diff == "" && len(outputLines(shownOutput(it))) == 0 {
+			return false
+		}
 	}
 	if it.diff != "" {
 		return len(splitLines(strings.TrimRight(it.diff, "\n"))) > diffFoldAt
 	}
-	return len(outputLines(it.output)) > toolFoldAt
+	return len(outputLines(shownOutput(it))) > toolFoldAt
 }
 
 // renderTool is one tool block: "✓ Shell  title", the full command when the
@@ -811,7 +903,18 @@ func toolFoldable(it *item) bool {
 // folds after toolFoldAt lines.
 func (c *chat) renderTool(it *item, width int, indent string) string {
 	var icon string
+	job := c.backgroundJob(it)
+	var info tool.JobInfo
+	if job != nil {
+		info = job.Info()
+	}
 	switch {
+	case job != nil && info.Running:
+		icon = styleSpin.Render(c.frame)
+	case job != nil && info.State != "exited 0" && info.State != tool.StateStopped:
+		icon = styleErr.Render("✗")
+	case job != nil:
+		icon = styleOK.Render("✓")
 	case it.running:
 		icon = styleSpin.Render(c.frame)
 	case it.err != nil:
@@ -819,58 +922,124 @@ func (c *chat) renderTool(it *item, width int, indent string) string {
 	default:
 		icon = styleOK.Render("✓")
 	}
+	c.viewW = width
 	name := toolLabel(it.name)
-	param := relPath(c.dir, toolParam(it))
+	param := relPath(c.dir, cleanLine(toolParam(it)))
 	room := max(width-len(indent)-lipgloss.Width(name)-4, 10)
-	cmd := toolCommand(it)
+	cmd := cleanOutput(toolCommand(it))
 	showCmd := cmd != "" && (strings.Contains(cmd, "\n") || lipgloss.Width(cmd) > room)
 	row := indent + icon + " " + styleToolName.Render(name)
 	if param != "" {
 		row += " " + truncate(param, room)
 	}
-	out := []string{row}
+	if job != nil {
+		row += " " + styleDim.Render(info.State+" · "+fmtElapsed(info.Elapsed))
+	}
+	open := c.toolOpen(it)
 	body := indent + "  "
 	bodyW := max(width-len(body), 10)
+	var hintLine string
+	if hint := toolHint(it); hint != "" && !open && !it.running && job == nil {
+		if avail := width - lipgloss.Width(row) - 1; avail >= 8 {
+			row += " " + styleDim.Render(truncate(hint, avail))
+		} else {
+			hintLine = body + styleDim.Render(truncate(hint, bodyW))
+		}
+	}
+	out := []string{row}
+	if hintLine != "" {
+		out = append(out, hintLine)
+	}
 	if showCmd {
 		for _, l := range splitLines(wrap(cmd, bodyW)) {
 			out = append(out, body+styleUserText.Render(l))
 		}
 	}
-	if it.err != nil {
-		for _, l := range splitLines(wrap(it.err.Error(), bodyW)) {
+	if job != nil {
+		// A background call shows the last lines of its log, live.
+		out = append(out, "")
+		c.boxFrom = len(out)
+		box := styleOutput.Width(max(bodyW, 10))
+		for _, l := range job.Tail(toolFoldAt) {
+			out = append(out, body+box.Render(" "+truncate(cleanLine(l), max(bodyW, 10)-2)))
+		}
+		return joinLines(out)
+	}
+	if it.err != nil && open {
+		el := splitLines(wrap(strings.TrimSpace(cleanOutput(it.err.Error())), bodyW))
+		more := 0
+		if n := c.toolOut.capLines(); len(el) > n {
+			more, el = len(el)-n, el[:n]
+		}
+		for _, l := range el {
 			out = append(out, body+styleErr.Render(l))
+		}
+		if more > 0 {
+			out = append(out, body+styleDim.Render("+"+itoa(more)+" more lines"))
 		}
 	}
 	if it.running {
 		return joinLines(out)
 	}
-	open := it.open || it.expanded
 	if it.diff != "" {
-		if showCmd || it.err != nil {
+		if showCmd || (it.err != nil && open) {
 			out = append(out, "")
 		}
-		out = append(out, indentLines(renderDiff(it.diff, open), indent))
+		diff, more := strings.TrimRight(it.diff, "\n"), 0
+		if dl := splitLines(diff); open && len(dl) > c.toolOut.capLines() {
+			more = len(dl) - c.toolOut.capLines()
+			diff = joinLines(dl[:c.toolOut.capLines()])
+		}
+		out = append(out, indentLines(renderDiff(diff, open), indent))
+		if more > 0 {
+			out = append(out, indent+"  "+styleDim.Render("+"+itoa(more)+" more lines"))
+		}
 		return joinLines(out)
 	}
-	lines := outputLines(it.output)
+	lines := outputLines(shownOutput(it))
 	if len(lines) == 0 {
 		return joinLines(out)
 	}
-	hidden := 0
-	if !open && len(lines) > toolFoldAt {
-		hidden = len(lines) - toolFoldAt
+	tail := ""
+	switch {
+	case !open && len(lines) > toolFoldAt:
+		tail = "… (" + itoa(len(lines)-toolFoldAt) + " lines hidden) [enter to expand]"
 		lines = lines[:toolFoldAt]
+	case open && len(lines) > c.toolOut.capLines():
+		tail = "+" + itoa(len(lines)-c.toolOut.capLines()) + " more lines"
+		lines = lines[:c.toolOut.capLines()]
 	}
 	boxW := max(bodyW, 10)
 	box := styleOutput.Width(boxW)
 	out = append(out, "")
+	c.boxFrom = len(out)
 	for _, l := range lines {
 		out = append(out, body+box.Render(" "+truncate(l, boxW-2)))
 	}
-	if hidden > 0 {
-		out = append(out, body+box.Render(" "+styleDim.Render("… ("+itoa(hidden)+" lines hidden) [enter to expand]")))
+	if tail != "" {
+		out = append(out, body+box.Render(" "+styleDim.Render(tail)))
 	}
 	return joinLines(out)
+}
+
+var shellIDRe = regexp.MustCompile(`shell ID: (sh\d+)`)
+
+// backgroundJob is the job a finished background shell call started, while
+// the chat still knows it; nil for any other row.
+func (c *chat) backgroundJob(it *item) *tool.Job {
+	if c.jobs == nil || it.name != "shell" || it.err != nil || it.running || !strings.Contains(it.args, `"background"`) {
+		return nil
+	}
+	var a struct{ Background bool }
+	if json.Unmarshal([]byte(it.args), &a) != nil || !a.Background {
+		return nil
+	}
+	m := shellIDRe.FindStringSubmatch(it.output)
+	if m == nil {
+		return nil
+	}
+	j, _ := c.jobs(m[1])
+	return j
 }
 
 // indentLines prefixes every non-empty line of s.
@@ -939,6 +1108,8 @@ func markdownStyle() ansi.StyleConfig {
 	zero := uint(0)
 	st.Document.Margin = &zero
 	st.Document.BlockPrefix, st.Document.BlockSuffix = "", ""
+	// An inline code span is a colour only: no background, no padding.
+	st.Code = ansi.StyleBlock{StylePrimitive: ansi.StylePrimitive{Color: &codeSpanColor}}
 	return st
 }
 
@@ -956,24 +1127,67 @@ func trimPadding(l string) string {
 
 // markdown renders the assistant text. While it is still streaming it is
 // plain wrapped text (glamour re-parses everything, which would make a long
-// answer quadratic). Once final it is rendered with glamour, falling back to
-// plain text on failure, and cached per width and text.
+// answer quadratic); a code fence still open shows what follows it as code.
+// Once final it is rendered with glamour, falling back to plain text on
+// failure, and cached per width and text.
 func (it *item) markdown(width int) string {
 	if width < 10 {
 		width = 10
 	}
 	if !it.final {
-		return wrap(it.text, width)
+		return renderAssistant(it.text, width, false)
 	}
 	if it.cacheOut != "" && it.cacheWidth == width && it.cacheText == it.text {
 		return it.cacheOut
 	}
-	out := wrap(it.text, width)
-	if md, err := renderMarkdown(it.text, width); err == nil {
-		out = strings.Trim(md, "\n")
-	}
+	out := renderAssistant(it.text, width, true)
 	it.cacheWidth, it.cacheText, it.cacheOut = width, it.text, out
 	return out
+}
+
+// renderAssistant is the one place that turns a reply into display lines
+// (the chat view and the selection's unwrapped copy both use it).
+func renderAssistant(text string, width int, final bool) string {
+	if !final {
+		at := openFenceAt(text)
+		if at < 0 {
+			return wrap(text, width)
+		}
+		head := strings.TrimRight(text[:at], "\n")
+		rest := text[at:]
+		_, rest, _ = strings.Cut(rest, "\n")
+		out := codeBox(rest, width)
+		if head != "" {
+			out = wrap(head, width) + "\n\n" + out
+		}
+		return out
+	}
+	var blocks []string
+	for _, p := range splitLeakedToolCalls(text) {
+		if p.leaked {
+			blocks = append(blocks, codeBox(strings.TrimSpace(p.text), width)+"\n"+styleDim.Render(leakedNote))
+			continue
+		}
+		md := wrap(p.text, width)
+		if r, err := renderMarkdown(escapeStrayBackticks(p.text), width); err == nil {
+			md = r
+		}
+		if md = strings.Trim(md, "\n"); md != "" {
+			blocks = append(blocks, md)
+		}
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
+// codeBox is text as a dim, shaded block (the look of tool output).
+func codeBox(text string, width int) string {
+	w := max(width, 10)
+	box := styleOutput.Width(w)
+	var out []string
+	for _, l := range splitLines(wrap(strings.TrimRight(text, "\n"), w-2)) {
+		out = append(out, box.Render(" "+l))
+	}
+	return joinLines(out)
 }
 
 // agentPlacement is a sub-agent row and the parent tool call it replaces.
@@ -997,3 +1211,6 @@ func (c *chat) placeAgentsInOrder(ps []agentPlacement) {
 		c.items = append(c.items, loose[i])
 	}
 }
+
+// stallLabel is the dim row that says the stall check made the agent go on.
+func stallLabel(reason string) string { return "stall check: continued — " + reason }

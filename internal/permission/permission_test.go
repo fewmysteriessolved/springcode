@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/rand"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -563,6 +564,42 @@ func TestHasDenyProperty(t *testing.T) {
 			if got != want && (name == "literals" || want) {
 				t.Fatalf("%s %v: HasDeny %v, a resource decides deny: %v", name, set, got, want)
 			}
+		}
+	}
+}
+
+func TestTodowriteNeverAsks(t *testing.T) {
+	check(t, manual(), "todowrite", "*", Allow)
+	check(t, rules(), "todowrite", "*", Allow)
+	// A deny of either spelling still applies.
+	check(t, manual(rule("todo", "*", Deny)), "todowrite", "*", Deny)
+}
+
+func TestQuestionNeverAsks(t *testing.T) {
+	check(t, manual(), "question", "*", Allow)
+	check(t, rules(), "question", "*", Allow)
+	check(t, manual(rule("question", "*", Deny)), "question", "*", Deny)
+}
+
+func TestSite(t *testing.T) {
+	cases := []struct {
+		url  string
+		want []string
+	}{
+		{"https://docs.x.test/a/b?q=1", []string{"https://docs.x.test", "https://docs.x.test/*"}},
+		{"http://x.test:8080", []string{"http://x.test:8080", "http://x.test:8080/*"}},
+		{"HTTPS://X.test?a=1", []string{"HTTPS://X.test", "HTTPS://X.test/*"}},
+		{"https://x.test\\evil", []string{"https://x.test", "https://x.test/*"}},
+		{"https://ok.test@evil.test/", []string{"https://ok.test@evil.test/"}},
+		{"https://*/a", nil},
+		{"https://x .test/a", []string{"https://x .test/a"}},
+		{"https://x.test/a?b*", []string{"https://x.test", "https://x.test/*"}},
+		{"ftp://x.test/a*", nil},
+		{"ftp://x.test/a", []string{"ftp://x.test/a"}},
+	}
+	for _, c := range cases {
+		if got := Site(c.url); !slices.Equal(got, c.want) {
+			t.Errorf("Site(%q) = %q, want %q", c.url, got, c.want)
 		}
 	}
 }

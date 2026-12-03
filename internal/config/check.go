@@ -17,7 +17,7 @@ import (
 )
 
 // uiKeys are the top-level keys that count whatever the config source is.
-var uiKeys = []string{"sidebar", "statusbar", "subagents", "skills"}
+var uiKeys = []string{"sidebar", "statusbar", "subagents", "skills", "tui"}
 
 // parse reads d.data. A value of the wrong type is left out with a note; bad
 // syntax is an error.
@@ -47,7 +47,10 @@ func (d *doc) parse() error {
 	d.takeSkills()
 	d.takeInstructions()
 	d.takeCompaction()
+	d.takeTUI()
 	d.takeTitles()
+	d.takeStall()
+	d.takeLSP()
 	resolveMCPPaths(d.tree, filepath.Dir(d.path))
 	return nil
 }

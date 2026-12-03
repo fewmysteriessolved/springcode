@@ -16,6 +16,7 @@ import (
 
 	"github.com/fewmysteriessolved/springcode/internal/compact"
 	"github.com/fewmysteriessolved/springcode/internal/instructions"
+	"github.com/fewmysteriessolved/springcode/internal/lsp"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
@@ -72,6 +73,20 @@ func (e PermissionEvent) NoAlways() bool {
 	return len(e.Asks) == 0 || slices.ContainsFunc(e.Asks, func(q permission.Request) bool { return !q.CanAlways() })
 }
 
+// QuestionEvent asks the consumer to put the question tool's questions to the
+// user. Reply is buffered, so answering never blocks.
+type QuestionEvent struct {
+	Questions []tool.Question
+	Reply     chan<- QuestionReply
+}
+
+// QuestionReply is the user's answer: one list of chosen labels (or typed
+// text) per question, or a dismissal.
+type QuestionReply struct {
+	Answers   [][]string
+	Dismissed bool
+}
+
 // ReasoningEvent is streamed thinking. It is only for display timing: it is
 // not stored in the session and not sent back to the model.
 type ReasoningEvent struct{ Text, Summary string }
@@ -114,10 +129,14 @@ type Agent struct {
 	Provider      provider.Provider
 	Model         string
 	Tools         *tool.Registry
-	Rules         permission.Rules
-	Session       *session.Session
-	Dir           string
-	Project       project.Project
+	// ToolSwitches are the tools the config turns on or off by their own
+	// name where the permission key hides it: apply_patch, edit
+	// and write. They decide which file tools a request offers (policy.go).
+	ToolSwitches map[string]bool
+	Rules        permission.Rules
+	Session      *session.Session
+	Dir          string
+	Project      project.Project
 	// Plan is plan mode: edit and write are not sent, shell and every
 	// non-builtin tool always ask and the plan line is appended to the system
 	// prompt. Set between turns.
@@ -138,6 +157,14 @@ type Agent struct {
 	// reports join the history at the start of every request. nil means
 	// none.
 	Runner *Runner
+	// Jobs runs the background shell commands of this agent; its finished
+	// jobs' notices join the history at the start of every request. nil
+	// means none may start (sub-agents).
+	Jobs *tool.Jobs
+	// LSP reports new language-server errors after a file tool has written;
+	// nil means none. It is shared with the sub-agents and stopped by
+	// whoever made it.
+	LSP *lsp.Manager
 	// Instructions returns the instruction files (AGENTS.md and the like)
 	// for the system prompt. It is called once at the start of each turn,
 	// and the same text is sent with every request of that turn. nil means
@@ -164,10 +191,22 @@ type Agent struct {
 	OnTitle    func()
 	title      *titleJob
 
+	// Stall is the `stall_check` config; off, a turn that ends without a tool
+	// call just ends. StallModel is where the verdict is asked for (nil, or a
+	// nil provider: this agent's own), StallNote reports a failed check.
+	Stall      StallSettings
+	StallModel func() (provider.Provider, string)
+	StallNote  func(string)
+	// asking counts the question dialogs open: the turn waits on the user.
+	asking atomic.Int32
+
 	// KeepPartial is for --print, where text goes out as it streams and cannot
 	// be taken back: once a request has sent text, a failure ends the turn
 	// (the partial answer is kept) instead of being retried.
 	KeepPartial bool
+	// Interactive is set when a UI reads the events and can answer a
+	// QuestionEvent; without it the question tool returns an error.
+	Interactive bool
 	// Sleep waits for a retry; nil means a timer. It returns ctx's error
 	// when ctx ends first.
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -234,15 +273,18 @@ func SystemPrompt(dir string) string {
 // line. With no instructions it is what it was before there were any; "" is
 // also the text that the System row of the context breakdown measures.
 func (a *Agent) SystemText(instructions string) string {
-	s := SystemPrompt(a.Dir)
+	names := a.sentNames()
+	s := prompts.Render(SystemPrompt(a.Dir), names)
 	if a.Prompt != "" {
-		s += "\n\n" + a.Prompt
+		s += "\n\n" + prompts.Render(a.Prompt, names)
 	}
 	if instructions != "" {
 		s += "\n\n" + instructions
 	}
 	if a.Plan {
-		s += "\n\n" + strings.TrimSpace(prompts.Plan())
+		// The plan line names the tools plan mode takes away, so it renders
+		// with the registry's tools, before the plan filter.
+		s += "\n\n" + strings.TrimSpace(prompts.Render(prompts.Plan(), a.registryNames()))
 	}
 	return s
 }
@@ -271,36 +313,118 @@ func (a *Agent) LastInstructions() string {
 	return a.lastInstr
 }
 
+// postWrite is the language-server check for file tools, or nil: plan mode
+// never starts a server.
+func (a *Agent) postWrite() func(context.Context, string, string) string {
+	if a.LSP == nil || a.Plan {
+		return nil
+	}
+	return a.LSP.Hook
+}
+
+// sessionID is the ID of the agent's session, "" without one.
+func (a *Agent) sessionID() string {
+	if a.Session == nil {
+		return ""
+	}
+	return a.Session.Metadata().ID
+}
+
 // Registry is the tools of the next request: Tools plus Extra. On a name
 // collision the earlier tool wins.
 func (a *Agent) Registry() *tool.Registry {
 	if a.Extra == nil {
-		return a.Tools
+		return a.withFileTools(a.Tools)
 	}
 	r, _ := tool.Combine(a.Tools.List(), a.Extra())
-	return r
+	return a.withFileTools(r)
 }
 
 // ToolDefs is the tool list the next request sends: edit and write are left
 // out in plan mode.
 func (a *Agent) ToolDefs() []provider.ToolDef { return a.DefsOf(a.Registry()) }
 
-// DefsOf is the tool list sent for registry r.
+// DefsOf is the tool list sent for registry r, each description rendered
+// for the tools sent.
 func (a *Agent) DefsOf(r *tool.Registry) []provider.ToolDef {
 	defs := r.Defs()
-	if !a.Plan {
-		return defs
-	}
-	out := defs[:0:0]
-	for _, d := range defs {
-		if !planBlocked(d.Name) {
-			out = append(out, d)
+	if a.Plan || !a.Interactive {
+		out := defs[:0:0]
+		for _, d := range defs {
+			// Plan mode drops the tools that change files; a run without a
+			// user to answer (--print, sub-agents) drops question.
+			if !(a.Plan && planBlocked(d.Name)) && !(!a.Interactive && d.Name == "question") {
+				out = append(out, d)
+			}
 		}
+		defs = out
 	}
-	return out
+	names := make([]string, len(defs))
+	for i, d := range defs {
+		names[i] = d.Name
+	}
+	if a.Jobs != nil {
+		// Not a tool: the placeholder of text about background jobs, which
+		// a sub-agent (no Jobs) does not get.
+		names = append(names, "background")
+	}
+	for i := range defs {
+		if defs[i].Name == "shell" && a.Jobs == nil {
+			defs[i].Schema = tool.WithoutProperty(defs[i].Schema, "background")
+		}
+		defs[i].Description = renderEmbedded(defs[i].Name, defs[i].Description, names)
+	}
+	return defs
 }
 
-func planBlocked(name string) bool { return name == "edit" || name == "write" }
+// renderEmbedded renders only springcode's own text of a built-in tool's
+// description: its embedded prompt. What a tool appends after it (user skill
+// and sub-agent descriptions) and the descriptions of MCP tools are left as
+// they are.
+func renderEmbedded(name, desc string, names []string) string {
+	if !slices.Contains(tool.Names, name) {
+		return desc
+	}
+	raw := prompts.Tool(name)
+	for _, prefix := range []string{raw, strings.TrimRight(raw, "\n")} {
+		if strings.HasPrefix(desc, prefix) {
+			return prompts.Render(prefix, names) + desc[len(prefix):]
+		}
+	}
+	return desc
+}
+
+// registryNames is the names of the registry's tools, plan filter or not.
+// Without tools (a bare Agent) it is every built-in name.
+func (a *Agent) registryNames() []string {
+	if a.Tools == nil {
+		var names []string
+		for _, n := range tool.Names {
+			if n != "apply_patch" || usesPatch(a.Model) {
+				names = append(names, n)
+			}
+		}
+		return names
+	}
+	var names []string
+	for _, d := range a.Registry().Defs() {
+		names = append(names, d.Name)
+	}
+	return names
+}
+
+// sentNames is the names of the tools the next request sends.
+func (a *Agent) sentNames() []string {
+	var names []string
+	for _, n := range a.registryNames() {
+		if !a.Plan || !planBlocked(n) {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+func planBlocked(name string) bool { return name == "edit" || name == "write" || name == "apply_patch" }
 
 // Run appends userText to the session and loops until the model answers
 // without tool calls, ctx is cancelled or an error occurs. An empty
@@ -455,7 +579,7 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 	a.cs.mu.Unlock()
 	instr := a.LoadInstructions(ctx)
 	system := a.SystemText(instr)
-	rounds, asked := 0, false
+	rounds, asked, stalls := 0, false, 0
 	for {
 		pend := a.pending()
 		if step == 0 {
@@ -534,6 +658,10 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		if len(calls) == 0 || final {
 			if err := a.add(provider.Message{Role: provider.Assistant, Content: text.String()}); err != nil {
 				return err, false
+			}
+			if !final && a.stalled(ctx, out, stalls) {
+				stalls++
+				continue
 			}
 			// The next message starts from a conversation that fits. A
 			// sub-agent's last answer is its report: it stays the last message.
@@ -770,6 +898,11 @@ func (a *Agent) pending() []stepped {
 			out = append(out, stepped{m, int(a.turnStep.Load())})
 		}
 	}
+	if a.Jobs != nil {
+		for _, n := range a.Jobs.TakeNotices(a.sessionID()) {
+			out = append(out, stepped{provider.Message{Role: provider.User, Content: compact.BackgroundShell(n.ID, n.Text)}, int(a.turnStep.Load())})
+		}
+	}
 	return out
 }
 
@@ -844,7 +977,15 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 	if strings.TrimSpace(c.Args) == "" {
 		args = json.RawMessage("{}")
 	}
-	tc := tool.Context{Dir: a.Dir, Project: a.Project, Ctx: ctx}
+	tc := tool.Context{Dir: a.Dir, Project: a.Project, Ctx: ctx, Jobs: a.Jobs, SessionID: a.sessionID()}
+	if a.Session != nil {
+		tc.SetTodos = a.setTodos
+	}
+	if a.Interactive {
+		tc.Ask = a.askUser(ctx, out)
+	}
+	tc.CheckURL = a.checkURL
+	tc.PostWrite = a.postWrite()
 	reqs, err := t.Requests(tc, args)
 	var opaque *tool.OpaqueError
 	switch {
@@ -953,4 +1094,49 @@ func mainAsk(asks []permission.Request) int {
 		}
 	}
 	return len(asks) - 1
+}
+
+// checkURL is webfetch's check of a redirect target: it never asks, and only
+// a deny stops the call (the first hop was approved already).
+func (a *Agent) checkURL(url string) error {
+	q := permission.Request{Action: "webfetch", Resources: []string{url}, DenyOnly: true}
+	if a.Rules.Decide(q).Effect == permission.Deny {
+		return errors.New("redirect to " + url + " denied by config")
+	}
+	return nil
+}
+
+// setTodos stores the todo list in this agent's own session: a sub-agent's
+// list stays with it and never reaches the sidebar.
+func (a *Agent) setTodos(items []tool.TodoItem) error {
+	list := make([]session.Todo, len(items))
+	for i, it := range items {
+		list[i] = session.Todo{Content: it.Content, Status: it.Status}
+	}
+	return a.Session.SetTodos(list)
+}
+
+// askUser is the question tool's Ask: it emits a QuestionEvent and blocks
+// until the UI answers. A cancelled turn or a dismissal returns
+// tool.ErrDismissed.
+func (a *Agent) askUser(ctx context.Context, out chan<- Event) func(context.Context, []tool.Question) ([][]string, error) {
+	return func(c context.Context, qs []tool.Question) ([][]string, error) {
+		a.asking.Add(1)
+		defer a.asking.Add(-1)
+		reply := make(chan QuestionReply, 1)
+		if !a.emit(ctx, out, QuestionEvent{Questions: qs, Reply: reply}) {
+			return nil, tool.ErrDismissed
+		}
+		select {
+		case r := <-reply:
+			if r.Dismissed {
+				return nil, tool.ErrDismissed
+			}
+			return r.Answers, nil
+		case <-ctx.Done():
+			return nil, tool.ErrDismissed
+		case <-c.Done():
+			return nil, tool.ErrDismissed
+		}
+	}
 }

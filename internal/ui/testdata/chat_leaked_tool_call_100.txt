@@ -1,0 +1,8 @@
+▌ go                                                                                                
+
+  Reading now.
+
+   <<<Tool_CALL>>>{"name":"read","arguments":{"path":"a.go"}}<<<END_Tool_CALL>>>                    
+  tool call written as text, not run
+
+  ◇ m via p 2s

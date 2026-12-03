@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-//go:embed system.txt plan.txt agent_report.txt subagent_running.txt compact.txt compact_update.txt compact_nudge.txt title.txt tools/*.txt tools/*.json
+//go:embed system.txt plan.txt agent_report.txt subagent_running.txt compact.txt compact_update.txt compact_nudge.txt title.txt stall.txt tools/*.txt tools/*.json
 var files embed.FS
 
 func read(name string) string {
@@ -46,6 +46,9 @@ func CompactUpdate() string { return strings.TrimSpace(read("compact_update.txt"
 
 // CompactNudge is sent once when a summary came back without the template.
 func CompactNudge() string { return strings.TrimSpace(read("compact_nudge.txt")) }
+
+// Stall is the system prompt of the request that asks whether a turn stalled.
+func Stall() string { return strings.TrimSpace(read("stall.txt")) }
 
 // Title is the system prompt of the request that names a session (opencode's
 // title agent).

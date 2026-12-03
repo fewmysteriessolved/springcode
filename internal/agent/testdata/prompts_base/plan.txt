@@ -1,0 +1,1 @@
+Plan mode: analyse the code and propose a plan. Do not change files; edit and write are unavailable.

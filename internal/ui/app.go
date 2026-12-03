@@ -24,6 +24,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
+	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/internal/usage"
 )
 
@@ -118,6 +119,12 @@ type app struct {
 	follow        bool // keep the viewport pinned to the bottom
 	pressed       bool // a left press is down; pressX/pressY is where
 	pressX        int
+	selDown       bool   // a press inside the chat started a selection
+	selDrag       bool   // the pointer moved with the button held
+	selTicking    bool   // an edge-scroll tick is pending
+	selX, selY    int    // last pointer position of the drag
+	copyNote      string // "copied N characters", shown for a moment
+	copySeq       int    // counts notes, so a stale timer is ignored
 	pressY        int
 
 	running   bool
@@ -230,6 +237,13 @@ func New(d Deps) tea.Model {
 		now:          time.Now,
 	}
 	a.chat.now = func() time.Time { return a.now() }
+	a.chat.jobs = func(id string) (*tool.Job, bool) {
+		if j := a.jobs(); j != nil {
+			return j.Get(a.sessionID(), id)
+		}
+		return nil, false
+	}
+	a.chat.toolOut = toolView{output: d.Spring.ToolOutput, lines: d.Spring.ToolOutputLines}
 	a.history = loadPromptHistory(d.SpringPath)
 	a.frec = loadFrecency(d.SpringPath)
 	a.quitCh = make(chan struct{})
@@ -270,7 +284,7 @@ func (a *app) Init() tea.Cmd {
 		a.deps.MCP.StartAll()
 		cmds = append(cmds, a.waitMCP())
 	}
-	cmds = append(cmds, a.waitSub(), a.waitLoad(), a.loadInstructions())
+	cmds = append(cmds, a.waitSub(), a.waitLoad(), a.loadInstructions(), a.waitJobs())
 	if a.deps.Window == 0 && a.deps.Config != nil {
 		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
 			cmds = append(cmds, a.windowCmd(a.modelRef, m, p))
@@ -425,6 +439,8 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case NoteMsg:
 		a.note(string(m))
 		return a, nil
+	case jobMsg:
+		return a, a.onJob(m)
 	case TitleMsg:
 		a.syncTitle()
 		a.refresh()
@@ -511,6 +527,14 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.waitLoad()
 	case mcpMsg:
 		return a, a.onMCP(m)
+	case selTickMsg:
+		return a, a.onSelTick()
+	case copyNoteMsg:
+		if m.seq == a.copySeq && a.copyNote != "" {
+			a.copyNote = ""
+			a.layout()
+		}
+		return a, nil
 	case exitTimeoutMsg:
 		if a.exitArmed && m.seq == a.exitSeq {
 			a.exitArmed = false
@@ -518,12 +542,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 	case spinner.TickMsg:
-		if !a.running && !a.subsWorking() {
+		if !a.running && !a.subsWorking() && !a.jobsRunning() {
 			a.spinning = false
 			return a, nil
 		}
 		var cmd tea.Cmd
 		a.spin, cmd = a.spin.Update(m)
+		a.refreshShells()
 		a.refresh()
 		return a, cmd
 	case list.FilterMatchesMsg:
@@ -545,6 +570,9 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 // the event itself; follow is dropped when it leaves the bottom so new output
 // does not yank the view back down, and restored once it reaches the bottom.
 func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if a.perm == nil && a.dlg != nil {
+		return a, a.onListMouse(m)
+	}
 	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.pmv != nil || a.stv != nil || a.menu != nil {
 		return a, nil // an open box owns the screen; the chat is not visible
 	}
@@ -552,17 +580,32 @@ func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
 		switch m.Action {
 		case tea.MouseActionPress:
 			a.pressed, a.pressX, a.pressY = true, m.X, m.Y
+			a.selPress(m.X, m.Y)
 		case tea.MouseActionRelease:
 			// a click is a release where the press happened
 			if a.pressed && m.X == a.pressX && m.Y == a.pressY {
+				a.clearSelection()
+				a.selDown = false
 				a.clickChat(m.X, m.Y)
+				a.pressed = false
+				return a, nil
 			}
 			a.pressed = false
+			if a.selDown {
+				return a, a.selRelease(m.X, m.Y)
+			}
 		default:
+			if m.X == a.pressX && m.Y == a.pressY && !a.selDrag {
+				return a, nil // still on the press cell
+			}
 			a.pressed = false // motion: a drag, not a click
+			if a.selDown {
+				return a, a.selMove(m.X, m.Y)
+			}
 		}
 		return a, nil
 	}
+	a.clearSelection() // scrolling ends the highlight
 	var cmd tea.Cmd
 	a.view, cmd = a.view.Update(m)
 	a.follow = a.view.AtBottom() // same rule as pgup/pgdown
@@ -603,6 +646,9 @@ func (a *app) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 // exitHint is the dim line above the input after the first idle ctrl+c.
 func (a *app) exitHint() string {
 	if !a.exitArmed {
+		if a.copyNote != "" {
+			return styleDim.Render(a.copyNote)
+		}
 		return ""
 	}
 	return styleDim.Render("press ctrl+c again to exit")
@@ -610,6 +656,7 @@ func (a *app) exitHint() string {
 
 func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := m.String()
+	a.clearSelection()
 	if key != "ctrl+c" && a.exitArmed {
 		a.exitArmed = false
 		a.layout()
@@ -931,6 +978,15 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		// The agent is blocked until the dialog is answered, so no wait is
 		// pending; answerPermission resumes reading events.
 		a.openPermission(e)
+		return a, nil
+	case agent.QuestionEvent:
+		if a.cancelled {
+			e.Reply <- agent.QuestionReply{Dismissed: true} // buffered; see PermissionEvent
+			return a, a.wait(a.events)
+		}
+		// Like a permission request: the agent waits for the answer and
+		// answerQuestion resumes reading events.
+		a.openQuestionDialog(e)
 		return a, nil
 	case agent.TurnDoneEvent:
 		if a.cancelled || e.Interrupted || e.Err != nil || a.afterIdle != "" {

@@ -2,6 +2,8 @@ package compact
 
 import (
 	"encoding/json"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/fewmysteriessolved/springcode/internal/provider"
@@ -56,7 +58,60 @@ func measure(system string, tools []provider.ToolDef, chat []provider.Message) i
 
 // ---- checkpoint messages ----
 
-const checkpointOpen = "<conversation-checkpoint>"
+// CheckpointTags are the tags a checkpoint message is built from.
+var CheckpointTags = []string{"conversation-checkpoint", "summary"}
+
+// HarnessTags are all the tag names the harness writes around text it
+// injects. Text from outside (instruction files) must not carry them. A new
+// tag is added here and nowhere else.
+var HarnessTags = append(slices.Clone(CheckpointTags), TagBackgroundResult, TagMessage, TagStall, "template", "system-reminder", "rules")
+
+// Tag names the agent package writes around injected text.
+const (
+	TagBackgroundResult = "background-result"
+	TagMessage          = "message"
+	TagStall            = "stall-check"
+)
+
+// BackgroundResult is the user message text that reports a finished sub-agent.
+func BackgroundResult(agent, id, report string) string {
+	return "<" + TagBackgroundResult + ` agent="` + agent + `" id="` + id + `">` + report + "</" + TagBackgroundResult + ">"
+}
+
+// BackgroundShell is the user message text that reports a finished
+// background shell job.
+func BackgroundShell(id, text string) string {
+	return "<" + TagBackgroundResult + ` shell="` + id + `">` + text + "</" + TagBackgroundResult + ">"
+}
+
+// Wrap puts text in the harness tag, one line apart.
+func Wrap(tag, text string) string { return "<" + tag + ">\n" + text + "\n</" + tag + ">" }
+
+func tagAlt(tags []string) string {
+	q := make([]string, len(tags))
+	for i, t := range tags {
+		q[i] = regexp.QuoteMeta(t)
+	}
+	return strings.Join(q, "|")
+}
+
+// TagPattern is a regular expression source matching an opening or closing
+// tag of any of tags, in any case, with spaces allowed after "<" and "/" and
+// before ">" or attributes. The match is the whole tag.
+func TagPattern(tags []string) string {
+	return `(?i)<\s*/?\s*(?:` + tagAlt(tags) + `)(?:\s[^<>]*)?\s*>`
+}
+
+// Checkpoint is the text of a checkpoint message holding summary.
+func Checkpoint(summary string) string {
+	return "<" + CheckpointTags[0] + ">\n<" + CheckpointTags[1] + ">\n" + summary + "\n</" + CheckpointTags[1] + ">\n</" + CheckpointTags[0] + ">"
+}
+
+// CheckpointSummary is the summary inside a Checkpoint text.
+func CheckpointSummary(content string) string {
+	s := strings.TrimPrefix(content, "<"+CheckpointTags[0]+">\n<"+CheckpointTags[1]+">\n")
+	return strings.TrimSuffix(s, "\n</"+CheckpointTags[1]+">\n</"+CheckpointTags[0]+">")
+}
 
 // IsCheckpoint reports whether m is the user message a session renders a
 // compaction as.
@@ -378,3 +433,26 @@ func flatten(ex []*exchange) []provider.Message {
 	}
 	return out
 }
+
+// StallNote is the user message the harness adds when the stall check found
+// that a turn ended too early: the reason (one line), then the instruction.
+func StallNote(reason string) string {
+	return Wrap(TagStall, harnessTagRe.ReplaceAllStringFunc(oneLine(reason), func(tag string) string { return "&lt;" + tag[1:] })+"\nContinue with the work.")
+}
+
+// StallReason is the reason inside a StallNote text.
+func StallReason(content string) (string, bool) {
+	rest, ok := strings.CutPrefix(content, "<"+TagStall+">\n")
+	if !ok {
+		return "", false
+	}
+	line, _, _ := strings.Cut(rest, "\n")
+	return line, true
+}
+
+// harnessTagRe matches any harness tag, so that text written by a model
+// cannot close or forge one.
+var harnessTagRe = regexp.MustCompile(TagPattern(HarnessTags))
+
+// oneLine is s without line breaks, so that it stays one line of a note.
+func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }

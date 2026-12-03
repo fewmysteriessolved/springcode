@@ -100,15 +100,16 @@ func (editTool) Run(c Context, args json.RawMessage) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	if err := os.WriteFile(resolve(c, a.Path), []byte(p.disk), 0o644); err != nil {
+	full := resolve(c, a.Path)
+	if err := os.WriteFile(full, []byte(p.disk), 0o644); err != nil {
 		return Result{}, err
 	}
 	diff, add, del := unifiedDiff(a.Path, p.before, p.after)
-	return Result{
+	return withDiagnostics(c, Result{
 		Output: fmt.Sprintf("Edited %s (%d replacement%s)", a.Path, p.n, map[bool]string{true: "", false: "s"}[p.n == 1]),
 		Title:  fmt.Sprintf("%s +%d -%d", a.Path, add, del),
 		Diff:   diff,
-	}, nil
+	}, full), nil
 }
 
 // closestLine returns the file line most similar to the first non-blank line

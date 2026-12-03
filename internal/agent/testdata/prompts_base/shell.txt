@@ -1,0 +1,1 @@
+Execute a shell command and return its combined stdout and stderr. Quote file paths containing spaces or special characters. Prefer dedicated tools over shell commands when possible. Long output is truncated. Commands exceeding their timeout are killed.

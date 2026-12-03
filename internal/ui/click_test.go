@@ -56,6 +56,7 @@ func TestClickLiveThinkingToggle(t *testing.T) {
 }
 
 func TestClickRequiresReleaseAtPress(t *testing.T) {
+	captureCopy(t) // the drag below copies; keep it off the real terminal
 	a := tidyApp(t)
 	a.follow = false
 	a.view.GotoTop()

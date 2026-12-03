@@ -40,6 +40,10 @@ type Config struct {
 	// without a variant), "" when not set.
 	Titles     bool
 	SmallModel string
+	// Stall is `stall_check`.
+	Stall StallCheck
+	// LSP is `lsp`.
+	LSP LSPSettings
 	// Notes say what was skipped or is not applied.
 	Notes []string
 	// modelWritten is Model as written when a {file:} or {env:} reference made it.
@@ -384,6 +388,8 @@ func normalize(tree map[string]any) *Config {
 		Compaction: compactionSettings(tree),
 	}
 	cfg.Titles, cfg.SmallModel = titleSettings(tree)
+	cfg.Stall = stallSettings(tree)
+	cfg.LSP = lspSettings(tree)
 	for _, key := range []string{"provider", "providers"} {
 		all, _ := tree[key].(map[string]any)
 		for id, v := range all {

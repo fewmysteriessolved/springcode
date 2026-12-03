@@ -1,0 +1,7 @@
+Start a sub-agent: a separate agent that works on a task in its own session, in the background.
+The call returns at once with a sessionID. When the sub-agent finishes you receive a <background-result agent="..." id="..."> message with its report.
+Keep working on non-overlapping tasks, or briefly tell the user what you launched and end your response. Do not sleep, poll, or check on its progress.
+A new sub-agent starts with fresh context, so put all relevant context and instructions in the prompt.
+Pass the returned sessionID to send a follow-up to that sub-agent, running or finished.
+
+Available agents:

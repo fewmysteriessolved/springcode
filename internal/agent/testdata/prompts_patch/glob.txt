@@ -1,0 +1,1 @@
+Search file paths using a glob pattern (examples: "**/*.go", "src/**/*.tsx"). Hidden files are skipped.

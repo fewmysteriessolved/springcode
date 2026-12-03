@@ -2,6 +2,7 @@ package permission
 
 import (
 	"fmt"
+	"regexp"
 	"runtime"
 	"strings"
 	"unicode"
@@ -98,6 +99,8 @@ func NormalizeAction(action string) string {
 		return "edit"
 	case "task":
 		return "subagent"
+	case "todo":
+		return "todowrite"
 	}
 	return action
 }
@@ -155,4 +158,25 @@ func normalized(rules []Rule) []Rule {
 		out[i] = r
 	}
 	return out
+}
+
+var siteOrigin = regexp.MustCompile(`(?i)^https?://[^/\\?#@\s*]+`)
+
+// Site is what "Allow always" saves for a web URL: its site, so approving one
+// page does not allow every URL. Rules match the URL as written, so the site
+// is kept as written, with and without a path. It ends where URL parsing ends
+// it, including at "\", which parsers treat as "/". A URL with credentials or
+// whitespace in its site saves only itself. Rules treat "*" and "?" as
+// wildcards, so a site with either gets no pattern, and neither does an
+// unusual URL with either: no "always".
+func Site(url string) []string {
+	if origin := siteOrigin.FindString(url); origin != "" {
+		if rest := url[len(origin):]; rest == "" || strings.ContainsRune(`/\?#`, rune(rest[0])) {
+			return []string{origin, origin + "/*"}
+		}
+	}
+	if strings.ContainsAny(url, "*?") {
+		return nil
+	}
+	return []string{url}
 }

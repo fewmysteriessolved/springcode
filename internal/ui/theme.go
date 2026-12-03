@@ -37,6 +37,9 @@ var (
 			Padding(0, 1)
 )
 
+// codeSpanColor colours an inline `code` span (a pointer, as glamour wants).
+var codeSpanColor = palette.HighlightHex
+
 // bar prefixes every line of s with a coloured left bar.
 func bar(s string, c lipgloss.Color) string {
 	b := lipgloss.NewStyle().Foreground(c).Render("▌ ")

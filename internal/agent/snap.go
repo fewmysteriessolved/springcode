@@ -16,7 +16,7 @@ const snapLimit = 5 * time.Second
 
 // readOnlyTools are the built-in tools that never change files. Everything
 // else, MCP tools included, may.
-var readOnlyTools = map[string]bool{"read": true, "glob": true, "grep": true, "list": true, "skill": true, "subagent": true}
+var readOnlyTools = map[string]bool{"read": true, "glob": true, "grep": true, "list": true, "skill": true, "subagent": true, "todowrite": true}
 
 // changesFiles reports whether any call may change files.
 func changesFiles(reg *tool.Registry, calls []provider.ToolCall) bool {

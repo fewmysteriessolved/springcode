@@ -297,3 +297,74 @@ func TestAgentIconRetrying(t *testing.T) {
 		t.Fatalf("icon %q", icon)
 	}
 }
+
+func todoState(n int) panel.State {
+	var s panel.State
+	for i := 0; i < n; i++ {
+		s.Todos = append(s.Todos, panel.Todo{Content: "item " + string(rune('a'+i)), Status: "pending"})
+	}
+	return s
+}
+
+func TestTodoSectionHiddenWhenEmpty(t *testing.T) {
+	if out := view("todo", panel.State{}, 40); out != "" {
+		t.Errorf("empty list shows %q", out)
+	}
+}
+
+func TestTodoSectionMarkers(t *testing.T) {
+	s := panel.State{Todos: []panel.Todo{
+		{Content: "done thing", Status: "completed"}, {Content: "doing thing", Status: "in_progress"}, {Content: "later thing", Status: "pending"}, {Content: "dropped thing", Status: "cancelled"},
+	}}
+	for _, w := range []int{60, 29} {
+		rows := strings.Split(view("todo", s, w), "\n")
+		want := []string{"[x] done thing", "[•] doing thing", "[ ] later thing", "[-] dropped thing"}
+		if len(rows) != len(want) {
+			t.Fatalf("width %d: %d rows:\n%v", w, len(rows), rows)
+		}
+		for i, r := range rows {
+			if strings.TrimRight(r, " ") != want[i] {
+				t.Errorf("width %d row %d: %q, want %q", w, i, r, want[i])
+			}
+		}
+	}
+	if sec := panel.Sections([]string{"todo"}); len(sec) != 1 || sec[0].Title() != "Todo" {
+		t.Error("section title")
+	}
+}
+
+func TestTodoSectionHighlightsInProgress(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prev)
+	s := panel.State{Todos: []panel.Todo{{Content: "a", Status: "pending"}, {Content: "b", Status: "in_progress"}}}
+	for _, sec := range panel.Sections([]string{"todo"}) {
+		rows := strings.Split(sec.View(s, 30), "\n")
+		if rows[0] == ansi.Strip(rows[0]) && rows[1] == ansi.Strip(rows[1]) || rows[0] == rows[1] {
+			t.Skip("no colour in this environment")
+		}
+		if ansi.Strip(rows[1]) != "[•] b" || strings.Count(rows[1], "\x1b") <= strings.Count(rows[0], "\x1b") {
+			t.Errorf("in-progress row not highlighted: %q vs %q", rows[1], rows[0])
+		}
+	}
+}
+
+func TestTodoSectionTruncatesAndCaps(t *testing.T) {
+	long := panel.State{Todos: []panel.Todo{{Content: "a very long todo item that cannot fit in the sidebar column", Status: "pending"}}}
+	for _, w := range []int{29, 12} {
+		row := view("todo", long, w)
+		if ansi.StringWidth(row) > w || !strings.HasSuffix(row, "…") {
+			t.Errorf("width %d: %q", w, row)
+		}
+	}
+	for _, w := range []int{60, 29} {
+		rows := strings.Split(view("todo", todoState(10), w), "\n")
+		if len(rows) != 10 || strings.Contains(strings.Join(rows, ""), "more") {
+			t.Errorf("width %d: ten items need no cap: %d rows", w, len(rows))
+		}
+		rows = strings.Split(view("todo", todoState(14), w), "\n")
+		if len(rows) != 10 || strings.TrimSpace(rows[9]) != "+5 more" || !strings.HasSuffix(rows[8], "item i") {
+			t.Errorf("width %d: %d rows, last %q", w, len(rows), rows[len(rows)-1])
+		}
+	}
+}

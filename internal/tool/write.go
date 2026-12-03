@@ -53,9 +53,9 @@ func (writeTool) Run(c Context, args json.RawMessage) (Result, error) {
 	if rerr != nil {
 		verb = "Created"
 	}
-	return Result{
+	return withDiagnostics(c, Result{
 		Output: fmt.Sprintf("%s file successfully: %s", verb, a.Path),
 		Title:  fmt.Sprintf("%s +%d -%d", a.Path, add, del),
 		Diff:   diff,
-	}, nil
+	}, full), nil
 }

@@ -1,0 +1,8 @@
+▌ what changed                                                                                      
+
+  Touched:
+
+  • the manifest (go.mod, go.sum, cmd/)
+  • the main package, then run().
+
+  ◇ m via p 2s

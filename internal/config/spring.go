@@ -41,6 +41,9 @@ type Spring struct {
 	SkillPaths      []string // skills.paths: extra skill folders
 	SkillsSource    string   // skills.source: both, opencode or springcode
 	SkillsDisabled  []string // skills.disabled: names of skills turned off
+	ToolOutput      string   // tui.tool_output: collapsed, expanded or errors
+	ToolOutputLines int      // tui.tool_output_lines: lines an open tool row shows
+	TUINotes        []string // what /config says about bad tui values
 }
 
 // DefaultSpringPath is $SPRINGCODE_CONFIG if set, else
@@ -58,7 +61,7 @@ func DefaultSpringPath() string {
 
 func defaultSpring() Spring {
 	return Spring{
-		SidebarSections: []string{"logo", "session", "model", "context", "files", "agents", "mcp"},
+		SidebarSections: []string{"logo", "session", "model", "context", "files", "todo", "agents", "mcp"},
 		SidebarLogo:     true,
 		SidebarMinWidth: 100,
 		StatusbarItems:  []string{"mode", "model", "ctx", "speed", "files", "agents", "mcp"},
@@ -66,6 +69,8 @@ func defaultSpring() Spring {
 		Approval:        ApprovalAuto,
 		MaxParallel:     3,
 		SkillsSource:    SourceBoth,
+		ToolOutput:      ToolOutputCollapsed,
+		ToolOutputLines: DefaultToolOutputLines,
 	}
 }
 
@@ -289,6 +294,10 @@ func springFrom(docs []*doc) Spring {
 		s.SkillsSource = *raw.Skills.Source
 	}
 	s.SkillsDisabled = raw.Skills.Disabled
+	s.ToolOutput, s.ToolOutputLines = tuiSettings(tree)
+	for _, d := range docs {
+		s.TUINotes = append(s.TUINotes, d.tuiNotes...)
+	}
 	s.StatusbarHidden = raw.Statusbar.Hidden
 	if raw.Statusbar.Items != nil {
 		s.StatusbarItems = raw.Statusbar.Items

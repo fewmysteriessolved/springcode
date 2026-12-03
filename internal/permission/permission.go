@@ -64,6 +64,10 @@ type Set struct {
 	Global, Project []Rule
 	Switches        map[string]Rule
 	Locked          map[string]Rule
+	// ToolSwitches are the entries of the config's tools map that choose the
+	// file tools of a model: apply_patch, edit and write, each as
+	// written (patch is still edit's rule). Everything else under tools is a rule.
+	ToolSwitches map[string]bool
 }
 
 // Saver keeps "always" answers across sessions.
@@ -87,6 +91,8 @@ var (
 		{Action: "list", Resource: "*", Effect: Allow},
 		{Action: "skill", Resource: "*", Effect: Allow},
 		{Action: "subagent", Resource: "*", Effect: Allow},
+		{Action: "todowrite", Resource: "*", Effect: Allow},
+		{Action: "question", Resource: "*", Effect: Allow},
 	}, envRules...)
 )
 

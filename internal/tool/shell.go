@@ -50,6 +50,7 @@ func (shellTool) Def() provider.ToolDef { return def("shell") }
 type shellArgs struct {
 	Command, Workdir string
 	Timeout          *int
+	Background       bool
 }
 
 func parseShell(args json.RawMessage) (a shellArgs, err error) {
@@ -77,6 +78,9 @@ func (shellTool) Run(c Context, args json.RawMessage) (Result, error) {
 	a, err := parseShell(args)
 	if err != nil {
 		return Result{}, err
+	}
+	if a.Background {
+		return runBackground(c, a)
 	}
 	timeout := defaultTimeoutMS
 	if a.Timeout != nil && *a.Timeout > 0 {
@@ -112,4 +116,22 @@ func (shellTool) Run(c Context, args json.RawMessage) (Result, error) {
 		return Result{}, err
 	}
 	return Result{Output: out, Title: title}, nil
+}
+
+// runBackground starts the command as a job and returns at once. The call
+// was analysed and permission-checked like a foreground one before Run.
+func runBackground(c Context, a shellArgs) (Result, error) {
+	if c.Jobs == nil {
+		return Result{}, fmt.Errorf("background commands are not available here")
+	}
+	var timeout time.Duration
+	if a.Timeout != nil && *a.Timeout > 0 {
+		timeout = time.Duration(*a.Timeout) * time.Millisecond
+	}
+	j, err := c.Jobs.Start(c.SessionID, a.Command, resolve(c, a.Workdir), timeout)
+	if err != nil {
+		return Result{}, err
+	}
+	title := strings.SplitN(strings.TrimSpace(a.Command), "\n", 2)[0]
+	return Result{Title: title, Output: fmt.Sprintf("Command started in the background (shell ID: %s, pid %d). Output: %s. You will be notified when it exits. Do not start another copy and do not poll.", j.ID, j.Pid, j.Path)}, nil
 }

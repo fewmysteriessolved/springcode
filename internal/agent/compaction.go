@@ -240,7 +240,7 @@ func (a *Agent) compactNow(ctx context.Context, out chan<- Event, p compactParam
 		return fail(ctx.Err())
 	}
 	// What the view will be: the checkpoint and the messages from the cut.
-	ckpt := provider.Message{Role: provider.User, Content: "<conversation-checkpoint>\n<summary>\n" + summary + "\n</summary>\n</conversation-checkpoint>"}
+	ckpt := provider.Message{Role: provider.User, Content: compact.Checkpoint(summary)}
 	after := tokens.Measure(p.system, "", p.defs, nil, append([]provider.Message{ckpt}, view[cut:]...), 0).Total
 	res.after = after
 	c := session.Compaction{Summary: summary, Keep: keepNum, Before: res.before, After: after, Request: request, Auto: p.auto, Step: p.step, Estimated: res.estimated}
@@ -255,8 +255,7 @@ func (a *Agent) compactNow(ctx context.Context, out chan<- Event, p compactParam
 // checkpointSummary is the text between the summary tags of a checkpoint
 // message.
 func checkpointSummary(content string) string {
-	s := strings.TrimPrefix(content, "<conversation-checkpoint>\n<summary>\n")
-	return strings.TrimSuffix(s, "\n</summary>\n</conversation-checkpoint>")
+	return compact.CheckpointSummary(content)
 }
 
 // Compact summarizes the conversation now, by hand. It works with

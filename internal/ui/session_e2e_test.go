@@ -134,14 +134,9 @@ func TestSessionListFilter(t *testing.T) {
 	if total < 3 {
 		t.Fatalf("items = %d", total)
 	}
-	press(e.a, "/")
-	for _, r := range "work" {
-		_, cmd := press(e.a, string(r))
-		e.d.start(cmd)
+	for _, r := range "work" { // typing filters; no "/" needed
+		press(e.a, string(r))
 	}
-	// Filtering runs as a command; wait for its result to narrow the list.
-	e.d.until(t, func() bool { return len(e.a.dlg.list.VisibleItems()) == 2 })
-	press(e.a, "enter") // accept the filter
 	items := e.a.dlg.list.VisibleItems()
 	if len(items) != 2 {
 		t.Fatalf("filtered to %d items, want 2", len(items))
@@ -151,8 +146,7 @@ func TestSessionListFilter(t *testing.T) {
 			t.Fatalf("unexpected item %+v", it)
 		}
 	}
-	_, cmd := press(e.a, "esc") // clears the filter, dialog stays
-	e.d.start(cmd)
+	press(e.a, "esc") // clears the filter, dialog stays
 	if e.a.dlg == nil {
 		t.Fatal("esc closed the dialog instead of clearing the filter")
 	}

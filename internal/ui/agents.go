@@ -175,7 +175,7 @@ func (c *chat) renderAgent(it *item, width int) string {
 	if !it.open {
 		return row
 	}
-	s.chat.frame, s.chat.dir, s.chat.now = c.frame, c.dir, c.now
+	s.chat.frame, s.chat.dir, s.chat.now, s.chat.toolOut = c.frame, c.dir, c.now, c.toolOut
 	body := s.chat.View(max(width-4, 20))
 	if body == "" {
 		return row
@@ -580,6 +580,13 @@ func (a *app) leaveSession() {
 				a.note("✗ " + oneLine(err.Error()))
 				break
 			}
+		}
+	}
+	if j, ag := a.jobs(), a.deps.Agent; j != nil && ag != nil && ag.Session != nil {
+		// Notices of jobs that ended and were not yet sent stay with the
+		// session whose job it was.
+		if err := appendNotices(j, ag.Session); err != nil {
+			a.note("✗ " + oneLine(err.Error()))
 		}
 	}
 	a.subs, a.subOrder, a.subCalls, a.autoPending = nil, nil, nil, false
