@@ -594,3 +594,19 @@ func TestSetTitleIf(t *testing.T) {
 		t.Fatalf("a title changed meanwhile is kept: %v %v %q", ok, err, x.Meta.Title)
 	}
 }
+
+// The stall check's note is the harness's, so it never starts a step.
+func TestStallNoteDoesNotStartAStep(t *testing.T) {
+	st := Store{Root: t.TempDir()}
+	rawFile(t, st, "stall",
+		`{"msg":{"role":"user","content":"one"}}`,
+		`{"msg":{"role":"assistant","content":"a1"}}`,
+		`{"msg":{"role":"user","content":"<stall-check>\nno call\nContinue with the work.\n</stall-check>"}}`,
+		`{"msg":{"role":"assistant","content":"a2"}}`,
+	)
+	x, err := st.Open("stall")
+	must(t, err)
+	if steps := x.Steps(); len(steps) != 1 || steps[0].Text != "one" {
+		t.Fatalf("steps %+v", steps)
+	}
+}

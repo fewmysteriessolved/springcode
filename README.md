@@ -65,6 +65,7 @@ auto / manual. `ctrl+c` twice quits.
 | `/auto`, `/manual` | don't ask, or ask before edits and commands |
 | `/permissions` | saved "always" answers; remove them |
 | `/mcp` | manage MCP servers |
+| `/shells` | background shell jobs: list, stop |
 | `/skills` | turn skills on or off |
 | `/config` | settings |
 | `/copy` | copy the last answer |
@@ -154,6 +155,21 @@ repositories; steps with no snapshot (old sessions) lose only their messages.
 Snapshots are kept for 30 days. If an undo or redo stops half way, new
 messages wait until `/redo` has brought the files back.
 
+## Tools
+
+The model gets these tools: `read`, `glob`, `grep`, `list`, `shell`, `edit`, `write`, `webfetch`, `question` (in the UI only), `skill` and `subagent` when you have any, and MCP tools. Each is switched in the config or an agent's `tools` map, e.g. `"tools": {"webfetch": false}`.
+
+- `todowrite` keeps a todo list for a long task (shown in the sidebar and in the chat). It is off by default: `"tools": {"todowrite": true}`. A sidebar with its own `sidebar.sections` list must add `"todo"`.
+- `question` lets the model ask you to pick from options or type an answer. It is offered in the UI, not in `--print` and not to sub-agents: `"tools": {"question": false}` turns it off.
+- `shell` takes `background: true` for a long command: its output goes to a file the model can `read`, and the model is told when it exits. `/shells` lists the jobs and stops one (enter, then `y`). At most 8 run at once; they end when springcode quits.
+- `apply_patch` (several edits and files in one call) is offered instead of `edit` and `write` to `gpt-5` and later models, as in opencode. `"tools": {"apply_patch": true}` gives it to every model, `false` takes it away.
+- `lsp`: after `edit`, `write` or `apply_patch` the result lists new errors from a language server. `gopls` is tried for `.go` files when it is on `PATH`; add others with `"lsp": {"name": {"command": ["pyright-langserver", "--stdio"], "extensions": [".py"]}}`, remove one with `"disabled": true`, turn all off with `"lsp": false`. `/config` shows each server.
+- `stall_check` (off): `"stall_check": {"enabled": true, "model": "provider/model", "max_retries": 1}`. After a turn that ends in text with no tool call, a short extra request asks whether the agent stalled (described an action without doing it, asked permission for an obvious step, stopped early or claimed unproven success). If so it is told to continue, at most `max_retries` (0 to 3) times per prompt. It costs one more request per turn.
+
+How tool calls show in the chat: `"tui": {"tool_output": "collapsed", "tool_output_lines": 200}`. `tool_output` is `collapsed` (a row shows a short hint such as `▸ 12 lines`; click or enter opens it), `expanded` or `errors` (only failed calls open); `tool_output_lines` (at least 10) caps an open row.
+
+Select text in the chat by dragging with the mouse; on release it is copied to the clipboard (OSC 52) as displayed, without the borders and sidebar. A click without a drag opens or closes a row; the wheel still scrolls. In the pickers (`ctrl+o`, `/sessions`, `/timeline`, `/shells`) typing filters the list, `esc` clears the filter and then closes.
+
 ## Auto and manual
 
 Auto is the default. Manual asks before edits, commands, MCP tools and folders
@@ -163,11 +179,16 @@ outside the project.
 | --- | --- | --- |
 | read, glob, grep, list, skill, subagent | allow | allow |
 | read `.env`, `.env.*` (not `.env.example`) | ask | ask |
-| edit, write, shell, MCP tools | allow | ask |
+| edit, write, shell, webfetch, MCP tools | allow | ask |
 | folders outside the project | allow | ask |
 | your `deny` rule | denied | denied |
 | your `ask` rule | asks | asks |
 | your `allow` rule | allowed | allowed |
+
+`webfetch` (fetch a URL as markdown, text or HTML; 5 MiB, 30 s by default) asks
+per URL; "always" saves the site (`https://host` and `https://host/*`). A
+redirect to a site a `deny` rule matches is not followed. Turn it off with
+`"tools": {"webfetch": false}`.
 
 Switch with `shift+tab`, `/auto` or `/manual`; `--manual` and `--auto` set it
 for one run, and `"approval": "auto"` or `"manual"` in `springcode.jsonc` sets

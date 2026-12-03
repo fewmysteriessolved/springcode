@@ -24,6 +24,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/instructions"
 	"github.com/fewmysteriessolved/springcode/internal/lmstudio"
+	"github.com/fewmysteriessolved/springcode/internal/lsp"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/project"
@@ -242,12 +243,26 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ag := &agent.Agent{
-		Model:   model.ModelID,
-		Extra:   mgr.Tools,
-		Rules:   permission.NewRules(mode, cfg.Permissions, saved),
-		Session: sess,
-		Dir:     cwd,
-		Project: proj,
+		Model: model.ModelID,
+		Extra: mgr.Tools,
+		Rules: permission.NewRules(mode, cfg.Permissions, saved),
+		// tools: {apply_patch: ...} picks the file tools whatever the model.
+		ToolSwitches: cfg.Permissions.ToolSwitches,
+		Session:      sess,
+		Dir:          cwd,
+		Project:      proj,
+	}
+	// Background shell jobs of the session: stopped (and their logs removed)
+	// when the program ends, however it ends; quitting from the UI does the
+	// same first.
+	ag.Jobs = tool.NewJobs("")
+	defer func() { ag.Jobs.StopAll(); ag.Jobs.Cleanup() }()
+	// Language servers start on the first edit of a file they take; they
+	// are stopped here and on quit, in --print too.
+	var lspNotes noteSink
+	if !cfg.LSP.Off {
+		ag.LSP = lsp.NewManager(proj.Root, lspServers(cfg.LSP), func(n string) { lspNotes.send([]string{n}) })
+		defer ag.LSP.Stop()
 	}
 	kind := "main"
 	if printMode {
@@ -255,8 +270,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	// --print can't take back text it has already written.
 	ag.KeepPartial = printMode
+	ag.Interactive = !printMode
 	wins := &tokens.Windows{}
 	ag.Compaction = cfg.Compaction
+	var stallNotes noteSink
+	ag.Stall = agent.StallSettings{Enabled: cfg.Stall.Enabled, MaxRetries: cfg.Stall.MaxRetries}
+	ag.StallModel = stallModel(cfg, ulog, func(n string) { stallNotes.send([]string{n}) })
+	ag.StallNote = func(n string) { stallNotes.send([]string{n}) }
 	ag.Window = wins.For(cfg, ref)
 	ag.Provider = ulog.Wrap(provider.NewModelClient(prov.BaseURL, prov.APIKey, nil, model.RefusesImages), cfg.BaseRef(ref), ag.UsageMeta(kind))
 
@@ -285,6 +305,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		// stays unloaded.
 		ask = func(context.Context, string, string) error { return ui.ErrNotLoaded }
 	}
+	// tools: {todowrite: true} in the config turns on the tools that are off
+	// by default, in every agent that does not say otherwise.
+	agent.EnableGlobalDefaultOff(defs, ag.Rules)
 	runner := agent.NewRunner(agent.RunnerOptions{
 		Defs: defs, Parent: ag, Store: store, MaxParallel: spring.MaxParallel,
 		Resolve: resolver(cfg, ulog, ag), Ensure: ensureModel(cfg, ask),
@@ -304,12 +327,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 		// Sub-agents start from the plain config, not from BUILD's settings.
 		runner.SetBase(&agent.Base{Tools: ag.Tools, Extra: ag.Extra, Rules: ag.Rules})
 		ui.ApplyDef(ag, *buildDef)
+	} else {
+		// Without a build agent only the config's tools map applies.
+		plain := []agents.Def{{}}
+		agent.EnableGlobalDefaultOff(plain, ag.Rules)
+		ag.Tools = tool.NewRegistry(agent.FilterTools(ag.Tools.List(), plain[0].Tools)...)
 	}
 
 	if printMode {
 		printNotes(stderr, notes)
 		instrNotes.set(func(n string) { fmt.Fprintln(stderr, oneLine(n)) })
 		compNotes.set(func(n string) { fmt.Fprintln(stderr, oneLine(n)) })
+		stallNotes.set(func(n string) { fmt.Fprintln(stderr, oneLine(n)) })
+		lspNotes.set(func(n string) { fmt.Fprintln(stderr, oneLine(n)) })
 		waitWindow(cfg, wins, ref)
 		loader.Start(context.Background()) // the URLs load while the servers connect
 		ulog.OnError(func(err error) { fmt.Fprintln(stderr, oneLine("usage log: "+err.Error())) })
@@ -369,12 +399,45 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ulog.OnError(func(err error) { prog.Send(ui.NoteMsg(oneLine("usage log: " + err.Error()))) })
 	instrNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
 	compNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
+	stallNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
+	lspNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
 	// Model-written titles are for the interactive session only: --print
 	// would wait for the request or cut it off.
 	ag.Titles = cfg.Titles
 	ag.TitleModel = titleModel(cfg, ulog, defs)
 	ag.OnTitle = func() { prog.Send(ui.TitleMsg{}) }
-	if _, err := prog.Run(); err != nil {
+	// A closed terminal (SIGHUP) or a SIGTERM must not leave background jobs
+	// or language servers behind: ask the program to quit so the deferred
+	// shutdown runs, and if that stalls, stop them here and exit.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP, syscall.SIGTERM)
+	defer signal.Stop(hup)
+	var hupMu sync.Mutex
+	var hupSig syscall.Signal
+	go func() {
+		s, ok := <-hup
+		if !ok {
+			return
+		}
+		hupMu.Lock()
+		hupSig, _ = s.(syscall.Signal)
+		got := hupSig
+		hupMu.Unlock()
+		prog.Quit()
+		time.Sleep(4 * time.Second)
+		ag.Jobs.StopAll()
+		ag.Jobs.Cleanup()
+		ag.LSP.Stop()
+		os.Exit(128 + int(got))
+	}()
+	_, err = prog.Run()
+	hupMu.Lock()
+	got := hupSig
+	hupMu.Unlock()
+	if got != 0 {
+		return 128 + int(got)
+	}
+	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitRuntime
 	}
@@ -436,7 +499,10 @@ func (s *noteSink) send(notes []string) {
 // parentTools are the main agent's tools: the builtins, the skill tool when
 // a skill is enabled, and the subagent tool when there is a sub-agent.
 func parentTools(r *agent.Runner, on []skills.Skill) []tool.Tool {
-	ts := tool.Builtins()
+	ts := append(tool.Builtins(), tool.NewTodo()) // off unless a tools map names it
+	ts = append(ts, tool.NewWebFetch())
+	ts = append(ts, tool.NewPatch())    // sent instead of edit and write to the models that use it: see agent/policy.go
+	ts = append(ts, tool.NewQuestion()) // not sent to runs without a user: see Agent.Interactive
 	if len(on) > 0 {
 		ts = append(ts, skills.NewTool(on))
 	}
@@ -558,13 +624,13 @@ func runPrint(ctx context.Context, ag *agent.Agent, r *agent.Runner, prompt stri
 	}
 }
 
-// interruptible returns a context cancelled by the first SIGINT or SIGTERM
+// interruptible returns a context cancelled by the first SIGINT, SIGTERM or SIGHUP
 // and a function giving that signal (0 if none came). After the first signal
 // the default action is restored, so a second one ends the process.
 func interruptible() (context.Context, func() syscall.Signal) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ch := make(chan os.Signal, 1)
-	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	var mu sync.Mutex
 	var got syscall.Signal
 	go func() {
@@ -645,4 +711,13 @@ func firstNonEmpty(ss ...string) string {
 		}
 	}
 	return ""
+}
+
+// lspServers is the config's servers as the manager takes them.
+func lspServers(c config.LSPSettings) []lsp.ServerConfig {
+	out := make([]lsp.ServerConfig, 0, len(c.Servers))
+	for _, s := range c.Servers {
+		out = append(out, lsp.ServerConfig{Name: s.Name, Command: s.Command, Extensions: s.Extensions, Env: s.Env, Init: s.Init})
+	}
+	return out
 }

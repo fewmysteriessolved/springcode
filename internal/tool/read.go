@@ -27,6 +27,11 @@ func (readTool) Requests(c Context, args json.RawMessage) ([]permission.Request,
 		return nil, err
 	}
 	pl := locate(c.Dir, a.Path)
+	if c.Jobs != nil && pl.written == "" && c.Jobs.IsLog(pl.abs) {
+		// The log of a background job the model started: outside the
+		// project, but springcode wrote it for the model to read.
+		return fileRequests(c, pl, "read", false), nil
+	}
 	return pathRequests(c, pl, fileRequests(c, pl, "read", false)...), nil
 }
 

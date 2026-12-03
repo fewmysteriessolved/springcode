@@ -95,6 +95,7 @@ type line struct {
 	Finish  *struct{}   `json:"finish,omitempty"`
 	Commit  *struct{}   `json:"commit,omitempty"`
 	Snap    *Snap       `json:"snap,omitempty"`
+	Todo    *todoRec    `json:"todo,omitempty"`
 }
 
 func toRec(m provider.Message) msgRec {

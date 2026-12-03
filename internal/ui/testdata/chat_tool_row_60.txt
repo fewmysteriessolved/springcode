@@ -1,0 +1,11 @@
+▌ read it                                                   
+
+  ✓ Read main.go
+
+     package main                                           
+                                                            
+     func main() {}                                         
+
+  It is empty.
+
+  ◇ m via p 2s

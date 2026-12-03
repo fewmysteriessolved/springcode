@@ -19,12 +19,13 @@ import (
 
 // doc is one config file that exists.
 type doc struct {
-	path   string
-	spring bool // a springcode file
-	global bool
-	uiOnly bool // only its UI keys count, for the config source
-	data   []byte
-	std    []byte // data as plain JSON, every byte at the offset it had in data
+	path     string
+	spring   bool // a springcode file
+	global   bool
+	uiOnly   bool     // only its UI keys count, for the config source
+	tuiNotes []string // notes about the `tui` and `stall_check` blocks, which /config shows
+	data     []byte
+	std      []byte // data as plain JSON, every byte at the offset it had in data
 	// Set by parse: the file without its bad values, as written (raw) and
 	// expanded (tree). The model and a list of skills are not in tree.
 	raw, tree map[string]any

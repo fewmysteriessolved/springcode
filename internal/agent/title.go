@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"github.com/fewmysteriessolved/springcode/internal/compact"
 	"regexp"
 	"strings"
 	"time"
@@ -82,7 +83,7 @@ func (a *Agent) nameSession(j titleJob) {
 	}
 	req := provider.Request{Model: model, Messages: []provider.Message{
 		{Role: provider.System, Content: prompts.Title()},
-		{Role: provider.User, Content: "Here is the first message of the conversation:\n\n<message>\n" + text + "\n</message>\n\nReply with only the title."},
+		{Role: provider.User, Content: "Here is the first message of the conversation:\n\n" + compact.Wrap(compact.TagMessage, text) + "\n\nReply with only the title."},
 	}}
 	ch, err := p.Stream(ctx, req)
 	if err != nil {

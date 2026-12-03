@@ -92,6 +92,11 @@ func (a *app) state() panel.State {
 	}
 	s.ProviderName, s.ModelName = a.modelNames()
 	s.SessionTitle = a.sessionTitle
+	if a.deps.Agent != nil && a.deps.Agent.Session != nil {
+		for _, t := range a.deps.Agent.Session.Todos() {
+			s.Todos = append(s.Todos, panel.Todo{Content: t.Content, Status: t.Status})
+		}
+	}
 	if a.deps.Agent != nil {
 		s.Dir = a.deps.Agent.Dir
 	}
@@ -136,6 +141,9 @@ func (a *app) sidebarView(height int) string {
 			continue
 		}
 		body := sec.View(s, inner)
+		if body == "" {
+			continue // a section with nothing to show is left out
+		}
 		if t := sec.Title(); t != "" {
 			title := styleDim.Render(t)
 			if rest := inner - lipgloss.Width(t); rest > 1 { // dim rule after the title

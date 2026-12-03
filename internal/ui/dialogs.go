@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
+	"github.com/fewmysteriessolved/springcode/internal/compact"
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
@@ -29,8 +30,9 @@ import (
 // time, oldest first.
 type permDialog struct {
 	ev         agent.PermissionEvent
-	sub, agent string   // sub-agent ID and name; "" for the main agent
-	load       *LoadAsk // set for a load prompt
+	sub, agent string          // sub-agent ID and name; "" for the main agent
+	load       *LoadAsk        // set for a load prompt
+	q          *questionDialog // set for the question tool's dialog
 	// armed is false while the user is still typing: keys go to the input
 	// until it is empty and armDelay has passed since the last key.
 	armed bool
@@ -91,6 +93,8 @@ func (a *app) stale(p *permDialog) bool {
 func (p *permDialog) deny() {
 	if p.load != nil {
 		p.load.Reply <- false
+	} else if p.q != nil {
+		p.q.ev.Reply <- agent.QuestionReply{Dismissed: true}
 	} else {
 		p.ev.Reply <- false
 	}
@@ -104,23 +108,39 @@ const (
 	dlgSessions
 	dlgMessages
 	dlgFork
+	dlgShells
 )
 
 // listDialog is the model picker or the session list.
 type listDialog struct {
 	kind         dialogKind
-	list         list.Model
+	list         list.Model // shows only the rows that match filter
+	title        string
+	all          []list.Item // every row, unfiltered
+	filter       string
 	deleteTarget *session.Meta
+	stopTarget   *tool.JobInfo // /shells: the running job the user may stop
 }
 
 // pickItem is one provider/model entry in the picker.
 type pickItem struct {
 	ref       string // provider/model
 	provider  string // provider display name
+	modelID   string // the model's id at the provider
 	supported bool
 }
 
-func (p pickItem) FilterValue() string { return p.ref }
+// FilterValue is what typing in the picker matches: the ref (provider id and
+// model name), the model id and the provider's display name.
+func (p pickItem) FilterValue() string { return p.ref + " " + p.modelID + " " + p.provider }
+
+// shellItem is one background shell job in /shells.
+type shellItem struct {
+	info    tool.JobInfo
+	current bool // the job belongs to the open session
+}
+
+func (s shellItem) FilterValue() string { return s.info.ID + " " + s.info.State + " " + s.info.Command }
 
 // sessionItem is one stored session.
 type sessionItem struct{ meta session.Meta }
@@ -139,7 +159,7 @@ func (a *app) openFork() tea.Cmd {
 	}
 	var items []list.Item
 	for _, row := range ag.Session.History() {
-		if row.Compaction == nil && row.Message.Role == provider.User && !strings.HasPrefix(row.Message.Content, "<background-result") {
+		if row.Compaction == nil && row.Message.Role == provider.User && !isHarnessMessage(row.Message.Content) {
 			items = append(items, messageItem{row.N, strings.Join(strings.Fields(row.Message.Content), " ")})
 		}
 	}
@@ -165,7 +185,7 @@ func (a *app) openMessages(query string) tea.Cmd {
 		items = append(items, messageItem{i, role + ": " + strings.Join(strings.Fields(it.text), " ")})
 	}
 	w, h := a.dialogSize()
-	a.dlg = newListDialog(dlgMessages, "Messages · / to filter", items, w, h)
+	a.dlg = newListDialog(dlgMessages, "Messages", items, w, h)
 	return nil
 }
 
@@ -194,6 +214,18 @@ func (listDelegate) Render(w io.Writer, m list.Model, index int, it list.Item) {
 		} else {
 			row = styleDim.Render(v.ref + "  not supported yet")
 		}
+	case shellItem:
+		state := v.info.State
+		if v.info.Running {
+			state = styleSpin.Render(state)
+		} else {
+			state = styleDim.Render(state)
+		}
+		other := ""
+		if !v.current {
+			other = "  " + styleDim.Render("session "+shortID(v.info.Session))
+		}
+		row = v.info.ID + other + "  " + state + "  " + styleDim.Render(fmtElapsed(v.info.Elapsed)) + "  " + truncate(oneLine(v.info.Command), 60)
 	case sessionItem:
 		title := v.meta.Title
 		if title == "" {
@@ -213,9 +245,96 @@ func newListDialog(kind dialogKind, title string, items []list.Item, w, h int) *
 	l.Title = title
 	l.SetShowStatusBar(false)
 	l.SetShowHelp(false)
-	l.SetFilteringEnabled(true)
+	l.SetFilteringEnabled(false) // typing is handled by listDialog.refilter
 	l.Styles.Title = lipgloss.NewStyle().Foreground(colHighlight).Bold(true)
-	return &listDialog{kind: kind, list: l}
+	return &listDialog{kind: kind, list: l, title: title, all: items}
+}
+
+// refilter shows the rows that match the typed filter, puts the cursor on the
+// first and shows the filter in the title.
+func (d *listDialog) refilter() {
+	d.list.SetItems(filterItems(d.all, d.filter))
+	d.list.Select(0)
+	d.list.Title = d.title
+	if d.filter != "" {
+		d.list.Title += " · filter: " + d.filter + "█"
+	}
+}
+
+// typed edits the filter for one key; false when the key is not for the filter.
+func (d *listDialog) typed(m tea.KeyMsg) bool {
+	switch {
+	case m.Type == tea.KeyBackspace:
+		if r := []rune(d.filter); len(r) > 0 {
+			d.filter = string(r[:len(r)-1])
+			d.refilter()
+		}
+		return true
+	case m.Type == tea.KeySpace:
+		if d.filter == "" {
+			return true
+		}
+		d.filter += " "
+	case m.Type == tea.KeyRunes && !m.Alt:
+		for _, r := range m.Runes {
+			if unicode.IsGraphic(r) {
+				d.filter += string(r)
+			}
+		}
+	default:
+		return false
+	}
+	d.refilter()
+	return true
+}
+
+// view is the dialog's text: the list, or "no matches".
+func (d *listDialog) view() string {
+	if d.filter != "" && len(d.list.Items()) == 0 {
+		return d.list.Styles.Title.Render(d.list.Title) + "\n\nno matches"
+	}
+	return d.list.View()
+}
+
+// rowAt is the index (into the visible rows) of the row at screen (x, y), or
+// -1. The box is centred on a w by h screen.
+func (d *listDialog) rowAt(w, h, x, y int) int {
+	box := styleDialog.Render(d.view())
+	bw, bh := lipgloss.Size(box)
+	x0, y0 := (w-bw)/2, (h-bh)/2
+	// inside the border and padding, under the title and its blank line
+	top := y0 + 1 + styleDialog.GetPaddingTop() + 2
+	left := x0 + 1 + styleDialog.GetPaddingLeft()
+	if x < left || x >= x0+bw-1-styleDialog.GetPaddingRight() || y < top {
+		return -1
+	}
+	start := d.list.Paginator.Page * d.list.Paginator.PerPage
+	i := start + y - top
+	if y-top >= d.list.Paginator.PerPage || i >= len(d.list.Items()) {
+		return -1
+	}
+	return i
+}
+
+// onListMouse handles the wheel and a click while the list shows.
+func (a *app) onListMouse(m tea.MouseMsg) tea.Cmd {
+	d := a.dlg
+	if d.deleteTarget != nil || d.stopTarget != nil {
+		return nil
+	}
+	switch {
+	case m.Button == tea.MouseButtonWheelUp:
+		d.list.CursorUp()
+	case m.Button == tea.MouseButtonWheelDown:
+		d.list.CursorDown()
+	case m.Button == tea.MouseButtonLeft && m.Action == tea.MouseActionPress:
+		if i := d.rowAt(a.width, a.height, m.X, m.Y); i >= 0 {
+			d.list.Select(i)
+			_, cmd := a.chooseListItem()
+			return cmd
+		}
+	}
+	return nil
 }
 
 var styleDialog = lipgloss.NewStyle().
@@ -242,10 +361,12 @@ func (a *app) dialogView() string {
 	var box string
 	switch {
 	case a.dlg != nil:
-		if target := a.dlg.deleteTarget; target != nil {
+		if target := a.dlg.stopTarget; target != nil {
+			box = styleDialog.Render("Stop shell " + target.ID + " (" + truncate(oneLine(target.Command), 40) + ")?\n[y] stop   [n/esc] cancel")
+		} else if target := a.dlg.deleteTarget; target != nil {
 			box = styleDialog.Render("Delete session " + target.ID + " and all its sub-agent sessions?\n[y] delete   [n/esc] cancel")
 		} else {
-			box = styleDialog.Render(a.dlg.list.View())
+			box = styleDialog.Render(a.dlg.view())
 		}
 	case a.mcpv != nil:
 		box = a.mcpViewBox()
@@ -273,6 +394,9 @@ const unarmedLine = "(finish typing — answer when the input is empty)"
 func (a *app) permView() string {
 	if a.perm == nil {
 		return ""
+	}
+	if a.perm.q != nil {
+		return a.questionView()
 	}
 	rows, _ := a.permRows()
 	if !a.perm.armed {
@@ -534,6 +658,9 @@ func (a *app) remember(p *permDialog) error {
 }
 
 func (a *app) onPermissionKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if a.perm.q != nil {
+		return a.onQuestionKey(m)
+	}
 	switch m.String() {
 	case "y":
 		return a, a.answerPermission(true, false)
@@ -583,7 +710,7 @@ func (a *app) openPicker() {
 			pname = pid
 		}
 		for _, n := range names {
-			items = append(items, pickItem{ref: pid + "/" + n, provider: pname, supported: p.Supported})
+			items = append(items, pickItem{ref: pid + "/" + n, provider: pname, modelID: p.Models[n].ModelID, supported: p.Supported})
 		}
 	}
 	w, h := a.dialogSize()
@@ -612,7 +739,7 @@ func (a *app) openSessions() {
 		items = append(items, sessionItem{meta: m})
 	}
 	w, h := a.dialogSize()
-	a.dlg = newListDialog(dlgSessions, "Sessions · / filter · ctrl+d delete", items, w, h)
+	a.dlg = newListDialog(dlgSessions, "Sessions · ctrl+d delete", items, w, h)
 }
 
 // mcpChanged follows a change of MCP servers: between turns the context
@@ -665,6 +792,21 @@ func (a *app) onMCP(m mcpMsg) tea.Cmd {
 }
 
 func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if target := a.dlg.stopTarget; target != nil {
+		switch m.String() {
+		case "esc", "n", "ctrl+c":
+			a.dlg.stopTarget = nil
+		case "y":
+			a.dlg.stopTarget = nil
+			if jobs := a.jobs(); jobs != nil {
+				if err := jobs.Stop(target.Session, target.ID); err != nil {
+					a.note("✗ " + err.Error())
+				}
+			}
+			a.refreshShells()
+		}
+		return a, nil
+	}
 	if target := a.dlg.deleteTarget; target != nil {
 		switch m.String() {
 		case "esc", "n", "ctrl+c":
@@ -688,31 +830,40 @@ func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return a, nil
 	}
-	l := &a.dlg.list
-	filtering := l.FilterState() == list.Filtering
+	d := a.dlg
+	l := &d.list
 	switch m.String() {
-	case "ctrl+d":
-		if selected, ok := l.SelectedItem().(sessionItem); ok && !filtering {
-			a.dlg.deleteTarget = &selected.meta
-			return a, nil
-		}
 	case "ctrl+c":
 		a.closeList()
 		return a, nil
 	case "esc":
-		// While a filter is typed or applied, esc clears it; only then does it close.
-		if l.FilterState() == list.Unfiltered {
+		// A typed filter is cleared first; only then does esc close.
+		if d.filter == "" {
 			a.closeList()
 			return a, nil
 		}
+		d.filter = ""
+		d.refilter()
 	case "enter":
-		if !filtering {
+		if len(l.Items()) > 0 {
 			return a.chooseListItem()
 		}
+	case "ctrl+d":
+		if selected, ok := l.SelectedItem().(sessionItem); ok {
+			d.deleteTarget = &selected.meta
+		}
+	case "up", "ctrl+p":
+		l.CursorUp()
+	case "down", "ctrl+n":
+		l.CursorDown()
+	case "pgup", "pgdown", "home", "end":
+		var cmd tea.Cmd
+		*l, cmd = l.Update(m)
+		return a, cmd
+	default:
+		d.typed(m)
 	}
-	var cmd tea.Cmd
-	*l, cmd = l.Update(m)
-	return a, cmd
+	return a, nil
 }
 
 // closeList closes the list dialog; a default-model pick returns to /config.
@@ -765,6 +916,14 @@ func (a *app) chooseListItem() (tea.Model, tea.Cmd) {
 	case sessionItem:
 		a.dlg = nil
 		a.resume(v.meta.ID)
+	case shellItem:
+		if v.info.Running {
+			info := v.info
+			a.dlg.stopTarget = &info
+		} else {
+			a.dlg = nil
+			a.note(fmt.Sprintf("shell %s %s after %s: %s", v.info.ID, v.info.State, fmtElapsed(v.info.Elapsed), v.info.Path))
+		}
 	}
 	return a, nil
 }
@@ -901,6 +1060,16 @@ func (b *itemBuilder) add(m provider.Message) {
 	}
 	switch m.Role {
 	case provider.User:
+		if reason, ok := compact.StallReason(m.Content); ok {
+			// The harness's note after a stalled turn, not typed.
+			b.out = append(b.out, &item{kind: itemNote, text: stallLabel(reason)})
+			return
+		}
+		if line, ok := backgroundShell(m.Content); ok {
+			// A background job's notice handed to the model, not typed.
+			b.out = append(b.out, &item{kind: itemNote, text: line})
+			return
+		}
 		if name, ok := backgroundResult(m.Content); ok {
 			// A sub-agent's result handed to the model, not typed.
 			b.out = append(b.out, &item{kind: itemNote, text: "◆ " + name + " result"})
@@ -932,4 +1101,26 @@ func backgroundResult(content string) (string, bool) {
 	}
 	name, _, ok := strings.Cut(content[len(prefix):], `"`)
 	return name, ok
+}
+
+// backgroundShell reports whether a stored user message is a background
+// shell job's notice, and its first line.
+func backgroundShell(content string) (string, bool) {
+	rest, ok := strings.CutPrefix(content, `<background-result shell="`)
+	if !ok {
+		return "", false
+	}
+	_, rest, ok = strings.Cut(rest, `">`)
+	if !ok {
+		return "", false
+	}
+	line, _, _ := strings.Cut(rest, "\n")
+	return strings.TrimSuffix(line, "</background-result>"), true
+}
+
+// isHarnessMessage reports whether a stored user message was written by the
+// harness (a report or a stall note) and not typed.
+func isHarnessMessage(content string) bool {
+	_, stall := compact.StallReason(content)
+	return stall || strings.HasPrefix(content, "<background-result")
 }

@@ -3,10 +3,12 @@ package ui
 import (
 	"errors"
 	"fmt"
+	"github.com/fewmysteriessolved/springcode/internal/lsp"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -369,8 +371,8 @@ func (a *app) openConfig() {
 }
 
 var (
-	sectionToggles = []string{"session", "model", "context", "files", "agents", "mcp"}
-	sectionOrder   = []string{"logo", "session", "model", "context", "files", "agents", "mcp"}
+	sectionToggles = []string{"session", "model", "context", "files", "todo", "agents", "mcp"}
+	sectionOrder   = []string{"logo", "session", "model", "context", "files", "todo", "agents", "mcp"}
 	minWidths      = []int{80, 100, 120, 140}
 	sourceCycle    = []string{config.SourceBoth, config.SourceOpencode, config.SourceSpringcode}
 	ruleCycle      = []string{permission.Allow, permission.Ask, permission.Deny}
@@ -414,6 +416,7 @@ func (a *app) configRows() []cfgRow {
 		cfgRow{"Sidebar min width", fmt.Sprint(a.deps.Spring.SidebarMinWidth), (*app).cycleMinWidth},
 		cfgRow{"Bottom bar", bar, (*app).toggleBar},
 	)
+	rows = append(rows, cfgRow{"Tool todowrite", a.todoState(), (*app).todoHelp})
 	for _, action := range config.SwitchActions {
 		value, file := a.rule(action)
 		if file != "" {
@@ -421,9 +424,38 @@ func (a *app) configRows() []cfgRow {
 		}
 		rows = append(rows, cfgRow{"Approve " + action, value, func(a *app) tea.Cmd { return a.cycleRule(action) }})
 	}
+	rows = append(rows,
+		cfgRow{"Tool output", a.chat.toolOut.mode(), (*app).tuiHelp},
+		cfgRow{"Tool output lines", strconv.Itoa(a.chat.toolOut.capLines()), (*app).tuiHelp},
+	)
+	rows = append(rows, cfgRow{"Stall check", a.stallState(), (*app).stallHelp})
+	rows = append(rows, a.lspRows()...)
 	rows = append(rows, cfgRow{"MCP servers", fmt.Sprintf("%d configured", len(a.mcpStatuses())),
 		func(a *app) tea.Cmd { a.openMCP(); return nil }})
 	return rows
+}
+
+// todoState is whether the todowrite tool is offered to the main agent. It
+// is off unless a tools map names it true.
+func (a *app) todoState() string {
+	if ag := a.deps.Agent; ag != nil && ag.Tools != nil {
+		if _, ok := ag.Tools.Get("todowrite"); ok {
+			return "on"
+		}
+	}
+	return "off"
+}
+
+func (a *app) todoHelp() tea.Cmd {
+	a.cfgv.msg = `todowrite is off by default: set "tools": {"todowrite": true} in the config file, or in an agent's tools`
+	return nil
+}
+
+// tuiHelp is the action of the tool output rows: they are set in the config
+// file, under "tui".
+func (a *app) tuiHelp() tea.Cmd {
+	a.cfgv.msg = `set "tui": {"tool_output": collapsed|expanded|errors, "tool_output_lines": N} in the config file`
+	return nil
 }
 
 func contains(xs []string, s string) bool {
@@ -677,6 +709,9 @@ func (a *app) configViewBox() string {
 		out = append(out, truncate(line, w))
 	}
 	out = append(out, "")
+	for _, n := range a.deps.Spring.TUINotes {
+		out = append(out, styleDim.Render(truncate("note: "+n, w)))
+	}
 	if a.cfgv.msg != "" {
 		out = append(out, truncate(a.cfgv.msg, w))
 	}
@@ -831,4 +866,49 @@ func (a *app) skillsViewBox() string {
 	}
 	rows = append(rows, styleDim.Render("space on/off · esc close"))
 	return styleDialog.Width(w + 6).Render(strings.Join(rows, "\n"))
+}
+
+// stallState is the effective stall_check: off, or on with its model and
+// retries.
+func (a *app) stallState() string {
+	ag := a.deps.Agent
+	if ag == nil || !ag.Stall.Enabled {
+		return "off"
+	}
+	model := "session model"
+	if a.deps.Config != nil && a.deps.Config.Stall.Model != "" {
+		model = a.deps.Config.Stall.Model
+	}
+	return fmt.Sprintf("on (%s, %s)", model, plural(ag.Stall.MaxRetries, "retry", "retries"))
+}
+
+// stallHelp is the action of the stall check row: it is set in the config
+// file, under "stall_check".
+func (a *app) stallHelp() tea.Cmd {
+	a.cfgv.msg = `set "stall_check": {"enabled": true, "model": "provider/model", "max_retries": 0 to 3} in the config file`
+	return nil
+}
+
+// lspRows is one row per language server with its state, or one row saying
+// they are off.
+func (a *app) lspRows() []cfgRow {
+	var st []lsp.Status
+	if ag := a.deps.Agent; ag != nil {
+		st = ag.LSP.Status()
+	}
+	if len(st) == 0 {
+		return []cfgRow{{"LSP", "off", (*app).lspHelp}}
+	}
+	rows := make([]cfgRow, 0, len(st))
+	for _, s := range st {
+		rows = append(rows, cfgRow{"LSP " + s.Name, s.State, (*app).lspHelp})
+	}
+	return rows
+}
+
+// lspHelp is the action of the LSP rows: servers are set in the config file,
+// under "lsp".
+func (a *app) lspHelp() tea.Cmd {
+	a.cfgv.msg = `set "lsp": false, or {"name": {"command": [...], "extensions": [".ext"]}} (add "disabled": true to remove one) in the config file`
+	return nil
 }

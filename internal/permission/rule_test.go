@@ -45,7 +45,7 @@ func TestMatch(t *testing.T) {
 func TestNormalizeAction(t *testing.T) {
 	for in, want := range map[string]string{
 		"bash": "shell", "write": "edit", "patch": "edit", "apply_patch": "edit",
-		"task": "subagent", "edit": "edit", "github_search": "github_search", "*": "*",
+		"task": "subagent", "todo": "todowrite", "todowrite": "todowrite", "edit": "edit", "github_search": "github_search", "*": "*",
 	} {
 		if got := NormalizeAction(in); got != want {
 			t.Errorf("%s: got %s want %s", in, got, want)

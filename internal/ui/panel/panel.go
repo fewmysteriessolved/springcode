@@ -40,6 +40,13 @@ type SubAgent struct {
 	Tokens int
 }
 
+// Todo is one entry of the session's todo list; Status is pending,
+// in_progress, completed or cancelled.
+type Todo struct {
+	Content string
+	Status  string
+}
+
 // State is a snapshot of everything a section or status item may render.
 type State struct {
 	ProviderName, ModelName string
@@ -56,6 +63,7 @@ type State struct {
 	Speed                   Speed
 	MCPs                    []MCPServer
 	Agents                  []SubAgent // in launch order
+	Todos                   []Todo     // the session's todo list; empty when there is none
 	OtherRequests           int        // tokens of the summary requests of this session's visible compactions
 }
 

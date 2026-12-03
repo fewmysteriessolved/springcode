@@ -1,1 +1,1 @@
-Plan mode: analyse the code and propose a plan. Do not change files; edit and write are unavailable.
+Plan mode: analyse the code and propose a plan. Do not change files${IF:edit}; ${TOOL:edit} and ${TOOL:write} are unavailable${END}.

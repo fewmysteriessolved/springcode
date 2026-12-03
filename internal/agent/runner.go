@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/fewmysteriessolved/springcode/internal/compact"
 	"path"
 	"sort"
 	"strings"
@@ -236,11 +237,14 @@ func (r *Runner) StartWith(ctx context.Context, def, description, prompt, sessio
 		Model:    model,
 		Tools:    tool.NewRegistry(filterTools(tools.List(), allowed)...),
 		Rules:    rules.With(d.Rules),
-		Session:  sess,
-		Dir:      p.Dir,
-		Project:  p.Project,
-		Plan:     p.Plan,
-		Prompt:   d.Prompt,
+		// The config's choice of file tools holds for sub-agents too.
+		ToolSwitches: p.ToolSwitches,
+		Session:      sess,
+		Dir:          p.Dir,
+		Project:      p.Project,
+		Plan:         p.Plan,
+		LSP:          p.LSP,
+		Prompt:       d.Prompt,
 
 		Instructions: p.Instructions,
 		Steps:        d.Steps,
@@ -501,7 +505,7 @@ func (r *Runner) finishLocked(c *child, state, rep string, err error) {
 	}
 	r.results = append(r.results, Report{Step: c.step, Message: provider.Message{
 		Role:    provider.User,
-		Content: `<background-result agent="` + c.def.Name + `" id="` + c.id + `">` + rep + `</background-result>`,
+		Content: compact.BackgroundResult(c.def.Name, c.id, rep),
 	}})
 	r.setState(c, state, err)
 	if state != StateCancelled {
@@ -708,8 +712,46 @@ func FilterTools(ts []tool.Tool, tools map[string]bool) []tool.Tool {
 	return filterTools(ts, toolsMap(tools))
 }
 
+// EnableGlobalDefaultOff turns on, in each agent definition, the tools that
+// are off by default and that the global config's tools map names with true
+// (todowrite), unless the definition's own tools map says something about
+// them. Call it once on the definitions before they are used.
+func EnableGlobalDefaultOff(defs []agents.Def, rules permission.Rules) {
+	for _, name := range tool.DefaultOff {
+		by := rules.Deciding(name)
+		if by.Source == "" || by.Action != name || by.Effect != permission.Allow {
+			continue // not named by the config, or not turned on
+		}
+		for i := range defs {
+			if mentions(defs[i].Tools, name) {
+				continue
+			}
+			if defs[i].Tools == nil {
+				defs[i].Tools = map[string]bool{}
+			}
+			defs[i].Tools[name] = true
+		}
+	}
+}
+
+// mentions reports whether a tools map has an entry for name: its own or a
+// glob that covers it.
+func mentions(tools map[string]bool, name string) bool {
+	for p := range tools {
+		if strings.ContainsAny(p, "*?[") {
+			if ok, _ := path.Match(p, name); ok {
+				return true
+			}
+		} else if permission.NormalizeAction(p) == name {
+			return true
+		}
+	}
+	return false
+}
+
 // toolsMap applies an agent's tools map: an exact name wins, then the
-// longest matching glob ("mcp_*"); tools not named stay on. Names are
+// longest matching glob ("mcp_*"); tools not named stay on, except those
+// that are off by default (tool.DefaultOff), which only their own name turns on. Names are
 // opencode's: bash is shell, write, edit, patch and apply_patch are the
 // edit tools (edit and write), task is subagent. Several spellings of one
 // tool in the map leave it off if any of them does.
@@ -741,6 +783,9 @@ func toolsMap(tools map[string]bool) func(string) bool {
 		if on, ok := exact[permission.NormalizeAction(name)]; ok {
 			return on
 		}
+		if tool.IsDefaultOff(name) {
+			return false // only its own name turns it on, not "*" or a glob
+		}
 		for _, p := range pats {
 			if ok, _ := path.Match(p, name); ok {
 				return globs[p]
@@ -768,4 +813,12 @@ func (r *Runner) agentOf(id string) string {
 		return c.def.Name
 	}
 	return ""
+}
+
+// Busy reports whether a sub-agent runs or waits to run: the parent's turn
+// may end while it works, and its report starts a later turn.
+func (r *Runner) Busy() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.running > 0 || len(r.queue) > 0
 }

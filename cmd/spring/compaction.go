@@ -141,3 +141,26 @@ func waitWindow(cfg *config.Config, wins *tokens.Windows, ref string) {
 	case <-t.C:
 	}
 }
+
+// stallModel is where the stall check is asked: stall_check.model, else nil,
+// which is the current model. A model that cannot be used (unknown, not
+// supported, not loaded in LM Studio) gives the current model, with one note
+// when it is unknown or not supported. It never loads a model.
+func stallModel(cfg *config.Config, ulog *usage.Log, note func(string)) func() (provider.Provider, string) {
+	ref := cfg.Stall.Model
+	if ref == "" {
+		return nil
+	}
+	var once sync.Once
+	return func() (provider.Provider, string) {
+		p, m, ok, err := sideModel(cfg, ref)
+		if err != nil {
+			once.Do(func() { note("stall check: " + err.Error() + "; using the current model") })
+			return nil, ""
+		}
+		if !ok {
+			return nil, ""
+		}
+		return ulog.Wrap(provider.NewModelClient(p.BaseURL, p.APIKey, nil, m.RefusesImages), cfg.BaseRef(ref), nil), m.ModelID // the request brings its own meta (usage.WithMeta)
+	}
+}

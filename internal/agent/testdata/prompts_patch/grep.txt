@@ -1,0 +1,1 @@
+Search file contents using a regular expression or literal text. Use it to locate code, symbols, or text, and narrow searches with path or include. Returns file:line: text for each match.

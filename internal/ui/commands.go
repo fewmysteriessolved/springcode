@@ -10,6 +10,8 @@ import (
 	osc52 "github.com/aymanbagabas/go-osc52/v2"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/fewmysteriessolved/springcode/internal/lsp"
 )
 
 // command is one entry of the slash list and the ctrl+p menu. Adding a
@@ -79,6 +81,7 @@ func commandList() []command {
 		{Name: "permissions", Desc: "saved always answers",
 			Run: func(a *app) tea.Cmd { a.openPermissions(); return nil }},
 		{Name: "stats", Aliases: []string{"usage"}, Desc: "usage statistics", Run: (*app).openStats},
+		{Name: "shells", Desc: "background shell jobs: list and stop", Run: (*app).openShells},
 		{Name: "skills", Desc: "turn skills on or off",
 			Run: func(a *app) tea.Cmd { a.openSkills(); return nil }},
 		{Name: "copy", Desc: "copy the last answer", Run: (*app).copyLast},
@@ -148,7 +151,7 @@ func (a *app) runSlashArgs(text string) (tea.Cmd, bool) {
 
 func helpText() string {
 	var b strings.Builder
-	b.WriteString("keys: enter send · alt+enter newline · tab mode · esc stop turn · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\nagents: tab cycles build, plan and primary agents · @name <task> runs a sub-agent · esc when idle stops the ones the model started\napproval: shift+tab auto/manual, also while a turn runs\ncommands:")
+	b.WriteString("keys: enter send · alt+enter newline · tab mode · esc stop turn · ctrl+p commands · ctrl+o model · ctrl+s sessions · ctrl+c stop / quit (twice)\nchat: drag to select and copy · click a row to open it · type in a list to filter it\nagents: tab cycles build, plan and primary agents · @name <task> runs a sub-agent · esc when idle stops the ones the model started\napproval: shift+tab auto/manual, also while a turn runs\ncommands:")
 	for _, c := range commandList() {
 		b.WriteString("\n  /" + c.Name + "  " + c.Desc)
 		if c.Name == "undo" {
@@ -163,8 +166,12 @@ func (a *app) quit() tea.Cmd {
 	if a.cancel != nil {
 		a.cancel()
 	}
-	r, ul := a.deps.Runner, a.deps.Usage
-	if r == nil && ul == nil {
+	r, ul, jobs := a.deps.Runner, a.deps.Usage, a.jobs()
+	var lspm *lsp.Manager
+	if a.deps.Agent != nil {
+		lspm = a.deps.Agent.LSP
+	}
+	if r == nil && ul == nil && jobs == nil && lspm == nil {
 		return tea.Quit
 	}
 	// Close cancels every sub-agent and waits for it: off the loop, and
@@ -174,6 +181,12 @@ func (a *app) quit() tea.Cmd {
 		if r != nil {
 			r.CloseWithin(QuitWait)
 		}
+		if jobs != nil {
+			// SIGTERM, SIGKILL after 3 s: no background job outlives us.
+			jobs.StopAll()
+			jobs.Cleanup()
+		}
+		lspm.Stop() // shutdown and exit, kill after 2 s; nil-safe
 		ul.Flush(UsageFlushWait)
 		return tea.QuitMsg{}
 	}

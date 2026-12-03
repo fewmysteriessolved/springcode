@@ -19,15 +19,38 @@ type Context struct {
 	Dir     string
 	Project project.Project
 	Ctx     context.Context
+	// SetTodos stores the session's todo list; nil when nothing keeps it.
+	SetTodos func([]TodoItem) error
+	// Ask puts questions to the user and returns one answer list per
+	// question; nil when there is no user to ask (--print, sub-agents).
+	Ask func(context.Context, []Question) ([][]string, error)
+	// CheckURL evaluates a redirect target of webfetch against the
+	// permission rules without asking: an error (a deny) stops the call, any
+	// other outcome passes, the first hop having been approved. Nil: no check.
+	CheckURL func(url string) error
+	// Jobs runs background shell commands; nil where none may start
+	// (sub-agents).
+	Jobs *Jobs
+	// SessionID is the session the call belongs to (a job's owner).
+	SessionID string
+	// PostWrite is called after edit, write and apply_patch have written a
+	// file (abs is its path, display the path as the call showed it). What
+	// it returns, such as new language-server errors, is appended to the
+	// call's output; "" appends nothing. Nil: no check (plan mode,
+	// sub-agents, LSP off).
+	PostWrite func(ctx context.Context, abs, display string) string
 }
 
 // Result is a tool's outcome. Title is a one-line summary for the chat;
-// Diff is a unified diff, set only by write and edit.
+// Diff is a unified diff, set only by the tools that change files. Files
+// lists the files that exist after a call that wrote them (apply_patch), for
+// whatever checks them afterwards.
 type Result struct {
 	Images []provider.Image
 	Output string
 	Title  string
 	Diff   string
+	Files  []string
 }
 
 type Tool interface {
@@ -123,6 +146,10 @@ func (r *Registry) Source(name string) string {
 
 // List returns the registry's tools in order.
 func (r *Registry) List() []Tool { return append([]Tool(nil), r.order...) }
+
+// Names lists the names of the built-in tools, the ones the prompt texts may
+// name in ${TOOL:...} and ${IF:...}. Later tasks append their tools here.
+var Names = []string{"read", "write", "edit", "glob", "grep", "list", "shell", "skill", "subagent", "todowrite", "question", "webfetch", "apply_patch"}
 
 // Builtins returns all built-in tools in a fixed order.
 func Builtins() []Tool {

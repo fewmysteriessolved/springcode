@@ -1,0 +1,5 @@
+Ask the user questions while you work: to gather preferences or requirements, clarify ambiguous instructions, get a decision on an implementation choice, or offer directions to take.
+
+- A "Type your own answer" option is added automatically; don't add an option for free-form answers.
+- Set `multiple: true` to let the user pick more than one option.
+- If you recommend an option, put it first and end its label with "(Recommended)".

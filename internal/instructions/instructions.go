@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/fewmysteriessolved/springcode/internal/compact"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
 	"github.com/fewmysteriessolved/springcode/internal/project"
 )
@@ -516,9 +518,23 @@ func clean(s string) string {
 func Render(files []File) string {
 	parts := make([]string, len(files))
 	for i, f := range files {
-		parts[i] = "Instructions from: " + permission.Clean(f.Path) + "\n" + f.Content
+		parts[i] = "Instructions from: " + permission.Clean(f.Path) + "\n" + Escape(f.Content)
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+var (
+	harnessTagRe = regexp.MustCompile(compact.TagPattern(compact.HarnessTags))
+	headerRe     = regexp.MustCompile(`(?m)^[ ]*Instructions from:`)
+)
+
+// Escape keeps a file's text from passing as harness framing: the "<" of a
+// harness tag becomes "\<", and a line that looks like a file header gets a
+// backslash in front. Everything else is unchanged. It is not idempotent (a second pass adds
+// another backslash): apply it once, where the text is rendered.
+func Escape(s string) string {
+	s = harnessTagRe.ReplaceAllStringFunc(s, func(m string) string { return `\` + m })
+	return headerRe.ReplaceAllStringFunc(s, func(m string) string { return `\` + m })
 }
 
 // isURL reports whether s is an http or https URL.

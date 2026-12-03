@@ -54,7 +54,7 @@ func TestSlashListFilters(t *testing.T) {
 	}
 	m, _ = newDialogApp(t, nil)
 	m = typeText(m, "/s")
-	if got := names(func() []command { c, _ := m.(*app).slashCmds(); return c }()); got != "sessions,sidebar,statusbar,statusline,stats,skills" {
+	if got := names(func() []command { c, _ := m.(*app).slashCmds(); return c }()); got != "sessions,sidebar,statusbar,statusline,stats,shells,skills" {
 		t.Errorf("/s -> %s", got)
 	}
 	m, _ = newDialogApp(t, nil)

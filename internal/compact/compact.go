@@ -347,7 +347,7 @@ var (
 	objectiveRe = regexp.MustCompile(`(?m)^## Objective`)
 	thinkRe     = regexp.MustCompile(`(?is)<think>.*?</think>`)
 	openThinkRe = regexp.MustCompile(`(?i)<think>`)
-	tagRe       = regexp.MustCompile(`(?i)<(\s*/?\s*(?:summary|conversation-checkpoint)\b)`)
+	tagRe       = regexp.MustCompile(`(?i)<(\s*/?\s*(?:` + tagAlt(CheckpointTags) + `)\b)`)
 )
 
 // accept returns the summary in text, cleaned up, when it has the template's
