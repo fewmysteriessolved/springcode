@@ -5,6 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/fewmysteriessolved/springcode/internal/project"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -366,17 +371,60 @@ func (a *app) atDefs() []agents.Def {
 // input is "@" plus a name being typed.
 func (a *app) atMatches() ([]agents.Def, bool) {
 	v := a.input.Value()
-	if a.deps.Runner == nil || a.perm != nil || !strings.HasPrefix(v, "@") || strings.ContainsAny(v, " \t\n") || v == a.atOff {
+	start := strings.LastIndexFunc(v, unicode.IsSpace) + 1
+	if a.perm != nil || !strings.HasPrefix(v[start:], "@") || v == a.atOff {
 		return nil, false
 	}
-	q := strings.ToLower(v[1:])
+	q := strings.ToLower(v[start+1:])
 	var out []agents.Def
-	for _, d := range a.atDefs() {
-		if strings.HasPrefix(strings.ToLower(d.Name), q) {
-			out = append(out, d)
+	if start == 0 {
+		for _, d := range a.atDefs() {
+			if strings.HasPrefix(strings.ToLower(d.Name), q) {
+				out = append(out, d)
+			}
+		}
+	}
+	if ag := a.deps.Agent; ag != nil && ag.Dir != "" {
+		// The file list loads in the background (loadMentionFiles); until
+		// it arrives the picker shows what is ready.
+		for _, name := range a.mentionFiles {
+			if strings.Contains(strings.ToLower(name), q) {
+				out = append(out, agents.Def{Name: name})
+			}
 		}
 	}
 	return out, true
+}
+
+// mentionFilesMsg carries the project's file list for the @ picker.
+type mentionFilesMsg struct {
+	gen   int
+	dir   string
+	names []string
+}
+
+// loadMentionFiles starts the file scan when the @ picker is open and has no
+// list yet. The scan can take long in a big tree, so it never runs on the UI
+// goroutine.
+func (a *app) loadMentionFiles() tea.Cmd {
+	ag := a.deps.Agent
+	if ag == nil || ag.Dir == "" || a.mentionFiles != nil || a.mentionBusy {
+		return nil
+	}
+	if _, open := a.atMatches(); !open {
+		return nil
+	}
+	a.mentionBusy = true
+	gen, dir := a.mentionGen, ag.Dir
+	return func() tea.Msg { return mentionFilesMsg{gen, dir, fileChoices(dir)} }
+}
+
+func (a *app) onMentionFiles(m mentionFilesMsg) {
+	if m.gen != a.mentionGen || a.deps.Agent == nil || a.deps.Agent.Dir != m.dir {
+		return // the input was sent or the folder changed meanwhile
+	}
+	a.mentionBusy = false
+	a.mentionFiles = append([]string{}, a.frec.rank(m.dir, m.names, a.now())...)
 }
 
 // atView renders the picker above the input; "" when closed or empty.
@@ -418,7 +466,11 @@ func (a *app) onAtKey(m tea.KeyMsg, defs []agents.Def) (tea.Cmd, bool) {
 		if len(defs) == 0 {
 			return nil, false // enter: the unknown agent note
 		}
-		a.input.SetValue("@" + defs[sel].Name + " ")
+		v := a.input.Value()
+		if defs[sel].Description == "" && !a.isAtAgent(defs[sel].Name) {
+			a.useFile(defs[sel].Name)
+		}
+		a.input.SetValue(strings.TrimRightFunc(v, func(r rune) bool { return !unicode.IsSpace(r) }) + project.FormatMention(defs[sel].Name) + " ")
 		a.atSel = 0
 	case "esc", "ctrl+c":
 		a.atOff = a.input.Value()
@@ -757,4 +809,71 @@ func (a *app) setRule(action, decision string) {
 		a.saved.rules.SetSwitch(action, decision)
 	}
 	a.deps.Agent.Rules.SetSwitch(action, decision)
+}
+
+// fileChoices uses git's exclude rules in repositories. Ripgrep also reads
+// nested ignore files outside repositories.
+func fileChoices(dir string) []string {
+	cmd := exec.Command("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".")
+	cmd.Dir = dir
+	data, err := cmd.Output()
+	if err != nil {
+		cmd = exec.Command("rg", "--files", "--hidden", "--no-require-git", "-0", "-g", "!.git")
+		cmd.Dir = dir
+		data, _ = cmd.Output()
+	}
+	times := map[string]int64{}
+	var names []string
+	for _, name := range strings.Split(string(data), "\x00") {
+		for name != "" && name != "." {
+			if _, ok := times[name]; ok {
+				break
+			}
+			st, e := os.Lstat(filepath.Join(dir, name))
+			if e != nil {
+				break
+			}
+			times[name] = st.ModTime().UnixNano()
+			names = append(names, name)
+			name = filepath.Dir(name)
+		}
+	}
+	sort.Strings(names)
+	sort.SliceStable(names, func(i, j int) bool { return times[names[i]] > times[names[j]] })
+	return names
+}
+func (a *app) agentMention(text string) bool {
+	if a.deps.Runner == nil || !strings.HasPrefix(text, "@") {
+		return false
+	}
+	if strings.HasPrefix(text, `@"`) {
+		return false
+	}
+	name := strings.Fields(text)[0][1:]
+	for _, d := range a.atDefs() {
+		if d.Name == name {
+			return true
+		}
+	}
+	path, _, _, _ := project.MentionRange(name)
+	if ag := a.deps.Agent; ag != nil && ag.Dir != "" && path != "" {
+		_, err := os.Lstat(filepath.Join(ag.Dir, path))
+		if err == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *app) isAtAgent(name string) bool {
+	v := a.input.Value()
+	if strings.LastIndexFunc(v, unicode.IsSpace) >= 0 {
+		return false // agents are only listed at the very start
+	}
+	for _, d := range a.atDefs() {
+		if d.Name == name {
+			return true
+		}
+	}
+	return false
 }

@@ -59,7 +59,7 @@ func TestSlashListFilters(t *testing.T) {
 	}
 	m, _ = newDialogApp(t, nil)
 	m = typeText(m, "/Qu") // alias, case-insensitive
-	if c, _ := m.(*app).slashCmds(); names(c) != "exit" {
+	if c, _ := m.(*app).slashCmds(); names(c) != "queue,queued,exit" {
 		t.Errorf("/Qu -> %s", names(c))
 	}
 	m, _ = newDialogApp(t, nil)
@@ -260,7 +260,7 @@ func TestCopyNoAnswer(t *testing.T) {
 
 func TestHelpListsCommands(t *testing.T) {
 	m, _ := newDialogApp(t, nil)
-	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 40}) // the list grows with every command
+	m, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: strings.Count(helpText(), "\n") + 20})
 	m = typeText(m, "/help")
 	m, _ = sendKey(m, tea.KeyEnter)
 	if v := plain(m.View()); !strings.Contains(v, "/statusbar") || !strings.Contains(v, "ctrl+p") {
@@ -380,5 +380,16 @@ func TestPermissionClosesMenu(t *testing.T) {
 	m, _ = m.Update(agentMsg{ev: agent.PermissionEvent{Action: "shell", Resource: "ls", Reply: make(chan bool, 1)}})
 	if _, open := m.(*app).slashCmds(); open {
 		t.Error("slash list still open over the permission box")
+	}
+}
+
+func TestTitleMsgSyncsSidebar(t *testing.T) {
+	m, ag := newDialogApp(t, nil)
+	if err := ag.Session.SetTitle("Model written title"); err != nil {
+		t.Fatal(err)
+	}
+	m, _ = m.Update(TitleMsg{})
+	if got := m.(*app).sessionTitle; got != "Model written title" {
+		t.Fatalf("sessionTitle %q", got)
 	}
 }

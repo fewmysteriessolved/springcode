@@ -38,7 +38,7 @@ func Measure(system, instructions string, tools []provider.ToolDef, toolSource f
 		b.ToolsBy[src] += n
 	}
 	for _, m := range chat {
-		b.Chat += Estimate(m.Content) + Estimate(m.ToolCallID)
+		b.Chat += Estimate(m.Content) + Estimate(m.ToolCallID) + m.ImageTokens()
 		for _, c := range m.ToolCalls {
 			b.Chat += Estimate(c.ID) + Estimate(c.Name) + Estimate(c.Args)
 		}

@@ -17,6 +17,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/skills"
@@ -920,4 +921,37 @@ func TestPermissionAfterCancelIsDenied(t *testing.T) {
 	typeText(a, "next")
 	_, next := press(a, "enter")
 	env.drive(t, func() bool { return !a.running && len(env.runs) == 2 }, next)
+}
+
+func TestSpacedFileMentionReadsRange(t *testing.T) {
+	env := newAgentsApp(t, nil)
+	env.ag.Dir = t.TempDir()
+	env.ag.Project = project.Find(env.ag.Dir)
+	const name = "release notes.md"
+	if err := os.WriteFile(filepath.Join(env.ag.Dir, name), []byte("excluded-first\nincluded-second\nincluded-third\nexcluded-fourth\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	env.a.mentionFiles = []string{name}
+	m := typeText(env.a, "@release")
+	press(m, "tab")
+	got := env.a.input.Value()
+	if got != `@"release notes.md" ` {
+		t.Fatalf("completed to %q", got)
+	}
+	prompt := strings.TrimSpace(got) + "#2-3 summarize"
+	if env.a.agentMention(prompt) {
+		t.Fatal("completed file routed to a sub-agent")
+	}
+	env.ag.Rules = manualRules(map[string]string{"read": "allow"})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	env.ag.Run(ctx, prompt, make(chan agent.Event, 64))
+	for _, req := range env.prov.requests() {
+		for _, msg := range req.Messages {
+			if msg.Role == provider.User && strings.Contains(msg.Content, "included-second") && strings.Contains(msg.Content, "included-third") && !strings.Contains(msg.Content, "excluded-") {
+				return
+			}
+		}
+	}
+	t.Fatal("provider did not receive the selected lines")
 }

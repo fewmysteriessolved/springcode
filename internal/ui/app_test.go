@@ -16,6 +16,13 @@ import (
 func typeText(m tea.Model, s string) tea.Model {
 	for _, r := range s {
 		m, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		if a, ok := m.(*app); ok && a.mentionFiles == nil {
+			// The @ picker's file scan is a command; run it here.
+			a.mentionBusy = false
+			if cmd := a.loadMentionFiles(); cmd != nil {
+				m, _ = a.Update(cmd())
+			}
+		}
 	}
 	return m
 }

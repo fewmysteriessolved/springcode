@@ -2,13 +2,17 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/glamour"
+	"github.com/charmbracelet/glamour/ansi"
+	"github.com/charmbracelet/glamour/styles"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
@@ -27,26 +31,18 @@ const (
 	itemTool
 	itemNote
 	itemThink   // per-request timing row; collapsible when it holds reasoning
-	itemGroup   // consecutive read-only tool calls, collapsible
 	itemAgent   // a sub-agent: one row, collapsible to its transcript
 	itemCompact // a summary of the conversation: running, then collapsible to the summary
 	itemUndo    // an undo or redo: the label, collapsible to the files, then extra lines
+	itemFooter  // end of a turn: "◇ model 2m 14s"
 )
 
 // thinkMaxLines caps an expanded reasoning text.
 const thinkMaxLines = 200
 
-// readOnly reports whether consecutive calls of a tool may be grouped: every
-// tool except the ones that change things (edit, write, shell, and
-// task/subagent for sub-agents), so read/list/glob/grep, skill and MCP tools
-// fold into one row.
-func readOnly(name string) bool {
-	switch name {
-	case "edit", "write", "shell", "task", "subagent":
-		return false
-	}
-	return true
-}
+// toolFoldAt is how many output lines a tool block shows before folding the
+// rest behind "… (N lines hidden)".
+const toolFoldAt = 10
 
 type item struct {
 	kind     itemKind
@@ -56,12 +52,13 @@ type item struct {
 	running  bool
 	err      error
 	diff     string
+	args     string // tool call: raw JSON arguments
+	output   string // tool call: what the tool returned
 	expanded bool
 	final    bool // assistant text is complete: render markdown, once per width
 
-	open      bool    // think row or group is expanded
-	reasoning string  // think row: the request's reasoning text (UI only)
-	children  []*item // group: tool calls and think rows, in order
+	open      bool   // think row or group is expanded
+	reasoning string // think row: the request's reasoning text (UI only)
 	sub       *subAgent
 	summary   string   // compact row: the summary, shown as markdown when open
 	files     []string // undo row: the restored paths, shown when open
@@ -87,10 +84,39 @@ type chat struct {
 	retry *retryRow // the request failed and is waiting to be sent again
 	draft []*item   // the assistant text of the request in flight: a retry takes it back
 
-	dir        string          // project dir: tool paths under it are shown relative
+	dir        string // project dir: tool paths under it are shown relative
+	liveThink  *item
 	reasonBuf  strings.Builder // reasoning of the request in flight
 	sel        int             // 1 + index of the selected collapsible row; 0 none
 	cursorLine int             // first view line of the cursor row, set by View
+	spans      []lineSpan      // first and last view line of each item, set by View
+}
+
+// lineSpan is the view lines an item occupies, both ends included.
+type lineSpan struct{ first, last int }
+
+// itemAt is the index of the item drawn on view line n, or -1 (a blank
+// separator line, or past the end).
+func (c *chat) itemAt(n int) int {
+	for i, sp := range c.spans {
+		if n >= sp.first && n <= sp.last && i < len(c.items) {
+			return i
+		}
+	}
+	return -1
+}
+
+// ClickLine selects the item drawn on view line n and, when it is
+// collapsible, opens or closes it. It returns the item index, or -1 when
+// the line holds no collapsible row (nothing changes then).
+func (c *chat) ClickLine(n int) int {
+	i := c.itemAt(n)
+	if i < 0 || !c.collapsible(c.items[i]) {
+		return -1
+	}
+	c.sel = i + 1
+	c.items[i].open = !c.items[i].open
+	return i
 }
 
 // retryRow is the wait before a failed request is sent again.
@@ -119,6 +145,7 @@ func (c *chat) clearRetry() { c.retry = nil }
 // rows keep their order and the cursor stays on its row. (Tool-call
 // fragments are never shown.)
 func (c *chat) dropPartial() {
+	c.liveThink = nil
 	c.reasonBuf.Reset()
 	if len(c.draft) == 0 {
 		return
@@ -148,6 +175,7 @@ func (c *chat) dropPartial() {
 
 // reset replaces the transcript (resume, /new) and clears the cursor.
 func (c *chat) reset(items []*item) {
+	c.liveThink = nil
 	c.items, c.sel, c.waiting, c.retry, c.draft = items, 0, false, nil, nil
 	c.reasonBuf.Reset()
 }
@@ -167,21 +195,20 @@ func (c *chat) AddUser(text string) {
 // startWaiting marks the start of a model request: the thinking row shows,
 // and reasoning from an earlier request that never finished is dropped.
 func (c *chat) startWaiting() {
+	if c.liveThink != nil {
+		c.removeItem(c.liveThink)
+		c.liveThink = nil
+	}
 	c.waiting, c.waitSince = true, c.clock()
 	c.reasonBuf.Reset()
 	c.draft = nil
 }
 
-// tools yields every tool item, including those inside groups.
+// tools yields every tool item.
 func (c *chat) tools(f func(*item) bool) {
 	for _, it := range c.items {
 		if it.kind == itemTool && f(it) {
 			return
-		}
-		for _, ch := range it.children {
-			if ch.kind == itemTool && f(ch) {
-				return
-			}
 		}
 	}
 }
@@ -200,20 +227,8 @@ func (c *chat) last() *item {
 	return nil
 }
 
-// addTool appends a tool call, joining the trailing group (or promoting a
-// trailing single read-only call to a group) when both are read-only.
+// addTool appends a tool call: every call is its own block.
 func (c *chat) addTool(t *item) {
-	l := c.last()
-	if readOnly(t.name) && l != nil {
-		switch {
-		case l.kind == itemGroup:
-			l.children = append(l.children, t)
-			return
-		case l.kind == itemTool && readOnly(l.name):
-			c.items[len(c.items)-1] = &item{kind: itemGroup, children: []*item{l, t}}
-			return
-		}
-	}
 	c.items = append(c.items, t)
 }
 
@@ -255,19 +270,37 @@ func (c *chat) Apply(ev agent.Event) {
 		c.draft = append(c.draft, it)
 	case agent.ToolStartEvent:
 		c.finishAssistant()
-		c.addTool(&item{kind: itemTool, id: e.ID, name: e.Name, running: true})
+		c.addTool(&item{kind: itemTool, id: e.ID, name: e.Name, args: e.Args, running: true})
 	case agent.ToolEndEvent:
-		c.tools(func(it *item) bool {
-			if it.id != e.ID {
-				return false
+		// Ids can repeat across turns: the end belongs to the newest call
+		// still running, else to the newest call with that id.
+		var hit *item
+		for i := len(c.items) - 1; i >= 0; i-- {
+			it := c.items[i]
+			if it.kind != itemTool || it.id != e.ID {
+				continue
 			}
-			it.running = false
-			it.err = e.Err
-			it.text = e.Result.Title
-			it.diff = e.Result.Diff
-			return true
-		})
+			if it.running {
+				hit = it
+				break
+			}
+			if hit == nil {
+				hit = it
+			}
+		}
+		if hit != nil {
+			hit.running = false
+			hit.err = e.Err
+			hit.text = e.Result.Title
+			hit.diff = e.Result.Diff
+			hit.output = e.Result.Output
+		}
 	case agent.TurnDoneEvent:
+		if c.liveThink != nil {
+			c.liveThink.text = "Thinking"
+			c.liveThink = nil
+		}
+		c.reasonBuf.Reset()
 		c.finishAssistant()
 		c.dropRunningCompact()
 		switch {
@@ -392,42 +425,94 @@ func (c *chat) finishAssistant() {
 // only when its think row is expanded, and never stored or sent anywhere.
 func (c *chat) AddReasoning(text string) {
 	c.retry = nil
+	if text == "" {
+		return
+	}
 	c.reasonBuf.WriteString(text)
+	if c.liveThink == nil {
+		if strings.TrimSpace(text) == "" {
+			return
+		}
+		c.liveThink = &item{kind: itemThink, text: "Thinking"}
+		c.items = append(c.items, c.liveThink)
+		c.draft = append(c.draft, c.liveThink)
+	}
+	c.liveThink.reasoning = c.reasonBuf.String()
 }
 
-// AddThink adds the request's timing row and attaches its reasoning. A
-// request that produced no text lands inside a trailing tool group, so a run
-// of tool-only steps stays one row.
+// AddThink adds the request's timing row and attaches its reasoning.
 func (c *chat) AddThink(summary string) {
 	c.finishAssistant()
-	t := &item{kind: itemThink, text: summary, reasoning: strings.TrimSpace(c.reasonBuf.String())}
+	if c.liveThink != nil {
+		c.liveThink.text = summary
+		c.liveThink = nil
+		c.reasonBuf.Reset()
+		return
+	}
 	c.reasonBuf.Reset()
-	if l := c.last(); l != nil && l.kind == itemGroup {
-		l.children = append(l.children, t)
+	c.items = append(c.items, &item{kind: itemThink, text: summary})
+}
+
+// AddFooter ends a turn with its footer: the model ref ("provider/model")
+// and how long the turn took. A turn that showed no answer and no tool call
+// since the last user message gets none.
+func (c *chat) AddFooter(ref string, took time.Duration) {
+	answered := false
+	for i := len(c.items) - 1; i >= 0 && c.items[i].kind != itemUser; i-- {
+		if k := c.items[i].kind; k == itemAssistant || k == itemTool || k == itemAgent {
+			answered = true
+			break
+		}
+	}
+	if !answered {
 		return
 	}
-	if l := c.last(); l != nil && l.kind == itemTool && readOnly(l.name) {
-		c.items[len(c.items)-1] = &item{kind: itemGroup, children: []*item{l, t}}
-		return
+	c.items = append(c.items, &item{kind: itemFooter, name: ref, text: fmtElapsed(took)})
+}
+
+// fmtElapsed is a turn's length the way Crush shows it: "850ms", "12s",
+// "2m 14s", "1h 3m".
+func fmtElapsed(d time.Duration) string {
+	switch {
+	case d < time.Second:
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm %ds", int(d.Minutes()), int(d.Seconds())%60)
 	}
-	c.items = append(c.items, t)
+	return fmt.Sprintf("%dh %dm", int(d.Hours()), int(d.Minutes())%60)
+}
+
+// renderFooter is "◇ model via provider 2m 14s".
+func renderFooter(it *item, width int) string {
+	row := "  " + styleSpin.Render("◇")
+	if it.name != "" {
+		prov, model, ok := strings.Cut(it.name, "/")
+		if !ok {
+			prov, model = "", it.name
+		}
+		row += " " + styleToolName.Render(model)
+		if prov != "" {
+			row += styleDim.Render(" via " + prov)
+		}
+	}
+	row += " " + styleDim.Render(it.text)
+	return truncate(row, max(width, 10))
 }
 
 // ExpandDiffs unfolds every folded diff.
 func (c *chat) ExpandDiffs() {
 	for _, it := range c.items {
 		it.expanded = true
-		for _, ch := range it.children {
-			ch.expanded = true
-		}
 	}
 }
 
 // collapsible reports whether a top-level row can be opened.
 func (c *chat) collapsible(it *item) bool {
 	switch it.kind {
-	case itemGroup:
-		return c.groupCalls(it) > 1 || len(it.children) > 1
+	case itemTool:
+		return toolFoldable(it)
 	case itemThink:
 		return it.reasoning != ""
 	case itemAgent:
@@ -445,11 +530,6 @@ func (c *chat) SetOpen(open bool) {
 	for _, it := range c.items {
 		if c.collapsible(it) {
 			it.open = open
-		}
-		for _, ch := range it.children {
-			if ch.kind == itemThink && ch.reasoning != "" {
-				ch.open = open
-			}
 		}
 	}
 }
@@ -497,19 +577,16 @@ func (c *chat) ToggleCursor() bool {
 	return true
 }
 
-// View renders the transcript. Messages are separated by one blank line;
-// tool rows and think rows sit directly under the message they belong to.
+// View renders the transcript: every message and tool block is separated
+// by one blank line.
 func (c *chat) View(width int) string {
 	var b strings.Builder
 	lines := 0
+	c.spans = c.spans[:0]
 	for i, it := range c.items {
 		if i > 0 {
-			b.WriteString("\n")
-			lines++
-			if it.kind == itemUser || it.kind == itemAssistant || it.kind == itemNote {
-				b.WriteString("\n")
-				lines++
-			}
+			b.WriteString("\n\n")
+			lines += 2
 		}
 		row := c.render(it, width)
 		if i == c.Selected() {
@@ -517,9 +594,11 @@ func (c *chat) View(width int) string {
 			row = styleSpin.Render("›") + strings.TrimPrefix(row, " ")
 		}
 		b.WriteString(row)
-		lines += strings.Count(row, "\n")
+		n := strings.Count(row, "\n")
+		c.spans = append(c.spans, lineSpan{lines, lines + n})
+		lines += n
 	}
-	if c.waiting || c.retry != nil {
+	if (c.waiting && c.liveThink == nil) || c.retry != nil {
 		if len(c.items) > 0 {
 			b.WriteString("\n\n")
 		}
@@ -558,19 +637,19 @@ func (c *chat) render(it *item, width int) string {
 	case itemUser:
 		return bar(styleUserText.Render(wrap(it.text, width-2)), colSienna)
 	case itemAssistant:
-		return bar(strings.TrimRight(it.markdown(width-2), "\n "), colAccent)
+		return indentLines(strings.TrimRight(it.markdown(width-2), "\n "), "  ")
 	case itemNote:
-		return styleDim.Render(it.text)
+		return "  " + styleDim.Render(it.text)
 	case itemThink:
 		return c.renderThink(it, width, "  ")
-	case itemGroup:
-		return c.renderGroup(it, width)
 	case itemAgent:
 		return c.renderAgent(it, width)
 	case itemCompact:
 		return c.renderCompact(it, width)
 	case itemUndo:
 		return c.renderUndo(it, width)
+	case itemFooter:
+		return renderFooter(it, width)
 	}
 	return c.renderTool(it, width, "  ")
 }
@@ -631,6 +710,9 @@ func marker(collapsible, open bool) string {
 
 func (c *chat) renderThink(it *item, width int, indent string) string {
 	row := indent + styleDim.Render(marker(it.reasoning != "", it.open)+it.text)
+	if it == c.liveThink && c.waiting {
+		row = indent + marker(true, it.open) + strings.TrimSpace(c.thinkingRow())
+	}
 	if !it.open || it.reasoning == "" {
 		return row
 	}
@@ -650,84 +732,6 @@ func (c *chat) renderThink(it *item, width int, indent string) string {
 	return joinLines(out)
 }
 
-// groupCalls counts the tool calls in a group.
-func (c *chat) groupCalls(g *item) int {
-	n := 0
-	for _, ch := range g.children {
-		if ch.kind == itemTool {
-			n++
-		}
-	}
-	return n
-}
-
-// groupSummary is "read 4 · grep 1 · a.go, b.go, c.go, …" plus running
-// spinner and failure count.
-func (c *chat) groupSummary(g *item) string {
-	var order []string
-	count := map[string]int{}
-	var files []string
-	failed, running := 0, false
-	for _, ch := range g.children {
-		if ch.kind != itemTool {
-			continue
-		}
-		if count[ch.name] == 0 {
-			order = append(order, ch.name)
-		}
-		count[ch.name]++
-		if ch.err != nil {
-			failed++
-		}
-		running = running || ch.running
-		if (ch.name == "read" || ch.name == "list") && ch.text != "" && !ch.running {
-			files = append(files, filepath.Base(strings.Fields(ch.text)[0]))
-		}
-	}
-	parts := make([]string, 0, len(order)+3)
-	for _, n := range order {
-		parts = append(parts, styleToolName.Render(n)+" "+itoa(count[n]))
-	}
-	if failed > 0 {
-		parts = append(parts, styleErr.Render("✗ "+itoa(failed)))
-	}
-	if len(files) > 0 {
-		list := files
-		if len(list) > 3 {
-			list = append(append([]string{}, list[:3]...), "…")
-		}
-		parts = append(parts, strings.Join(list, ", "))
-	}
-	out := strings.Join(parts, " · ")
-	if running {
-		out += "  " + styleDim.Render(c.frame)
-	}
-	return out
-}
-
-func (c *chat) renderGroup(g *item, width int) string {
-	if !c.collapsible(g) { // a single call, shown as its plain row
-		for _, ch := range g.children {
-			if ch.kind == itemTool {
-				return c.renderTool(ch, width, "  ")
-			}
-		}
-	}
-	row := "  " + styleDim.Render(marker(true, g.open)) + c.groupSummary(g)
-	if !g.open {
-		return row
-	}
-	out := []string{row}
-	for _, ch := range g.children {
-		if ch.kind == itemThink {
-			out = append(out, c.renderThink(ch, width, "    "))
-		} else {
-			out = append(out, c.renderTool(ch, width, "    "))
-		}
-	}
-	return joinLines(out)
-}
-
 // relPath shows a leading absolute path under dir relative to it.
 func relPath(dir, title string) string {
 	if dir == "" || !strings.HasPrefix(title, "/") {
@@ -740,20 +744,144 @@ func relPath(dir, title string) string {
 	return title
 }
 
+// toolLabel is a tool's display name: "read" → "Read", MCP names as they are.
+func toolLabel(name string) string {
+	if name == "" || strings.ContainsAny(name, "_.:") {
+		return name
+	}
+	return strings.ToUpper(name[:1]) + name[1:]
+}
+
+// toolCommand is the shell command of a call, from its arguments.
+func toolCommand(it *item) string {
+	if it.name != "shell" || it.args == "" {
+		return ""
+	}
+	var a struct{ Command string }
+	if json.Unmarshal([]byte(it.args), &a) != nil {
+		return ""
+	}
+	return strings.TrimSpace(a.Command)
+}
+
+// toolParam is what the header shows after the name: the result's title,
+// or (still running, or rebuilt from history) the call's main argument.
+func toolParam(it *item) string {
+	if it.text != "" {
+		return it.text
+	}
+	if it.args == "" {
+		return ""
+	}
+	var a map[string]any
+	if json.Unmarshal([]byte(it.args), &a) != nil {
+		return ""
+	}
+	for _, k := range []string{"command", "path", "file_path", "pattern", "query", "url", "description"} {
+		if v, ok := a[k].(string); ok && v != "" {
+			return strings.SplitN(strings.TrimSpace(v), "\n", 2)[0]
+		}
+	}
+	return ""
+}
+
+// outputLines is a tool's output as display lines: tabs expanded, trailing
+// blank lines dropped.
+func outputLines(out string) []string {
+	out = strings.TrimRight(strings.ReplaceAll(out, "\r\n", "\n"), "\n ")
+	if strings.TrimSpace(out) == "" {
+		return nil
+	}
+	return splitLines(strings.ReplaceAll(out, "\t", "    "))
+}
+
+// toolFoldable reports whether a tool block hides lines until opened.
+func toolFoldable(it *item) bool {
+	if it.running {
+		return false
+	}
+	if it.diff != "" {
+		return len(splitLines(strings.TrimRight(it.diff, "\n"))) > diffFoldAt
+	}
+	return len(outputLines(it.output)) > toolFoldAt
+}
+
+// renderTool is one tool block: "✓ Shell  title", the full command when the
+// header can't hold it, then the output (or diff) in a shaded box that
+// folds after toolFoldAt lines.
 func (c *chat) renderTool(it *item, width int, indent string) string {
-	row := indent + styleToolName.Render(it.name)
+	var icon string
 	switch {
 	case it.running:
-		row += "  " + styleDim.Render(c.frame)
+		icon = styleSpin.Render(c.frame)
 	case it.err != nil:
-		row += "  " + styleErr.Render("✗ "+it.err.Error())
+		icon = styleErr.Render("✗")
 	default:
-		row += "  " + relPath(c.dir, it.text)
+		icon = styleOK.Render("✓")
 	}
-	if it.diff == "" || it.running {
-		return row
+	name := toolLabel(it.name)
+	param := relPath(c.dir, toolParam(it))
+	room := max(width-len(indent)-lipgloss.Width(name)-4, 10)
+	cmd := toolCommand(it)
+	showCmd := cmd != "" && (strings.Contains(cmd, "\n") || lipgloss.Width(cmd) > room)
+	row := indent + icon + " " + styleToolName.Render(name)
+	if param != "" {
+		row += " " + truncate(param, room)
 	}
-	return row + "\n" + renderDiff(it.diff, it.expanded)
+	out := []string{row}
+	body := indent + "  "
+	bodyW := max(width-len(body), 10)
+	if showCmd {
+		for _, l := range splitLines(wrap(cmd, bodyW)) {
+			out = append(out, body+styleUserText.Render(l))
+		}
+	}
+	if it.err != nil {
+		for _, l := range splitLines(wrap(it.err.Error(), bodyW)) {
+			out = append(out, body+styleErr.Render(l))
+		}
+	}
+	if it.running {
+		return joinLines(out)
+	}
+	open := it.open || it.expanded
+	if it.diff != "" {
+		if showCmd || it.err != nil {
+			out = append(out, "")
+		}
+		out = append(out, indentLines(renderDiff(it.diff, open), indent))
+		return joinLines(out)
+	}
+	lines := outputLines(it.output)
+	if len(lines) == 0 {
+		return joinLines(out)
+	}
+	hidden := 0
+	if !open && len(lines) > toolFoldAt {
+		hidden = len(lines) - toolFoldAt
+		lines = lines[:toolFoldAt]
+	}
+	boxW := max(bodyW, 10)
+	box := styleOutput.Width(boxW)
+	out = append(out, "")
+	for _, l := range lines {
+		out = append(out, body+box.Render(" "+truncate(l, boxW-2)))
+	}
+	if hidden > 0 {
+		out = append(out, body+box.Render(" "+styleDim.Render("… ("+itoa(hidden)+" lines hidden) [enter to expand]")))
+	}
+	return joinLines(out)
+}
+
+// indentLines prefixes every non-empty line of s.
+func indentLines(s, prefix string) string {
+	lines := splitLines(s)
+	for i, l := range lines {
+		if l != "" {
+			lines[i] = prefix + l
+		}
+	}
+	return joinLines(lines)
 }
 
 func renderDiff(diff string, expanded bool) string {
@@ -789,11 +917,41 @@ func styleDiffLine(l string) string {
 
 // renderMarkdown renders text with glamour. A variable so tests can count calls.
 var renderMarkdown = func(text string, width int) (string, error) {
-	r, err := glamour.NewTermRenderer(glamour.WithStandardStyle("dark"), glamour.WithWordWrap(width))
+	r, err := glamour.NewTermRenderer(glamour.WithStyles(markdownStyle()), glamour.WithWordWrap(width))
 	if err != nil {
 		return "", err
 	}
-	return r.Render(text)
+	out, err := r.Render(text)
+	if err != nil {
+		return "", err
+	}
+	lines := splitLines(out)
+	for i, l := range lines {
+		lines[i] = trimPadding(l)
+	}
+	return joinLines(lines), nil
+}
+
+// markdownStyle is glamour's dark style without the document margin: the
+// chat indents messages itself.
+func markdownStyle() ansi.StyleConfig {
+	st := styles.DarkStyleConfig
+	zero := uint(0)
+	st.Document.Margin = &zero
+	st.Document.BlockPrefix, st.Document.BlockSuffix = "", ""
+	return st
+}
+
+// padTail matches the styled spaces glamour pads each line with.
+var padTail = regexp.MustCompile(`(?:\x1b\[[0-9;]*m| )+$`)
+
+// trimPadding drops a line's trailing padding, then resets the style.
+func trimPadding(l string) string {
+	t := padTail.ReplaceAllString(l, "")
+	if t == l || t == "" {
+		return t
+	}
+	return t + "\x1b[0m"
 }
 
 // markdown renders the assistant text. While it is still streaming it is
@@ -816,4 +974,26 @@ func (it *item) markdown(width int) string {
 	}
 	it.cacheWidth, it.cacheText, it.cacheOut = width, it.text, out
 	return out
+}
+
+// agentPlacement is a sub-agent row and the parent tool call it replaces.
+type agentPlacement struct {
+	callID string
+	row    *item
+}
+
+// placeAgentsInOrder places rows (oldest first) where their parent tool calls
+// are. Tool-call ids can repeat across turns, so the newest row is placed
+// first and takes the newest call; each older row then takes the next one.
+// Rows without a call are appended in their original order.
+func (c *chat) placeAgentsInOrder(ps []agentPlacement) {
+	var loose []*item
+	for i := len(ps) - 1; i >= 0; i-- {
+		if ps[i].callID == "" || !c.placeAgent(ps[i].callID, ps[i].row) {
+			loose = append(loose, ps[i].row)
+		}
+	}
+	for i := len(loose) - 1; i >= 0; i-- {
+		c.items = append(c.items, loose[i])
+	}
 }

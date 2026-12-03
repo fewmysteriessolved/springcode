@@ -258,7 +258,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	wins := &tokens.Windows{}
 	ag.Compaction = cfg.Compaction
 	ag.Window = wins.For(cfg, ref)
-	ag.Provider = ulog.Wrap(provider.NewOpenAI(prov.BaseURL, prov.APIKey, nil), cfg.BaseRef(ref), ag.UsageMeta(kind))
+	ag.Provider = ulog.Wrap(provider.NewModelClient(prov.BaseURL, prov.APIKey, nil, model.RefusesImages), cfg.BaseRef(ref), ag.UsageMeta(kind))
 
 	// Instructions: read at the start of each turn; their notes come once.
 	loader := &instructions.Loader{Global: globalInstructionFiles(spring.ConfigSource), Project: proj, Sources: cfg.Instructions}
@@ -369,6 +369,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	ulog.OnError(func(err error) { prog.Send(ui.NoteMsg(oneLine("usage log: " + err.Error()))) })
 	instrNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
 	compNotes.set(func(n string) { prog.Send(ui.NoteMsg(oneLine(n))) })
+	// Model-written titles are for the interactive session only: --print
+	// would wait for the request or cut it off.
+	ag.Titles = cfg.Titles
+	ag.TitleModel = titleModel(cfg, ulog, defs)
+	ag.OnTitle = func() { prog.Send(ui.TitleMsg{}) }
 	if _, err := prog.Run(); err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitRuntime
@@ -467,7 +472,7 @@ func resolver(cfg *config.Config, ulog *usage.Log, parent *agent.Agent) func(str
 		if !p.Supported {
 			return nil, "", fmt.Errorf("provider %q is not supported yet", p.ID)
 		}
-		return ulog.Wrap(provider.NewOpenAI(p.BaseURL, p.APIKey, nil), cfg.BaseRef(ref), parent.UsageMeta("sub")), m.ModelID, nil
+		return ulog.Wrap(provider.NewModelClient(p.BaseURL, p.APIKey, nil, m.RefusesImages), cfg.BaseRef(ref), parent.UsageMeta("sub")), m.ModelID, nil
 	}
 }
 

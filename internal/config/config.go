@@ -35,6 +35,11 @@ type Config struct {
 	// Compaction is the `compaction` block: automatic summaries of long
 	// conversations.
 	Compaction compact.Settings
+	// Titles is false when the config says `"titles": false`: sessions keep
+	// their first-message title. SmallModel is `small_model` (provider/model
+	// without a variant), "" when not set.
+	Titles     bool
+	SmallModel string
 	// Notes say what was skipped or is not applied.
 	Notes []string
 	// modelWritten is Model as written when a {file:} or {env:} reference made it.
@@ -49,6 +54,7 @@ type Provider struct {
 
 // Model is keyed by its config name; Context is 0 when unknown.
 type Model struct {
+	RefusesImages bool
 	Name, ModelID string
 	Context       int
 	// Cost is the price per million tokens; nil when the config has none.
@@ -330,6 +336,9 @@ func mergeMaps(base, over map[string]any) map[string]any {
 }
 
 type rawModel struct {
+	Modalities struct {
+		Input []string `json:"input"`
+	} `json:"modalities"`
 	ID      string `json:"id"`
 	ModelID string `json:"modelID"`
 	Name    string `json:"name"`
@@ -374,6 +383,7 @@ func normalize(tree map[string]any) *Config {
 		Keybinds:   stringValues(keybinds),
 		Compaction: compactionSettings(tree),
 	}
+	cfg.Titles, cfg.SmallModel = titleSettings(tree)
 	for _, key := range []string{"provider", "providers"} {
 		all, _ := tree[key].(map[string]any)
 		for id, v := range all {
@@ -492,11 +502,19 @@ func buildProvider(id string, rp rawProvider) Provider {
 	}
 	p.Supported = strings.Contains(p.Package, "openai-compatible") || p.Package == "@ai-sdk/openai"
 	for key, rm := range rp.Models {
+		refusesImages := rm.Modalities.Input != nil
+		for _, input := range rm.Modalities.Input {
+			if input == "image" {
+				refusesImages = false
+				break
+			}
+		}
 		p.Models[key] = Model{
-			Name:    firstNonEmpty(rm.Name, key),
-			ModelID: firstNonEmpty(rm.ModelID, rm.ID, key),
-			Context: rm.Limit.Context,
-			Cost:    buildCost(rm.Cost),
+			RefusesImages: refusesImages,
+			Name:          firstNonEmpty(rm.Name, key),
+			ModelID:       firstNonEmpty(rm.ModelID, rm.ID, key),
+			Context:       rm.Limit.Context,
+			Cost:          buildCost(rm.Cost),
 		}
 	}
 	return p

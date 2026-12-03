@@ -29,6 +29,8 @@ var (
 	styleDel      = lipgloss.NewStyle().Foreground(colRed)
 	styleHunk     = lipgloss.NewStyle().Foreground(colDim)
 	styleUserText = lipgloss.NewStyle().Foreground(colCream)
+	styleOK       = lipgloss.NewStyle().Foreground(colTeal)
+	styleOutput   = lipgloss.NewStyle().Background(palette.Panel).Foreground(colDim)
 	styleInputBox = lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(colAccent).

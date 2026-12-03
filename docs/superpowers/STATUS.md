@@ -7,41 +7,16 @@ Read this first when resuming in a new session.
 - **Execution method (chosen by the owner):** subagent-driven, using `superpowers:subagent-driven-development`. A fresh implementer works on each task, and a reviewer checks it before the next task starts.
 - **Reference:** read-only opencode clone at `~/Documents/visual_code/opencode-ref`.
 
-## Resume here — Project 2 handoff (2026-12-02)
+## Resume here: Project 3 state (2026-12-03)
 
-Branch **`feat/complete-pending-plans`** (pushed to GitHub). It contains all of `feat/opencode-parity` plus `55d6949` (`docs/current-code-audit.md`, the owner's audit notes) and `2b2ae1c` (work in progress from outside the parity run: session transactions, usage, restore, agents front matter, a project 3 checklist; vet and full suite passed, not yet reviewed). Nothing is merged into `main`.
+Branch **`project-3`**, on top of `6bd1f57` (= `main`, which holds Projects 1 and 2 via PR #1). **Project 3 is complete: all plan tasks, the final whole-branch review and its fix wave are done and reviewed. Nothing is committed, pushed or merged;** all Project 3 work is uncommitted in the working tree. Ask the owner before any commit or push.
 
-- **Project 1** (config and permissions): complete (`54fbc1d`).
-- **Project 2** (long sessions): all 10 implementation tasks were completed and reviewed; regression fixes are committed as **`ac10b5e` — `Fix Project 2 recovery and concurrency regressions`**, pushed to the branch above. **Project 2 is not signed off.** The targeted closeout is in `docs/superpowers/project-2-closeout.md`; it does not replace the independent whole-branch review.
-- **Project 3 has not started.** Finish Project 2 closeout first. Then write the full Project 3 plan from the spec and `docs/superpowers/plans/2026-12-02-parity-3-input-sessions.md`, obtain the owner's approval, implement it, and pause to report, as previously agreed.
-- **Owner's choices:** subagent-driven; Sonnet builds and does follow-up checks, main and final reviewers use the model currently selected by the owner at the time of review (undo-related too); continue without stopping for routine choices; "pause" in the main chat stops everything; nothing is merged or pushed without asking.
-- **Ledgers** (rulings, deferred minors, review history) are local and git-ignored: `.superpowers/sdd/<plan name>/progress.md`. Read the project 2 one first.
-
-### Verified repository state at handoff
-
-- `HEAD` is `ac10b5e`; `git status --short --branch` shows the feature branch tracking its origin with no ahead/behind indication.
-- Before this handoff edit, there were no tracked working-tree changes. The only untracked files were `.DS_Store` and `cmd/.DS_Store`; leave them alone.
-- Nothing has been merged into `main`. No PR existed at the last check; PR status was not rechecked during this handoff.
-- This handoff updates documentation locally; it has not been committed or pushed. Ask before further commits or pushes, per the owner's standing instruction.
-
-### What the next session must do
-
-1. Read this file, `project-2-closeout.md`, the Project 2 local ledger, and `docs/current-code-audit.md`. Check current git state before changing anything.
-2. The model the owner is using in the main chat performs the **whole-branch review from `2a641ae` through the current working tree** directly in the local checkout. This owner instruction supersedes earlier references to a separate independent reviewer: do not delegate the review, substitute another model, or use a sandbox. Review `2b2ae1c` as fully as task work (P31), the regression commit, uncommitted changes, deferred minors, and audit notes. If the active model cannot access the checkout, report the blocker. Sign-off requires the completed whole-branch review; targeted checks alone do not count.
-3. **Verify revised P20 in the final review:** the local ledger and `project-2-closeout.md` now record that `Commit` and `BeginStep` reject unfinished restoration without changing the journal or discarding recovery data. Normal commit behavior resumes after restoration finishes. The whole-branch reviewer must verify this recorded decision against implementation and regression coverage; targeted tests alone are not independent sign-off.
-4. **Verify the recorded recovery-ref decision:** `project-2-closeout.md` records retaining recovery refs after restoration completes and accepting disk growth for Project 2. Session-aware reclamation is deferred. Verify this decision in the whole-branch review; do not claim garbage collection is complete.
-5. Apply the resulting scoped Project 2 fix wave, run checks appropriate to changes, update closeout evidence and this status, and report to the owner. Keep Project 3 on hold and do not merge into `main`.
-
-### Validation already received
-
-- Reported passing after the implementation work: `go test ./...`, `go vet ./...`, `git diff --check`, full race tests, and focused race tests. The closeout notes some cached normal-suite results.
-- The closeout records a passing uncached focused race command: `go test -race -count=1 -p 1 ./internal/agent ./internal/session ./internal/snapshot ./internal/compact ./internal/ui`.
-- No tests were rerun for this documentation-only handoff. These are prior results, not a new independent review.
-- The closeout's opening statement that no commit/push was performed describes its earlier targeted review; the later commit/push of `ac10b5e` supersedes that repository-state description.
-
-### Reminder state
-
-The prior conversation reported the Project 2 progress reminder as active because Project 2 remains open. Its actual automation state was not verified during this handoff.
+- **Project 1** (config and permissions): complete.
+- **Project 2** (long sessions): implemented and merged to `main`, but **not signed off**; the independent whole-branch review is still open (`project-2-closeout.md`). An uncached full suite once failed on `TestUndoRedoEndToEnd` (journal lock) and `TestPropertyLevels` (timeout). The lock cause is plausibly a flock held by a fork-before-exec child (fixed with a regression test in Project 3's Task 5 `TestLockReleasedWhileChildrenFork`; not proven to be the only cause); the 2026-12-03 uncached race run below passed.
+- **Project 3** (input and sessions): all tasks of `plans/2026-12-02-parity-3-remaining.md` (1–11) are done and task-reviewed; every item of `plans/2026-12-02-parity-3-input-sessions.md` is ticked. The final whole-branch review (verdict: ready after fixes; 0 critical, 2 important, 9 minor) was followed by one fix wave (user `!command` cancel/timeout/output cap; a missing image no longer makes a session unopenable; text-only models get history images as a placeholder; a steered message joins the running undo step; pasted image paths are rule-checked before being opened; the `@` scan runs off the UI goroutine; prompt-history entries capped at 16 KiB; delete removes sidecars and refuses a session locked by another process; empty `/rename` refused; oversized clipboard export refused with a note), re-reviewed clean. On 2026-12-03 `go vet ./...`, `go test -count=1 ./...` and `go test -race -count=1 ./...` passed on the final tree. Interactive check (2026-12-03): the real binary was driven in a pseudo-terminal against a local mock provider with a temp HOME: Crush-style tool blocks and footer, clicking a Thinking row and a folded output, a title request after the first turn, `@file` resolution; it found one defect (a provider reusing tool-call ids left the later tool row spinning), fixed and re-checked. Open for the owner: commit/merge, and whether raw `reasoning_content` from local models should show as Thinking rows (today only provider summaries do, pinned by `speed_test.go`). Known gap: the forked-from message's images are not restored to the input.
+- **Next:** the owner's commit/merge decision, Project 2's sign-off, then Project 4 (`plans/project-4-backlog.md` holds the owner's requested items). Parity table: `specs/2026-11-30-opencode-parity-1-3-design.md`, "Parity table (goal 5)".
+- **Ledgers** (rulings, deferred minors) are local and git-ignored: `.superpowers/sdd/<plan name>/progress.md`; Project 3's is under `2026-12-02-parity-3-remaining`. `project-3-handoff.md` in the repo root is older than this section; where they differ, this section wins.
+- **Owner's choices:** subagent-driven; Sonnet builds and reviews; continue without stopping for routine choices; nothing is merged or pushed without asking.
 
 ## How to resume a plan
 
@@ -103,3 +78,16 @@ The prior conversation reported the Project 2 progress reminder as active becaus
     `--print` reaches its first request about 12-17 ms later than at 54fbc1d under the same load; the cause isn't known yet.
 
     54fbc1d took no snapshots per step, so the step row has no base value. Startup to first frame needs a terminal, so it was not measured. The tracker start runs off the UI loop, and messages wait for it, in both versions.
+- Opencode parity project 3 (input and sessions): implementation complete, final review open, uncommitted on branch `project-3`. Spec: `docs/superpowers/specs/2026-11-30-opencode-parity-1-3-design.md` (parity table at "Parity table (goal 5)").
+  - Measured 2026-12-03 against `6bd1f57` (`main`, Project 2's end), both built with `go build -trimpath -ldflags "-s -w"`, same machine (load average about 2), local mock OpenAI-compatible server, temp HOME and data directories, empty working directory, 20 runs each, alternating (median, range):
+
+    | | 6bd1f57 | project-3 |
+    |---|---|---|
+    | `--version` | 25.3 ms (24.2-351.2) | 25.5 ms (24.4-27.1) |
+    | `--print` start to first request | 41.5 ms (39.3-47.3) | 41.8 ms (39.6-42.9) |
+    | first request body | 5853 B | 5853 B; bodies identical within each build (20 runs per build, 40 in all) and between the two builds' first bodies |
+    | system message / tool definitions, estimated tokens (bytes / 4, not server counts) | ~203 / ~1224 tokens (811 / 4898 B) | same, byte-identical |
+    | binary | 19,974,498 B | 20,398,114 B (+2.1%) |
+
+    The one 351 ms `--version` run is a cold first launch. Startup to first frame needs a terminal and was not measured; the earlier same-day numbers in `project-3-handoff.md` (first frame +11.6 ms, first request +38.7 ms): the +38.7 ms first-request difference did not reproduce in this table, which supersedes it for `--print`. All token figures here are estimates (bytes / 4), and the measurement is `--print` only: no TUI, no title request and no usage tracker ran. The tracker rows of the Project 2 table were not repeated; Project 3 changes nothing in the tracker. `--print` gets no model-written title, so a title request never precedes the first request.
+  - Verification on the final worktree, 2026-12-03: `go vet ./...` clean; `go test -race -count=1 ./...` passed in every package (78 s wall; `cmd/spring` 51 s, `internal/ui` 59 s, `internal/config` 41 s).

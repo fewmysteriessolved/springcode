@@ -20,6 +20,15 @@ func WithKind(ctx context.Context, kind string) context.Context {
 	return context.WithValue(ctx, kindKey{}, kind)
 }
 
+type metaKey struct{}
+
+// WithMeta fixes where the requests made with ctx come from, in place of what
+// the wrapper's own meta function says: for a request made from a goroutine
+// that must not read the agent's state.
+func WithMeta(ctx context.Context, m Meta) context.Context {
+	return context.WithValue(ctx, metaKey{}, m)
+}
+
 type wrapped struct {
 	l     *Log
 	p     provider.Provider
@@ -41,7 +50,9 @@ func (l *Log) Wrap(p provider.Provider, model string, meta func() Meta) provider
 
 func (w *wrapped) Stream(ctx context.Context, req provider.Request) (<-chan provider.Event, error) {
 	var m Meta
-	if w.meta != nil {
+	if fixed, ok := ctx.Value(metaKey{}).(Meta); ok {
+		m = fixed
+	} else if w.meta != nil {
 		m = w.meta()
 	}
 	if k, ok := ctx.Value(kindKey{}).(string); ok && k != "" {

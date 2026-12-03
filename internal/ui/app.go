@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/charmbracelet/bubbles/list"
 	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -18,6 +19,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/config"
 	"github.com/fewmysteriessolved/springcode/internal/mcp"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/session"
 	"github.com/fewmysteriessolved/springcode/internal/skills"
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
@@ -27,9 +29,12 @@ import (
 
 // Deps is everything the UI needs from the rest of the program.
 type Deps struct {
-	Agent  *agent.Agent
-	Config *config.Config
-	Spring config.Spring
+	// ClipboardImage reads PNG bytes from the clipboard; nil uses the
+	// system clipboard. Tests inject a fake.
+	ClipboardImage func(ctx context.Context) ([]byte, error)
+	Agent          *agent.Agent
+	Config         *config.Config
+	Spring         config.Spring
 	// MCP holds the configured MCP servers and their connections; nil in
 	// tests that do not care about them.
 	MCP *mcp.Manager
@@ -86,18 +91,34 @@ func StopTurn(m tea.Model) {
 // with Program.Send.
 type NoteMsg string
 
+// TitleMsg tells the UI that the session's title was rewritten in the
+// background.
+type TitleMsg struct{}
+
 // agentMsg carries one agent event into the Bubble Tea loop.
 type agentMsg struct{ ev agent.Event }
 
 type app struct {
-	deps  Deps
-	chat  chat
-	view  viewport.Model
-	input textarea.Model
-	spin  spinner.Model
+	deps       Deps
+	chat       chat
+	view       viewport.Model
+	input      textarea.Model
+	history    promptHistory
+	frec       *frecency
+	clipImages map[string]provider.Image // clipboard images by their [Image N] marker
+	pastes     map[string]string
+	waiting    messageQueue
+	shellMode  bool
+	shellBusy  bool
+	shellStop  context.CancelFunc // cancels the running user shell command
+	shellLimit time.Duration      // user shell timeout; zero means tool.DefaultTimeout
+	spin       spinner.Model
 
 	width, height int
 	follow        bool // keep the viewport pinned to the bottom
+	pressed       bool // a left press is down; pressX/pressY is where
+	pressX        int
+	pressY        int
 
 	running   bool
 	cancelled bool
@@ -124,6 +145,7 @@ type app struct {
 	permQ    []*permDialog // requests waiting behind it, oldest first
 	dlg      *listDialog   // open model picker or session list
 	modelRef string        // human provider/model ref of the active model
+	turnFrom time.Time     // when the running turn started, for its footer
 
 	usage     tokens.Breakdown
 	speed     speed
@@ -151,17 +173,20 @@ type app struct {
 	statsSeq     int               // counts stats reads for the whole run, so no old result matches a new screen
 	skillsDirty  bool              // a /skills change waits for the turn to end
 
-	subs        map[string]*item  // sub-agent rows by ID
-	subOrder    []*subAgent       // in launch order
-	subCalls    map[string]string // parent subagent tool call ID to its args
-	autoPending bool              // a model-launched result arrived while running
-	atOff       string            // input text for which esc closed the @ picker
-	atSel       int               // selected row of the @ picker
-	spinning    bool              // a spinner tick chain is running
-	stopped     bool              // the user stopped work: no auto-turn until the next message
-	lastKey     time.Time         // last key typed into the input; zero after a send
-	armTicking  bool              // an arming timer for an unarmed prompt is pending
-	armSeq      int               // counts arming timers, so a stale one is ignored
+	subs         map[string]*item  // sub-agent rows by ID
+	subOrder     []*subAgent       // in launch order
+	subCalls     map[string]string // parent subagent tool call ID to its args
+	autoPending  bool              // a model-launched result arrived while running
+	atOff        string            // input text for which esc closed the @ picker
+	mentionFiles []string
+	mentionBusy  bool      // a file scan for mentionFiles is running
+	mentionGen   int       // bumped when mentionFiles is dropped; stale scans are ignored
+	atSel        int       // selected row of the @ picker
+	spinning     bool      // a spinner tick chain is running
+	stopped      bool      // the user stopped work: no auto-turn until the next message
+	lastKey      time.Time // last key typed into the input; zero after a send
+	armTicking   bool      // an arming timer for an unarmed prompt is pending
+	armSeq       int       // counts arming timers, so a stale one is ignored
 
 	windows       *tokens.Windows
 	quitCh        chan struct{} // closed when the app quits: goroutines sending events give up
@@ -205,6 +230,8 @@ func New(d Deps) tea.Model {
 		now:          time.Now,
 	}
 	a.chat.now = func() time.Time { return a.now() }
+	a.history = loadPromptHistory(d.SpringPath)
+	a.frec = loadFrecency(d.SpringPath)
 	a.quitCh = make(chan struct{})
 	a.windows = d.Windows
 	if a.windows == nil {
@@ -294,7 +321,7 @@ func (a *app) layout() {
 	inputH := inputHeight + styleInputBox.GetVerticalFrameSize()
 	a.view.Width = w
 	aboveH := 0
-	for _, p := range []string{a.permView(), a.slashView(), a.atView(), a.exitHint()} {
+	for _, p := range []string{a.permView(), a.slashView(), a.atView(), a.waiting.view(), a.exitHint()} {
 		if p != "" {
 			aboveH += lipgloss.Height(p)
 		}
@@ -344,6 +371,9 @@ func (a *app) mainView() string {
 	if p := a.atView(); p != "" {
 		parts = append(parts, p)
 	}
+	if p := a.waiting.view(); p != "" {
+		parts = append(parts, p)
+	}
 	if p := a.exitHint(); p != "" {
 		parts = append(parts, p)
 	}
@@ -373,17 +403,49 @@ func (a *app) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.armTimer()
 	}
 	_, cmd := a.update(msg)
-	return a, tea.Batch(cmd, a.armTimer())
+	return a, tea.Batch(cmd, a.armTimer(), a.loadMentionFiles())
 }
 
 func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
+	case editorResult:
+		a.input.SetValue(m.text)
+		a.resetPastes()
+		if m.err != nil {
+			a.note("editor: " + m.err.Error())
+		}
+		a.layout()
+		return a, nil
 	case tea.WindowSizeMsg:
 		a.width, a.height = m.Width, m.Height
 		a.layout()
 		return a, nil
+	case clipImageMsg:
+		return a.onClipImage(m)
 	case NoteMsg:
 		a.note(string(m))
+		return a, nil
+	case TitleMsg:
+		a.syncTitle()
+		a.refresh()
+		return a, nil
+	case mentionFilesMsg:
+		a.onMentionFiles(m)
+		return a, nil
+	case userShellResult:
+		a.shellBusy = false
+		if a.shellStop != nil {
+			a.shellStop()
+			a.shellStop = nil
+		}
+		if m.session != nil {
+			if err := m.session.Append(userMessage(m.text)); err != nil {
+				a.note(err.Error())
+			}
+		}
+		if a.deps.Agent == nil || a.deps.Agent.Session == m.session {
+			a.note(m.text)
+		}
 		return a, nil
 	case windowMsg:
 		if m.ref == a.modelRef {
@@ -464,6 +526,13 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.spin, cmd = a.spin.Update(m)
 		a.refresh()
 		return a, cmd
+	case list.FilterMatchesMsg:
+		if a.dlg != nil {
+			var cmd tea.Cmd
+			a.dlg.list, cmd = a.dlg.list.Update(m)
+			return a, cmd
+		}
+		return a, nil
 	case tea.MouseMsg:
 		return a.onMouse(m)
 	case tea.KeyMsg:
@@ -479,10 +548,50 @@ func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.pmv != nil || a.stv != nil || a.menu != nil {
 		return a, nil // an open box owns the screen; the chat is not visible
 	}
+	if m.Button == tea.MouseButtonLeft {
+		switch m.Action {
+		case tea.MouseActionPress:
+			a.pressed, a.pressX, a.pressY = true, m.X, m.Y
+		case tea.MouseActionRelease:
+			// a click is a release where the press happened
+			if a.pressed && m.X == a.pressX && m.Y == a.pressY {
+				a.clickChat(m.X, m.Y)
+			}
+			a.pressed = false
+		default:
+			a.pressed = false // motion: a drag, not a click
+		}
+		return a, nil
+	}
 	var cmd tea.Cmd
 	a.view, cmd = a.view.Update(m)
 	a.follow = a.view.AtBottom() // same rule as pgup/pgdown
 	return a, cmd
+}
+
+// clickChat opens or closes the collapsible row under a click at screen
+// (x, y). The chat viewport is the top of the left column, so its rows are
+// screen rows 0..Height-1 and its columns 0..Width-1. The clicked row's
+// header stays on the same screen row, and follow is dropped unless the
+// view still ends at the bottom.
+func (a *app) clickChat(x, y int) {
+	if x < 0 || x >= a.view.Width || y < 0 || y >= a.view.Height {
+		return
+	}
+	line := a.view.YOffset + y
+	i := a.chat.itemAt(line)
+	if i < 0 {
+		return
+	}
+	row := line - a.chat.spans[i].first // 0 on the header
+	headerY := y - row
+	if a.chat.ClickLine(line) < 0 {
+		return
+	}
+	a.follow = false
+	a.refresh()
+	a.view.SetYOffset(max(a.chat.spans[i].first-headerY, 0))
+	a.follow = a.view.AtBottom()
 }
 
 func (a *app) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -526,6 +635,30 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if key == "shift+tab" {
 		return a, a.setManual(!a.manual())
 	}
+	if !a.shellMode && (m.Type == tea.KeyCtrlV || (m.Paste && strings.TrimSpace(string(m.Runes)) == "")) {
+		return a, a.clipboardImageCmd(m.Type == tea.KeyCtrlV, string(m.Runes))
+	}
+	if m.Paste && !a.shellMode && a.insertImagePath(string(m.Runes)) {
+		a.lastKey = a.now()
+		a.layout()
+		return a, nil
+	}
+	if m.Paste && strings.Count(string(m.Runes), "\n") >= 10 {
+		a.insertPaste(string(m.Runes))
+		a.lastKey = a.now()
+		a.layout()
+		return a, nil
+	}
+	if a.input.Value() == "" {
+		a.shellMode = !m.Paste && key == "!"
+	}
+	if key == "ctrl+q" {
+		if a.enqueue(a.input.Value(), true) {
+			a.input.Reset()
+			a.layout()
+		}
+		return a, nil
+	}
 	if cmds, open := a.slashCmds(); open {
 		if cmd, handled := a.onSlashKey(m, cmds); handled {
 			return a, cmd
@@ -539,6 +672,11 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "tab":
 		return a, a.toggleMode()
+	case "up", "down":
+		if a.history.navigate(&a.input, key == "up") {
+			a.layout()
+			return a, nil
+		}
 	case "ctrl+p":
 		a.menu = &cmdMenu{}
 		return a, nil
@@ -560,6 +698,10 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.note("restoring files: wait")
 			return a, nil
 		}
+		if a.shellBusy && a.shellStop != nil {
+			a.shellStop()
+			return a, nil
+		}
 		// Esc interrupts the turn: thinking and tool processing stop at once.
 		if a.running && !a.cancelled {
 			return a, a.cancelTurn()
@@ -578,6 +720,10 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return a, nil
 		}
 	case "ctrl+c":
+		if a.shellBusy && a.shellStop != nil {
+			a.shellStop()
+			return a, nil
+		}
 		if a.queued {
 			a.queued = false
 			a.note("send cancelled")
@@ -628,6 +774,10 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (a *app) submit() (tea.Model, tea.Cmd) {
+	if a.shellBusy {
+		a.note("waiting for user shell")
+		return a, nil
+	}
 	text := strings.TrimSpace(a.input.Value())
 	if text == "" && a.chat.ToggleCursor() {
 		a.refresh()
@@ -647,12 +797,32 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 		a.layout()
 		return a, cmd
 	}
-	at := a.deps.Runner != nil && strings.HasPrefix(text, "@")
+	at := a.agentMention(text)
+	a.mentionFiles, a.mentionBusy = nil, false
+	a.mentionGen++
+	if at && a.hasClipImages(a.expandPastes(text)) {
+		a.note("@" + "agent prompts can't carry clipboard images; remove the [Image N] marker or send without @agent")
+		return a, nil
+	}
 	if a.restoring {
 		a.note("busy: restoring files")
 		return a, nil
 	}
+	if a.shellMode && strings.HasPrefix(a.input.Value(), "!") {
+		if a.running || !a.trackerReady {
+			a.note("wait before running a shell command")
+			return a, nil
+		}
+		if !a.beforeNewWork(false) {
+			return a, nil
+		}
+		return a, a.userShell(a.expandPastes(a.input.Value()[1:]))
+	}
 	if a.running && !at {
+		if a.enqueue(text, false) {
+			a.input.Reset()
+			a.layout()
+		}
 		return a, nil
 	}
 	if !a.trackerReady {
@@ -666,10 +836,17 @@ func (a *app) submit() (tea.Model, tea.Cmd) {
 	if !a.beforeNewWork(at) {
 		return a, nil
 	}
+	text = a.expandPastes(text)
+	images := a.takeClipImages(text)
+	a.resetPastes()
+	a.rememberPrompt(text)
 	if at {
 		// The sub-agent's edits need the baseline too, so this waits above.
 		a.launchAt(text)
 		return a, a.startSpin()
+	}
+	if a.deps.Agent != nil {
+		a.deps.Agent.QueueImages(imagesOf(images))
 	}
 	a.input.Reset()
 	a.slashOff, a.slashSel = "", 0
@@ -687,6 +864,7 @@ func (a *app) startTurn(text string) tea.Cmd {
 		a.chat.startWaiting()
 	}
 	a.speed.begin(a.now())
+	a.turnFrom = a.now()
 	a.follow = true
 	a.running, a.cancelled = true, false
 
@@ -695,6 +873,13 @@ func (a *app) startTurn(text string) tea.Cmd {
 	a.events = make(chan agent.Event)
 	run := a.deps.Run
 	if run == nil {
+		ag := a.deps.Agent
+		ag.BeforeRequest = func(ctx context.Context, out chan<- agent.Event) error {
+			resolve := func(ctx context.Context, text string, images []provider.Image) (provider.Message, error) {
+				return ag.ResolveMentions(ctx, out, text, images)
+			}
+			return a.waiting.deliver(ctx, resolve, ag.AppendToTurn)
+		}
 		run = a.deps.Agent.Run
 	}
 	out := a.events
@@ -719,6 +904,7 @@ func (a *app) startSpin() tea.Cmd {
 // turn's end would never be read. Sub-agent and load prompts stay.
 func (a *app) cancelTurn() tea.Cmd {
 	a.cancelled, a.stopped = true, true
+	a.restoreWaiting()
 	a.cancel()
 	if !a.parentPermPending() {
 		return nil // a wait on the turn's events is pending
@@ -747,8 +933,14 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		a.openPermission(e)
 		return a, nil
 	case agent.TurnDoneEvent:
+		if a.cancelled || e.Interrupted || e.Err != nil || a.afterIdle != "" {
+			a.restoreWaiting()
+		}
 		a.speed.active = false
 		a.chat.Apply(e)
+		if !a.cancelled && !e.Interrupted && e.Err == nil {
+			a.chat.AddFooter(a.modelRef, a.now().Sub(a.turnFrom))
+		}
 		auto := a.autoPending && !a.cancelled && !a.stopped && e.Err == nil
 		later := a.compactLater && !a.cancelled && !e.Interrupted
 		a.compactLater = false
@@ -758,6 +950,8 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 			// The /compact typed during the turn; an auto-turn follows it.
 			a.autoAfterComp = auto
 			cmds = append(cmds, a.startCompact())
+		case !later && a.waiting.view() != "":
+			cmds = append(cmds, a.startQueued())
 		case auto:
 			// A model-launched sub-agent finished during the turn after
 			// its last request: answer it now.
@@ -781,7 +975,7 @@ func (a *app) onAgent(ev agent.Event) (tea.Model, tea.Cmd) {
 		return a.onCompactDone(e)
 	case agent.ReasoningEvent:
 		a.speed.delta(a.now(), len(e.Text), false)
-		a.chat.AddReasoning(e.Text)
+		a.chat.AddReasoning(e.Summary)
 		return a, a.wait(a.events) // no re-render: the spinner tick redraws
 	case agent.RetryEvent:
 		// The request starts over after the wait: its timers too.

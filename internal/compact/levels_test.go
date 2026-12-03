@@ -299,6 +299,12 @@ func randConv(r *rand.Rand) []provider.Message {
 	return ms
 }
 
+// blowupLimit is a guard against runaway cost (an exponential or unbounded
+// loop), not a speed target: these cases take well under a second, and a
+// 1 s limit failed whenever other test packages loaded the machine. The
+// limit is far above any loaded run and far below the test timeout.
+const blowupLimit = 30 * slowdown * time.Second
+
 func TestPropertyLevels(t *testing.T) {
 	start := time.Now()
 	r := rand.New(rand.NewSource(1))
@@ -344,7 +350,7 @@ func TestPropertyLevels(t *testing.T) {
 	if fitted < 20 || tooLarge < 5 {
 		t.Errorf("the generator is not exercising both outcomes: %d fitted, %d too large", fitted, tooLarge)
 	}
-	if d := time.Since(start); d > slowdown*time.Second {
+	if d := time.Since(start); d > blowupLimit {
 		t.Errorf("took %v", d)
 	}
 }
@@ -393,7 +399,7 @@ func TestPropertySplitAndSummarize(t *testing.T) {
 			t.Fatalf("case %d: sent %d, budget %d", i, c, budget)
 		}
 	}
-	if d := time.Since(start); d > slowdown*time.Second {
+	if d := time.Since(start); d > blowupLimit {
 		t.Errorf("took %v", d)
 	}
 }

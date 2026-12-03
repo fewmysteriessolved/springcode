@@ -40,10 +40,7 @@ func compactionSummarizer(cfg *config.Config, ulog *usage.Log, defs []agents.Def
 	}
 	var once sync.Once
 	sum := func() (provider.Provider, string) {
-		p, m, err := cfg.Resolve(d.Model)
-		if err == nil && !p.Supported {
-			err = &unsupported{p.ID}
-		}
+		p, m, ok, err := sideModel(cfg, d.Model)
 		if err != nil {
 			once.Do(func() {
 				msg := d.ModelError(err).Error()
@@ -54,20 +51,11 @@ func compactionSummarizer(cfg *config.Config, ulog *usage.Log, defs []agents.Def
 			})
 			return nil, ""
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), summarizerCheck)
-		defer cancel()
-		isLM, err := lmstudio.Detect(ctx, p.BaseURL, p.APIKey)
-		if err != nil {
+		if !ok {
 			return nil, ""
 		}
-		if isLM {
-			loaded, err := lmstudio.Loaded(ctx, p.BaseURL, p.APIKey)
-			if err != nil || !loaded[m.ModelID] {
-				return nil, ""
-			}
-		}
 		wins.Get(d.Model, m, p.BaseURL, p.APIKey) // starts the lookup of its window
-		return ulog.Wrap(provider.NewOpenAI(p.BaseURL, p.APIKey, nil), cfg.BaseRef(d.Model), parent.UsageMeta("compact")), m.ModelID
+		return ulog.Wrap(provider.NewModelClient(p.BaseURL, p.APIKey, nil, m.RefusesImages), cfg.BaseRef(d.Model), parent.UsageMeta("compact")), m.ModelID
 	}
 	// The window of the model a call returned: no state is shared between
 	// calls.
@@ -77,6 +65,56 @@ func compactionSummarizer(cfg *config.Config, ulog *usage.Log, defs []agents.Def
 			return 0
 		}
 		return wins.Get(d.Model, m, p.BaseURL, p.APIKey)
+	}
+}
+
+// sideModel is ref, a provider/model, for a request of springcode's own
+// (a summary, a title), without ever loading a model. err says the model is
+// unknown or not supported. ok is false when it must not be used though
+// nothing is wrong: LM Studio has not loaded it, or could not say within 2 s.
+func sideModel(cfg *config.Config, ref string) (p config.Provider, m config.Model, ok bool, err error) {
+	p, m, err = cfg.Resolve(ref)
+	if err == nil && !p.Supported {
+		err = &unsupported{p.ID}
+	}
+	if err != nil {
+		return p, m, false, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), summarizerCheck)
+	defer cancel()
+	isLM, err := lmstudio.Detect(ctx, p.BaseURL, p.APIKey)
+	if err != nil {
+		return p, m, false, nil
+	}
+	if isLM {
+		loaded, err := lmstudio.Loaded(ctx, p.BaseURL, p.APIKey)
+		if err != nil || !loaded[m.ModelID] {
+			return p, m, false, nil
+		}
+	}
+	return p, m, true, nil
+}
+
+// titleModel is where session titles are asked for: the model of the agent
+// named `title`, else `small_model`, else nil, which is the current model.
+// A model that cannot be used gives the current model, silently (nothing is
+// worth a note here). It never loads a model.
+func titleModel(cfg *config.Config, ulog *usage.Log, defs []agents.Def) func() (provider.Provider, string) {
+	ref := cfg.SmallModel
+	for i := range defs {
+		if defs[i].Name == "title" && defs[i].Model != "" {
+			ref = defs[i].Model
+		}
+	}
+	if ref == "" {
+		return nil
+	}
+	return func() (provider.Provider, string) {
+		p, m, ok, err := sideModel(cfg, ref)
+		if err != nil || !ok {
+			return nil, ""
+		}
+		return ulog.Wrap(provider.NewModelClient(p.BaseURL, p.APIKey, nil, m.RefusesImages), cfg.BaseRef(ref), nil), m.ModelID // the request brings its own meta (usage.WithMeta)
 	}
 }
 

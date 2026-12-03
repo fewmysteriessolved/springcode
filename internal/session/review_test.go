@@ -7,6 +7,33 @@ import (
 	"time"
 )
 
+func TestForkIndependentAfterReopen(t *testing.T) {
+	store, original := newSess(t)
+	turn(t, original, "shared")
+	shared := original.History()[:2]
+	turn(t, original, "original suffix")
+	selected := original.History()[2]
+	fork, err := store.Fork(original, selected.N)
+	must(t, err)
+	if fork.Meta.ID == original.Meta.ID {
+		t.Fatal("fork reused the original ID")
+	}
+	fork = reopen(t, store, fork)
+	if got := fork.View(); len(got) != 2 || !reflect.DeepEqual(got[0], shared[0].Message) || !reflect.DeepEqual(got[1], shared[1].Message) {
+		t.Fatalf("unexpected fork prefix: %+v", got)
+	}
+	turn(t, fork, "fork only")
+	wantFork := fork.View()
+	original = reopen(t, store, original)
+	if got := original.View(); len(got) != 4 || got[2].Content != "original suffix" {
+		t.Fatalf("fork write changed original: %+v", got)
+	}
+	turn(t, original, "original only")
+	if got := reopen(t, store, fork).View(); !reflect.DeepEqual(got, wantFork) {
+		t.Fatalf("original write changed fork: %+v", got)
+	}
+}
+
 func TestReviewCommitPreservesPendingOperation(t *testing.T) {
 	st, x := newSess(t)
 	turn(t, x, "one")

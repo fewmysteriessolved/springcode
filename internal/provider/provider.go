@@ -21,6 +21,7 @@ type ToolCall struct {
 }
 
 type Message struct {
+	Images []Image `json:"images,omitempty"`
 	// Checkpoint identifies a generated session summary, never user text.
 	Checkpoint bool `json:"-"`
 	Role       Role
@@ -59,6 +60,7 @@ const (
 )
 
 type Event struct {
+	Summary                        string // provider-designated displayable reasoning summary delta
 	Kind                           EventKind
 	Text                           string
 	Call                           ToolCall

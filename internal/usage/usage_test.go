@@ -613,3 +613,23 @@ func TestWrapPassesProviderErrors(t *testing.T) {
 		t.Fatalf("entries = %d, want only the accepted request", len(es))
 	}
 }
+
+// TestEstimateCountsImages: with no usage from the server, the logged input
+// estimate includes the images of the request.
+func TestEstimateCountsImages(t *testing.T) {
+	srv := testutil.NewMock(t, []string{text("ok"), stop, "[DONE]"})
+	l := Open(t.TempDir())
+	p := l.Wrap(provider.NewOpenAI(srv.URL, "k", nil), "mock/m", meta("main"))
+	r := req("a question")
+	r.Messages[1].Images = []provider.Image{{MIME: "image/png", Data: []byte("x"), Width: 1000, Height: 1000}}
+	ch, err := p.Stream(context.Background(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drain(t, ch)
+	es := readAll(t, l)
+	bare := tokens.Measure("be brief", "", nil, nil, []provider.Message{{Role: provider.User, Content: "a question"}}, 0).Total
+	if len(es) != 1 || !es[0].Estimated || es[0].Input != bare+765 {
+		t.Fatalf("entries %+v, want input %d", es, bare+765)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/fewmysteriessolved/springcode/internal/agent"
@@ -144,6 +145,53 @@ func TestThinkingRowDuringReasoning(t *testing.T) {
 	feed(a, agent.TextEvent{Text: "answer"})
 	if strings.Contains(plain(a.chat.View(80)), "thinking") {
 		t.Fatal("thinking row should end with text")
+	}
+}
+
+func TestLiveThinkingToggle(t *testing.T) {
+	a, _ := speedApp(t)
+	view := func() string { return plain(a.View()) }
+	stream := func(events ...agent.Event) {
+		for _, event := range events {
+			a.Update(agentMsg{ev: event})
+			a.Update(spinner.TickMsg{})
+		}
+	}
+	stream(agent.ReasoningEvent{Text: "private", Summary: "  "})
+	tap(a, "alt+up")
+	if a.chat.Selected() >= 0 {
+		t.Fatal("empty summary is selectable")
+	}
+	stream(agent.ReasoningEvent{Summary: "Checking"})
+	if strings.Contains(view(), "Checking") {
+		t.Fatal("summary started expanded")
+	}
+	tap(a, "alt+up")
+	tap(a, "enter")
+	stream(agent.ReasoningEvent{Summary: " inputs"})
+	if !strings.Contains(view(), "Checking inputs") {
+		t.Fatal(view())
+	}
+	tap(a, "enter")
+	stream(agent.ReasoningEvent{Summary: " now"})
+	if strings.Contains(view(), "Checking") {
+		t.Fatal(view())
+	}
+	tap(a, "enter")
+	if v := view(); strings.Count(v, "Checking inputs now") != 1 || strings.Contains(v, "private") {
+		t.Fatal(v)
+	}
+	stream(agent.TextEvent{Text: "Done"}, agent.UsageEvent{CompletionTokens: 1}, agent.TurnDoneEvent{})
+	if !strings.Contains(view(), "Checking inputs now") {
+		t.Fatal("finishing the turn collapsed the summary")
+	}
+	tap(a, "enter")
+	if strings.Contains(view(), "Checking") {
+		t.Fatal("completed summary did not collapse")
+	}
+	tap(a, "enter")
+	if !strings.Contains(view(), "Checking inputs now") {
+		t.Fatal("completed summary did not reopen")
 	}
 }
 

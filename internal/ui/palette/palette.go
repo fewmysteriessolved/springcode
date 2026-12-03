@@ -16,6 +16,7 @@ const (
 	InkHex       = "#181736"
 	TealHex      = "#45F7F5" // diff additions
 	RedHex       = "#FF5F87" // diff removals, errors
+	PanelHex     = "#2A2520" // tool output background
 )
 
 // Colours.
@@ -30,4 +31,5 @@ var (
 	Ink       = lipgloss.Color(InkHex)
 	Teal      = lipgloss.Color(TealHex)
 	Red       = lipgloss.Color(RedHex)
+	Panel     = lipgloss.Color(PanelHex)
 )

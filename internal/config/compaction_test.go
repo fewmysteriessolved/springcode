@@ -104,3 +104,27 @@ func TestConfigFormsLayers(t *testing.T) {
 		t.Errorf("got %+v, want %+v", cfg.Compaction, want)
 	}
 }
+
+func TestTitlesAndSmallModel(t *testing.T) {
+	cfg := loadCompaction(t, `{}`)
+	if !cfg.Titles || cfg.SmallModel != "" {
+		t.Fatalf("defaults: %v %q", cfg.Titles, cfg.SmallModel)
+	}
+	cfg = loadCompaction(t, `{"titles": false, "small_model": "lms/tiny#high"}`)
+	if cfg.Titles || cfg.SmallModel != "lms/tiny" {
+		t.Fatalf("%v %q", cfg.Titles, cfg.SmallModel)
+	}
+	// The nearer file wins per key.
+	cfg = loadCompaction(t, `{"titles": false, "small_model": "a/b"}`, `{"titles": true}`)
+	if !cfg.Titles || cfg.SmallModel != "a/b" {
+		t.Fatalf("%v %q", cfg.Titles, cfg.SmallModel)
+	}
+	cfg = loadCompaction(t, `{"titles": "no", "small_model": 3}`)
+	if !cfg.Titles || cfg.SmallModel != "" || !hasNote(cfg, "titles") || !hasNote(cfg, "small_model") {
+		t.Fatalf("%v %q %v", cfg.Titles, cfg.SmallModel, cfg.Notes)
+	}
+	cfg = loadCompaction(t, `{"small_model": "nonsense"}`)
+	if cfg.SmallModel != "" || !hasNote(cfg, "small_model") {
+		t.Fatalf("%q %v", cfg.SmallModel, cfg.Notes)
+	}
+}
