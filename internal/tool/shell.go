@@ -18,6 +18,9 @@ import (
 
 const defaultTimeoutMS = 120000
 
+// DefaultTimeout is how long a shell command may run unless told otherwise.
+const DefaultTimeout = defaultTimeoutMS * time.Millisecond
+
 type shellTool struct{}
 
 // pickShell chooses the shell that runs commands. Models write POSIX

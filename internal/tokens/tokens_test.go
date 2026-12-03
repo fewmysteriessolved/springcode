@@ -174,3 +174,13 @@ func TestScaleNeverNegative(t *testing.T) {
 		}
 	}
 }
+
+func TestMeasureCountsImages(t *testing.T) {
+	plain := []provider.Message{{Role: provider.User, Content: "look"}}
+	with := []provider.Message{{Role: provider.User, Content: "look", Images: []provider.Image{{Width: 1000, Height: 1000}}}}
+	a := Measure("", "", nil, nil, plain, 0)
+	b := Measure("", "", nil, nil, with, 0)
+	if b.Chat-a.Chat != 765 || b.Total-a.Total != 765 {
+		t.Fatalf("image added chat %d total %d, want 765", b.Chat-a.Chat, b.Total-a.Total)
+	}
+}

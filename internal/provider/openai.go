@@ -4,16 +4,19 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 )
 
 type openAI struct {
+	refusesImages   bool
 	baseURL, apiKey string
 	hc              *http.Client
 }
@@ -21,10 +24,14 @@ type openAI struct {
 // NewOpenAI returns a streaming OpenAI chat-completions client. A nil hc
 // means a client with no overall timeout; cancel streams through ctx.
 func NewOpenAI(baseURL, apiKey string, hc *http.Client) Provider {
+	return NewModelClient(baseURL, apiKey, hc, false)
+}
+
+func NewModelClient(baseURL, apiKey string, hc *http.Client, refusesImages bool) Provider {
 	if hc == nil {
 		hc = &http.Client{}
 	}
-	return &openAI{baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, hc: hc}
+	return &openAI{baseURL: strings.TrimRight(baseURL, "/"), apiKey: apiKey, hc: hc, refusesImages: refusesImages}
 }
 
 type wireToolCall struct {
@@ -39,14 +46,27 @@ type wireToolCall struct {
 
 type wireMessage struct {
 	Role       string         `json:"role"`
-	Content    *string        `json:"content"`
+	Content    any            `json:"content"`
 	ToolCalls  []wireToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string         `json:"tool_call_id,omitempty"`
 }
 
+func imageParts(text string, images []Image) []map[string]any {
+	var parts []map[string]any
+	if text != "" {
+		parts = append(parts, map[string]any{"type": "text", "text": text})
+	}
+	for _, im := range images {
+		url := "data:" + im.MIME + ";base64," + base64.StdEncoding.EncodeToString(im.Data)
+		parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": url}})
+	}
+	return parts
+}
+
 func buildBody(req Request) ([]byte, error) {
 	msgs := make([]wireMessage, 0, len(req.Messages))
-	for _, m := range req.Messages {
+	var pending []Image
+	for i, m := range req.Messages {
 		wm := wireMessage{Role: string(m.Role), ToolCallID: m.ToolCallID}
 		if m.Content != "" || len(m.ToolCalls) == 0 {
 			c := m.Content
@@ -58,7 +78,16 @@ func buildBody(req Request) ([]byte, error) {
 			w.Function.Arguments = tc.Args
 			wm.ToolCalls = append(wm.ToolCalls, w)
 		}
+		if m.Role == ToolRole {
+			pending = append(pending, m.Images...)
+		} else if len(m.Images) > 0 {
+			wm.Content = imageParts(m.Content, m.Images)
+		}
 		msgs = append(msgs, wm)
+		if len(pending) > 0 && (i+1 == len(req.Messages) || req.Messages[i+1].Role != ToolRole) {
+			msgs = append(msgs, wireMessage{Role: string(User), Content: imageParts("", pending)})
+			pending = nil
+		}
 	}
 	type fn struct {
 		Name        string          `json:"name"`
@@ -84,6 +113,26 @@ func buildBody(req Request) ([]byte, error) {
 }
 
 func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) {
+	if o.refusesImages {
+		// Images already in the history become a text note, so a model
+		// switch cannot wedge the session; the newest message must not
+		// carry any.
+		msgs := slices.Clone(req.Messages)
+		for i := range msgs {
+			if len(msgs[i].Images) == 0 {
+				continue
+			}
+			if i == len(msgs)-1 {
+				return nil, fmt.Errorf("model %s does not accept images", req.Model)
+			}
+			n := len(msgs[i].Images)
+			msgs[i].Images = nil
+			for ; n > 0; n-- {
+				msgs[i].Content = strings.TrimRight(msgs[i].Content, "\n") + "\n[image omitted: model takes no images]"
+			}
+		}
+		req.Messages = msgs
+	}
 	body, err := buildBody(req)
 	if err != nil {
 		return nil, err
@@ -130,9 +179,13 @@ func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) 
 type chunk struct {
 	Choices []struct {
 		Delta struct {
-			Content   string         `json:"content"`
-			Reasoning string         `json:"reasoning_content"`
-			Think     string         `json:"reasoning"`
+			Content          string `json:"content"`
+			Reasoning        string `json:"reasoning_content"`
+			Think            string `json:"reasoning"`
+			ReasoningDetails []struct {
+				Type    string `json:"type"`
+				Summary string `json:"summary"`
+			} `json:"reasoning_details"`
 			ToolCalls []wireToolCall `json:"tool_calls"`
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
@@ -203,7 +256,13 @@ func (o *openAI) readStream(r io.Reader, send func(Event) bool) error {
 			if r == "" {
 				r = ch.Delta.Think
 			}
-			if r != "" && !send(Event{Kind: ReasoningDelta, Text: r}) {
+			var summary strings.Builder
+			for _, detail := range ch.Delta.ReasoningDetails {
+				if detail.Type == "reasoning.summary" {
+					summary.WriteString(detail.Summary)
+				}
+			}
+			if (r != "" || summary.Len() > 0) && !send(Event{Kind: ReasoningDelta, Text: r, Summary: summary.String()}) {
 				return nil
 			}
 			if ch.Delta.Content != "" && !send(Event{Kind: TextDelta, Text: ch.Delta.Content}) {

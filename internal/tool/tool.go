@@ -24,6 +24,7 @@ type Context struct {
 // Result is a tool's outcome. Title is a one-line summary for the chat;
 // Diff is a unified diff, set only by write and edit.
 type Result struct {
+	Images []provider.Image
 	Output string
 	Title  string
 	Diff   string

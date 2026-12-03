@@ -11,9 +11,11 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -73,12 +75,14 @@ type toolCallRec struct {
 }
 
 type msgRec struct {
-	Role       provider.Role `json:"role"`
-	Content    string        `json:"content,omitempty"`
-	ToolCalls  []toolCallRec `json:"tool_calls,omitempty"`
-	ToolCallID string        `json:"tool_call_id,omitempty"`
-	N          int           `json:"n,omitempty"`
-	Step       int           `json:"step,omitempty"`
+	Images     []provider.Image `json:"-"`
+	ImageRefs  []string         `json:"images,omitempty"`
+	Role       provider.Role    `json:"role"`
+	Content    string           `json:"content,omitempty"`
+	ToolCalls  []toolCallRec    `json:"tool_calls,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	N          int              `json:"n,omitempty"`
+	Step       int              `json:"step,omitempty"`
 }
 
 type line struct {
@@ -102,16 +106,126 @@ func toRec(m provider.Message) msgRec {
 }
 
 func fromRec(r msgRec) provider.Message {
-	m := provider.Message{Role: r.Role, Content: r.Content, ToolCallID: r.ToolCallID}
+	m := provider.Message{Images: r.Images, Role: r.Role, Content: r.Content, ToolCallID: r.ToolCallID}
 	for _, c := range r.ToolCalls {
 		m.ToolCalls = append(m.ToolCalls, provider.ToolCall{ID: c.ID, Name: c.Name, Args: c.Args})
 	}
 	return m
 }
 
+// Image files are content-addressed so repeated reads share the same bytes.
+func (x *Session) storeImages(images []provider.Image) ([]string, error) {
+	var refs []string
+	for _, im := range images {
+		data, err := json.Marshal(im)
+		if err != nil {
+			return nil, err
+		}
+		ref := fmt.Sprintf("%x", sha256.Sum256(data))
+		dir := x.path + ".images"
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+		file := filepath.Join(dir, ref)
+		if _, err := os.Stat(file); os.IsNotExist(err) {
+			tmp, err := os.CreateTemp(dir, ".image-")
+			if err != nil {
+				return nil, err
+			}
+			_, err = tmp.Write(data)
+			closeErr := tmp.Close()
+			if err == nil {
+				err = closeErr
+			}
+			if err == nil {
+				err = os.Rename(tmp.Name(), file)
+			}
+			if err != nil {
+				os.Remove(tmp.Name())
+				return nil, err
+			}
+		} else if err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+func (x *Session) replayRecord(l line) error {
+	if l.Msg != nil {
+		for _, ref := range l.Msg.ImageRefs {
+			hash, err := hex.DecodeString(ref)
+			if err != nil || len(hash) != sha256.Size {
+				return errors.New("invalid session image reference")
+			}
+			// A missing or damaged image file (a partial copy or restore)
+			// must not lose the text conversation: replay a placeholder.
+			var im provider.Image
+			data, err := os.ReadFile(filepath.Join(x.path+".images", ref))
+			if err == nil && fmt.Sprintf("%x", sha256.Sum256(data)) != ref {
+				err = errors.New("corrupt session image")
+			}
+			if err == nil {
+				err = json.Unmarshal(data, &im)
+			}
+			if err != nil {
+				l.Msg.Content = strings.TrimRight(l.Msg.Content, "\n") + "\n[image unavailable]"
+				continue
+			}
+			l.Msg.Images = append(l.Msg.Images, im)
+		}
+	}
+	x.st.replay(l)
+	return nil
+}
+
 func (s Store) file(id string) string { return filepath.Join(s.Root, id+".jsonl") }
 
 func (s Store) New(dir, model string) (*Session, error) { return s.create(dir, model, "", "", 0) }
+
+// Fork copies visible conversation history before the selected user message;
+// the caller offers that message's text for editing.
+func (s Store) Fork(source *Session, number int) (*Session, error) {
+	history := source.History()
+	end := -1
+	for i, row := range history {
+		if row.N == number && row.Message.Role == provider.User && !isReportOrRequest(row.Message) {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		return nil, errors.New("select a user message to fork")
+	}
+	meta := source.Metadata()
+	fork, err := s.create(meta.Dir, meta.Model, "", meta.Title, 0)
+	if err != nil {
+		return nil, err
+	}
+	var numbers []int
+	for _, row := range history[:end] {
+		if row.Compaction != nil {
+			c := *row.Compaction
+			c.Step = 0
+			c.Keep = 1
+			for _, n := range numbers {
+				if n < row.Compaction.Keep {
+					c.Keep++
+				}
+			}
+			err = fork.Compact(c)
+		} else {
+			err = fork.Append(row.Message)
+			numbers = append(numbers, row.N)
+		}
+		if err != nil {
+			s.Remove(fork.Metadata().ID)
+			return nil, err
+		}
+	}
+	return fork, nil
+}
 
 // NewChild creates a sub-agent's session: Meta.Parent is parent and the
 // title is set from the start. List leaves child sessions out.
@@ -171,7 +285,18 @@ func (s Store) create(dir, model, parent, title string, parentStep int) (*Sessio
 }
 
 // Remove deletes a session's file (a launch that failed after creating it).
-func (s Store) Remove(id string) { _ = os.Remove(s.file(id)) }
+func (s Store) Remove(id string) {
+	p := s.file(id)
+	_ = os.Remove(p)
+	_ = os.RemoveAll(p + ".images")
+	removeLockFiles(p)
+}
+
+// removeLockFiles deletes the lock sidecars of a session file.
+func removeLockFiles(p string) {
+	_ = os.Remove(p + ".lock")
+	_ = os.Remove(p + ".recovery.lock")
+}
 
 func metaLine(m Meta) ([]byte, error) {
 	b, err := json.Marshal(line{Meta: &m})
@@ -187,7 +312,7 @@ func metaLine(m Meta) ([]byte, error) {
 func (x *Session) Append(m provider.Message) error {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	lock, err := x.startMutationWithin(5*time.Second)
+	lock, err := x.startMutationWithin(5 * time.Second)
 	if err != nil {
 		return err
 	}
@@ -252,12 +377,31 @@ func ptr[T any](v T) *T { return &v }
 
 // SetTitle truncates t to 60 runes and rewrites the meta line via temp+rename.
 func (x *Session) SetTitle(t string) error {
+	_, err := x.setTitle(t, nil)
+	return err
+}
+
+// SetTitleIf is SetTitle when the title is still old, and does nothing
+// otherwise (false): a title written in the background must not replace one
+// the user set meanwhile.
+func (x *Session) SetTitleIf(old, t string) (bool, error) {
+	return x.setTitle(t, &old)
+}
+
+func (x *Session) setTitle(t string, only *string) (bool, error) {
 	if r := []rune(t); len(r) > maxTitleRunes {
 		t = string(r[:maxTitleRunes])
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	lock, err := x.startMutationWithin(5*time.Second)
+	if only != nil && x.Meta.Title != *only {
+		return false, nil
+	}
+	return true, x.writeTitle(t)
+}
+
+func (x *Session) writeTitle(t string) error {
+	lock, err := x.startMutationWithin(5 * time.Second)
 	if err != nil {
 		return err
 	}
@@ -327,6 +471,10 @@ func readMeta(r *bufio.Reader) (Meta, int, error) {
 // sessions (Parent set) are left out. Only the first line
 // of each file is read; Updated comes from the file mtime.
 func (s Store) List(dir string) ([]Meta, error) {
+	return s.list(dir, false)
+}
+
+func (s Store) list(dir string, includeChildren bool) ([]Meta, error) {
 	ents, err := os.ReadDir(s.Root)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -349,7 +497,7 @@ func (s Store) List(dir string) ([]Meta, error) {
 			mt = st.ModTime()
 		}
 		f.Close()
-		if err != nil || m.Dir != dir || m.Parent != "" {
+		if err != nil || m.Dir != dir || (!includeChildren && m.Parent != "") || e.Name() != m.ID+".jsonl" {
 			continue
 		}
 		if !mt.IsZero() {
@@ -359,6 +507,58 @@ func (s Store) List(dir string) ([]Meta, error) {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
 	return out, nil
+}
+
+// DeleteTree removes descendants before their parent so a failed deletion can be retried.
+func (s Store) DeleteTree(dir, id string) error {
+	all, err := s.list(dir, true)
+	if err != nil {
+		return err
+	}
+	children := make(map[string][]string)
+	found := false
+	for _, m := range all {
+		children[m.Parent] = append(children[m.Parent], m.ID)
+		if m.ID == id && m.Parent == "" {
+			found = true
+		}
+	}
+	if !found {
+		return os.ErrNotExist
+	}
+	ids := []string{id}
+	for i := 0; i < len(ids); i++ {
+		ids = append(ids, children[ids[i]]...)
+	}
+	// Take every lock without waiting first: a session another process has
+	// open is not deleted from under it, and nothing is removed then.
+	var held []*fileLock
+	defer func() {
+		for _, l := range held {
+			l.Close()
+		}
+	}()
+	for _, sid := range ids {
+		l, err := lockSessionWithin(s.file(sid), 0)
+		if err != nil {
+			if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+				return fmt.Errorf("session %s is in use by another springcode process; close it there first", sid)
+			}
+			return err
+		}
+		held = append(held, l)
+	}
+	for i := len(ids) - 1; i >= 0; i-- {
+		// Images go first: if that fails the log remains, so a retry still finds the session.
+		if err := os.RemoveAll(s.file(ids[i]) + ".images"); err != nil {
+			return err
+		}
+		if err := os.Remove(s.file(ids[i])); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		removeLockFiles(s.file(ids[i]))
+	}
+	return nil
 }
 
 // Open loads a session. A torn (unparseable or unterminated) final line is
@@ -406,7 +606,9 @@ func loadSession(p string) (*Session, error) {
 			var l line
 			complete := b[len(b)-1] == '\n'
 			if jerr := json.Unmarshal(b, &l); jerr == nil && complete {
-				x.st.replay(l)
+				if err := x.replayRecord(l); err != nil {
+					return nil, err
+				}
 				good += int64(len(b))
 			} else if !complete {
 				torn = true
@@ -441,12 +643,12 @@ func writeTitlePart(f *os.File, b []byte) error {
 }
 
 // The sidecar inode remains stable across title renames. Closing the descriptor releases flock.
-func lockSession(path string) (*os.File, error) {
+func lockSession(path string) (*fileLock, error) {
 	// Interactive mutations never wait for another process.
 	return lockSessionWithin(path, 0)
 }
 
-func lockSessionWithin(path string, wait time.Duration) (*os.File, error) {
+func lockSessionWithin(path string, wait time.Duration) (*fileLock, error) {
 	deadline := time.Now().Add(wait)
 	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -466,13 +668,25 @@ func lockSessionWithin(path string, wait time.Duration) (*os.File, error) {
 		f.Close()
 		return nil, err
 	}
-	return f, nil
+	return &fileLock{f}, nil
 }
-func (x *Session) startMutation() (*os.File, error) {
+
+// fileLock is a held flock on a sidecar file. flock belongs to the open file
+// description, not to the descriptor, so closing the descriptor does not
+// release it while a child process forked at that moment still has a copy
+// (it keeps it until its exec closes it). Close therefore unlocks first.
+type fileLock struct{ *os.File }
+
+func (l *fileLock) Close() error {
+	syscall.Flock(int(l.File.Fd()), syscall.LOCK_UN)
+	return l.File.Close()
+}
+
+func (x *Session) startMutation() (*fileLock, error) {
 	return x.startMutationWithin(0)
 }
 
-func (x *Session) startMutationWithin(wait time.Duration) (*os.File, error) {
+func (x *Session) startMutationWithin(wait time.Duration) (*fileLock, error) {
 	lock, err := lockSessionWithin(x.path, wait)
 	if err != nil {
 		return nil, err
@@ -522,7 +736,9 @@ func (x *Session) refreshLocked() error {
 			} else {
 				var l line
 				if json.Unmarshal(b, &l) == nil {
-					x.st.replay(l)
+					if err := x.replayRecord(l); err != nil {
+						return err
+					}
 				}
 				x.readOffset += int64(len(b))
 			}
@@ -541,7 +757,7 @@ func (x *Session) refreshLocked() error {
 
 // LockRecovery serializes the UI file operation from planning through finish.
 // Process exit releases the lease without clearing any recovery marker.
-func (x *Session) LockRecovery() (*os.File, error) {
+func (x *Session) LockRecovery() (io.Closer, error) {
 	lease, err := lockSessionWithin(x.path+".recovery", 0)
 	if err != nil {
 		return nil, err

@@ -20,7 +20,7 @@ func TestChatToolRow(t *testing.T) {
 	c.Apply(agent.ToolStartEvent{ID: "1", Name: "edit"})
 	c.Apply(agent.ToolEndEvent{ID: "1", Result: tool.Result{Title: "a.go +1 -1", Diff: diff}})
 	out := plain(c.View(80))
-	for _, want := range []string{"edit", "a.go +1 -1", "@@ -1 +1 @@", "-old line", "+new line"} {
+	for _, want := range []string{"✓ Edit", "a.go +1 -1", "@@ -1 +1 @@", "-old line", "+new line"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("view missing %q:\n%s", want, out)
 		}
@@ -31,7 +31,7 @@ func TestChatToolError(t *testing.T) {
 	c := &chat{}
 	c.Apply(agent.ToolStartEvent{ID: "1", Name: "bash"})
 	c.Apply(agent.ToolEndEvent{ID: "1", Err: fmt.Errorf("boom")})
-	if out := plain(c.View(80)); !strings.Contains(out, "✗ boom") {
+	if out := plain(c.View(80)); !strings.Contains(out, "✗ Bash") || !strings.Contains(out, "boom") {
 		t.Errorf("missing error row:\n%s", out)
 	}
 }

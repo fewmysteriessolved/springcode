@@ -3,6 +3,7 @@ package tool
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 
@@ -49,6 +50,13 @@ func (readTool) Run(c Context, args json.RawMessage) (Result, error) {
 	} else {
 		var b []byte
 		if b, err = os.ReadFile(full); err == nil {
+			if strings.HasPrefix(http.DetectContentType(b), "image/") {
+				im, err := provider.NormalizeImage(b)
+				if err != nil {
+					return Result{}, fmt.Errorf("read image %s: %w", a.Path, err)
+				}
+				return Result{Output: "[Image 1]", Title: a.Path, Images: []provider.Image{im}}, nil
+			}
 			all = splitLines(strings.ReplaceAll(string(b), "\r\n", "\n"))
 		}
 	}

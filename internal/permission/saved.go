@@ -167,7 +167,9 @@ func (s *Saved) lock(wait time.Duration) (unlock func(), err error) {
 	for end := time.Now().Add(wait); ; time.Sleep(lockPause) {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
-			return func() { f.Close() }, nil
+			// Unlock explicitly: a child forked while the lock is held keeps
+			// the open file description (and so the lock) until it execs.
+			return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
 		}
 		if err != syscall.EWOULDBLOCK && err != syscall.EINTR || time.Until(end) < lockPause {
 			f.Close()

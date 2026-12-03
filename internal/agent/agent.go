@@ -74,7 +74,7 @@ func (e PermissionEvent) NoAlways() bool {
 
 // ReasoningEvent is streamed thinking. It is only for display timing: it is
 // not stored in the session and not sent back to the model.
-type ReasoningEvent struct{ Text string }
+type ReasoningEvent struct{ Text, Summary string }
 
 // ToolArgsEvent reports a streamed fragment of tool-call arguments (Bytes
 // long). It only marks that output has started; nothing is stored.
@@ -106,13 +106,18 @@ type TurnDoneEvent struct {
 }
 
 type Agent struct {
-	Provider provider.Provider
-	Model    string
-	Tools    *tool.Registry
-	Rules    permission.Rules
-	Session  *session.Session
-	Dir      string
-	Project  project.Project
+	imgMu        sync.Mutex
+	queuedImages []provider.Image
+	mentionSeq   atomic.Int64
+	// BeforeRequest persists any steering messages accepted by the composer.
+	BeforeRequest func(context.Context, chan<- Event) error
+	Provider      provider.Provider
+	Model         string
+	Tools         *tool.Registry
+	Rules         permission.Rules
+	Session       *session.Session
+	Dir           string
+	Project       project.Project
 	// Plan is plan mode: edit and write are not sent, shell and every
 	// non-builtin tool always ask and the plan line is appended to the system
 	// prompt. Set between turns.
@@ -150,6 +155,14 @@ type Agent struct {
 	// Summarizer returned, when known (0 otherwise: this model's is used).
 	Summarizer       func() (provider.Provider, string)
 	SummarizerWindow func(model string) int
+	// Titles has the model write the session's title after the first turn;
+	// off, the first message stays the title. TitleModel is where that is
+	// asked (nil, or a nil provider: this agent's own), OnTitle is called
+	// when a title was written. Sub-agents do none of it.
+	Titles     bool
+	TitleModel func() (provider.Provider, string)
+	OnTitle    func()
+	title      *titleJob
 
 	// KeepPartial is for --print, where text goes out as it streams and cannot
 	// be taken back: once a request has sent text, a failure ends the turn
@@ -295,7 +308,19 @@ func planBlocked(name string) bool { return name == "edit" || name == "write" }
 // that are pending, and sends nothing when there are none. The last event sent is always a TurnDoneEvent.
 // When ctx is cancelled, the sub-agents the model launched are cancelled too.
 func (a *Agent) Run(ctx context.Context, userText string, out chan<- Event) {
+	a.title = nil
 	err, intr := a.loop(ctx, userText, out)
+	if j := a.title; j != nil {
+		a.title = nil
+		// Named in the background, after a turn that went through.
+		if err == nil && !intr && ctx.Err() == nil {
+			// The goroutine touches no state of the agent, not through the
+			// usage wrappers either: their meta is fixed here.
+			j.prov, j.model, j.titleModel, j.onTitle = a.Provider, a.Model, a.TitleModel, a.OnTitle
+			j.meta = a.UsageMeta("title")()
+			go a.nameSession(*j)
+		}
+	}
 	if ctx.Err() != nil && a.Runner != nil {
 		a.Runner.CancelFromModel()
 	}
@@ -329,6 +354,65 @@ func (a *Agent) emit(ctx context.Context, out chan<- Event, e Event) bool {
 	}
 }
 
+// QueueImages attaches images to the next typed user message (clipboard
+// pastes, which have no file for the read tool to open).
+func (a *Agent) QueueImages(images []provider.Image) {
+	a.imgMu.Lock()
+	a.queuedImages = images
+	a.imgMu.Unlock()
+}
+
+func (a *Agent) takeImages() []provider.Image {
+	a.imgMu.Lock()
+	defer a.imgMu.Unlock()
+	images := a.queuedImages
+	a.queuedImages = nil
+	return images
+}
+
+// ResolveMentions turns user text into the user message an idle submission
+// would add: each @path mention is read through the permission-checked read
+// tool (limits, line ranges, folders) and attached after the text; a denied
+// read attaches nothing. Used for idle submissions and for messages delivered
+// mid-turn. It returns the context's error if the turn is cancelled.
+func (a *Agent) ResolveMentions(ctx context.Context, out chan<- Event, userText string, images []provider.Image) (provider.Message, error) {
+	return a.resolveMentions(ctx, out, userText, images, true)
+}
+
+func (a *Agent) resolveMentions(ctx context.Context, out chan<- Event, userText string, images []provider.Image, midTurn bool) (provider.Message, error) {
+	step := int(a.turnStep.Load())
+	var seq int64
+	if midTurn {
+		seq = a.mentionSeq.Add(1) // tool-call ids stay unique within the step
+	}
+	content := userText
+	seen := map[string]bool{}
+	for i, mention := range project.FileMentions(userText) {
+		word := mention.Text
+		if seen[word] || a.Tools == nil {
+			continue
+		}
+		seen[word] = true
+		args := map[string]any{"path": mention.Path}
+		if mention.First > 0 {
+			args["offset"] = mention.First
+			args["limit"] = mention.Last - mention.First + 1
+		}
+		raw, _ := json.Marshal(args)
+		id := fmt.Sprintf("mention-%d-%d", step, i)
+		if midTurn {
+			id = fmt.Sprintf("mention-%d-m%d-%d", step, seq, i)
+		}
+		body, ok := a.runOne(ctx, out, a.Tools, provider.ToolCall{ID: id, Name: "read", Args: string(raw)})
+		if !ok {
+			return provider.Message{}, ctx.Err()
+		}
+		content += "\n\n" + word + ":\n" + body.Output
+		images = append(images, body.Images...)
+	}
+	return provider.Message{Role: provider.User, Content: content, Images: images}, nil
+}
+
 func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (error, bool) {
 	if userText == "" && (a.Runner == nil || a.Runner.Pending() == 0) {
 		// An auto-turn whose results an earlier request already took:
@@ -350,12 +434,19 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 		a.cs.mu.Lock()
 		a.cs.autoFailed = false // a new message: automatic compaction may try again
 		a.cs.mu.Unlock()
-		if err := a.add(provider.Message{Role: provider.User, Content: userText}); err != nil {
+		msg, err := a.resolveMentions(ctx, out, userText, a.takeImages(), false)
+		if err != nil {
+			return err, ctx.Err() != nil
+		}
+		if err := a.add(msg); err != nil {
 			return err, false
 		}
 		if a.Session.Metadata().Title == "" {
 			if err := a.Session.SetTitle(userText); err != nil {
 				return err, false
+			}
+			if a.Titles {
+				a.title = &titleJob{sess: a.Session, first: a.Session.Metadata().Title, text: userText}
 			}
 		}
 	}
@@ -405,6 +496,11 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 			return a.saveInterrupted(""), true
 		}
 		var chat []provider.Message
+		if a.BeforeRequest != nil {
+			if err := a.BeforeRequest(ctx, out); err != nil {
+				return err, ctx.Err() != nil
+			}
+		}
 		var nums []int
 		build := func() provider.Request {
 			chat, nums = a.Session.ViewWithNumbers()
@@ -592,7 +688,7 @@ stream:
 			switch ev.Kind {
 			case provider.ReasoningDelta:
 				r.streamed += len(ev.Text)
-				if !a.emit(ctx, out, ReasoningEvent{Text: ev.Text}) {
+				if !a.emit(ctx, out, ReasoningEvent{Text: ev.Text, Summary: ev.Summary}) {
 					r.cancelled = true
 					break stream
 				}
@@ -627,6 +723,31 @@ stream:
 func (a *Agent) add(m provider.Message) error {
 	return a.Session.AppendStep(m, int(a.turnStep.Load()))
 }
+
+// ReadDenied reports whether the permission rules deny reading path, checked
+// like the read tool would, before anything is opened.
+func (a *Agent) ReadDenied(path string) bool {
+	if a.Tools == nil {
+		return false
+	}
+	t, ok := a.Tools.Get("read")
+	if !ok {
+		return false
+	}
+	raw, _ := json.Marshal(map[string]any{"path": path})
+	reqs, err := t.Requests(tool.Context{Dir: a.Dir, Project: a.Project}, raw)
+	var opaque *tool.OpaqueError
+	if errors.As(err, &opaque) {
+		reqs = opaque.Requests
+	} else if err != nil {
+		return false
+	}
+	return a.Rules.Decide(reqs...).Effect == permission.Deny
+}
+
+// AppendToTurn adds a message to the session inside the running turn's step,
+// so a message steered into the turn is undone together with the turn.
+func (a *Agent) AppendToTurn(m provider.Message) error { return a.add(m) }
 
 // stepped is a message that joins the history, with the step it belongs to.
 type stepped struct {
@@ -680,7 +801,7 @@ func (a *Agent) runTools(ctx context.Context, out chan<- Event, reg *tool.Regist
 			break
 		}
 		ran = append(ran, c)
-		results = append(results, provider.Message{Role: provider.ToolRole, ToolCallID: c.ID, Content: content})
+		results = append(results, provider.Message{Role: provider.ToolRole, ToolCallID: c.ID, Content: content.Output, Images: content.Images})
 	}
 	snapErr := snap.finish() // also after a cancel: the files may have changed
 	if stopped {
@@ -699,15 +820,16 @@ func (a *Agent) runTools(ctx context.Context, out chan<- Event, reg *tool.Regist
 
 // runOne handles permission and execution of one call. It returns the
 // content for the tool message, or false if the turn was cancelled first.
-func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry, c provider.ToolCall) (string, bool) {
+func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry, c provider.ToolCall) (tool.Result, bool) {
 	if !a.emit(ctx, out, ToolStartEvent{ID: c.ID, Name: c.Name, Args: c.Args}) {
-		return "", false
+		return tool.Result{}, false
 	}
-	finish := func(res tool.Result, err error, content string) (string, bool) {
+	finish := func(res tool.Result, err error, content string) (tool.Result, bool) {
 		if !a.emit(ctx, out, ToolEndEvent{ID: c.ID, Result: res, Err: err}) && ctx.Err() == nil {
-			return "", false
+			return tool.Result{}, false
 		}
-		return content, true
+		res.Output = content
+		return res, true
 	}
 	t, ok := reg.Get(c.Name)
 	if !ok {
@@ -779,7 +901,7 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 			ev.Preview = p.Preview(tc, args)
 		}
 		if !a.emit(ctx, out, ev) {
-			return "", false
+			return tool.Result{}, false
 		}
 		select {
 		case allowed := <-reply:
@@ -788,7 +910,7 @@ func (a *Agent) runOne(ctx context.Context, out chan<- Event, reg *tool.Registry
 				return finish(tool.Result{Output: msg}, nil, msg)
 			}
 		case <-ctx.Done():
-			return "", false
+			return tool.Result{}, false
 		}
 	}
 	res, err := t.Run(tc, args)

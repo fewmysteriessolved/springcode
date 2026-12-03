@@ -195,7 +195,8 @@ func TestStreamCancel(t *testing.T) {
 func TestStreamReasoning(t *testing.T) {
 	m := testutil.NewMock(t, []string{
 		`{"choices":[{"delta":{"reasoning_content":"think "}}]}`,
-		`{"choices":[{"delta":{"reasoning":"more"}}]}`,
+		`{"choices":[{"delta":{"reasoning":"more","reasoning_details":[{"type":"reasoning.summary","summary":"Checking"}]}}]}`,
+		`{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":" inputs"}]}}]}`,
 		delta("ok"),
 		`{"choices":[{"delta":{},"finish_reason":"stop"}]}`,
 		"[DONE]",
@@ -204,14 +205,18 @@ func TestStreamReasoning(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var reasoning, text string
+	var reasoning, summary, text string
 	for _, e := range collect(t, ch) {
 		switch e.Kind {
 		case ReasoningDelta:
 			reasoning += e.Text
+			summary += e.Summary
 		case TextDelta:
 			text += e.Text
 		}
+	}
+	if summary != "Checking inputs" {
+		t.Fatalf("summary=%q", summary)
 	}
 	if reasoning != "think more" || text != "ok" {
 		t.Fatalf("reasoning=%q text=%q", reasoning, text)
@@ -295,5 +300,34 @@ func TestUsageDetails(t *testing.T) {
 		if ev.Kind == Usage && (ev.PromptTokens != 10 || ev.CompletionTokens != 4 || ev.CachedTokens != 6 || ev.ReasoningTokens != 3) {
 			t.Fatalf("usage event = %+v", ev)
 		}
+	}
+}
+
+func TestTextOnlyModelOmitsHistoryImages(t *testing.T) {
+	m := testutil.NewMock(t, []string{delta("ok"), `{"choices":[{"delta":{},"finish_reason":"stop"}]}`, "[DONE]"})
+	p := NewModelClient(m.URL, "k", nil, true)
+	img := Image{MIME: "image/png", Data: []byte("px"), Width: 1, Height: 1}
+	hist := []Message{
+		{Role: User, Content: "look", Images: []Image{img}},
+		{Role: Assistant, Content: "seen"},
+		{Role: User, Content: "and now?"},
+	}
+	ch, err := p.Stream(context.Background(), Request{Model: "txt", Messages: hist})
+	if err != nil {
+		t.Fatalf("history images must not fail the request: %v", err)
+	}
+	collect(t, ch)
+	reqs := m.Requests()
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d", len(reqs))
+	}
+	body := string(reqs[0])
+	if strings.Contains(body, "image_url") || !strings.Contains(body, "[image omitted: model takes no images]") {
+		t.Fatalf("body: %s", body)
+	}
+	// An image in the new message is still refused.
+	hist[2].Images = []Image{img}
+	if _, err := p.Stream(context.Background(), Request{Model: "txt", Messages: hist}); err == nil || !strings.Contains(err.Error(), "does not accept images") {
+		t.Fatalf("new image: %v", err)
 	}
 }

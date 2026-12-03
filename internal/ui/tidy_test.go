@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -93,100 +94,78 @@ func TestReasoningResetsPerRequest(t *testing.T) {
 	}
 }
 
-// --- Task 2: groups ---
+// --- Task 2: tool blocks ---
 
-func TestGroupConsecutiveReads(t *testing.T) {
+// Every call is its own block: "✓ Read path", no grouping.
+func TestToolCallsAreSeparateBlocks(t *testing.T) {
 	c := &chat{dir: "/p"}
 	readCall(c, "1", "/p/a.go")
 	readCall(c, "2", "/p/b.go")
-	c.Apply(agent.ToolStartEvent{ID: "3", Name: "grep"})
-	c.Apply(agent.ToolEndEvent{ID: "3", Result: tool.Result{Title: "foo (2 matches)"}})
-	readCall(c, "4", "/p/c.go")
-	readCall(c, "5", "/p/d.go")
-	if len(c.items) != 1 {
-		t.Fatalf("want 1 group, got %d items", len(c.items))
+	c.AddThink("thought 2.0s")
+	if len(c.items) != 3 {
+		t.Fatalf("want 3 rows, got %d", len(c.items))
 	}
 	out := plain(c.View(100))
-	if !strings.Contains(out, "▸ read 4 · grep 1 · a.go, b.go, c.go, …") {
-		t.Fatalf("group summary wrong:\n%s", out)
+	for _, want := range []string{"✓ Read a.go\n\n  ✓ Read b.go", "thought 2.0s"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q:\n%s", want, out)
+		}
 	}
 }
 
-func TestGroupBrokenByEdit(t *testing.T) {
+func TestToolOutputBoxFolds(t *testing.T) {
 	c := &chat{}
-	readCall(c, "1", "a.go")
-	c.Apply(agent.ToolStartEvent{ID: "2", Name: "edit"})
-	c.Apply(agent.ToolEndEvent{ID: "2", Result: tool.Result{Title: "a.go +1 -1"}})
-	readCall(c, "3", "b.go")
-	if len(c.items) != 3 {
-		t.Fatalf("want 3 rows, got %d", len(c.items))
+	var lines []string
+	for i := 1; i <= 25; i++ {
+		lines = append(lines, fmt.Sprintf("out%d", i))
 	}
-}
-
-func TestGroupBrokenByText(t *testing.T) {
-	c := &chat{}
-	readCall(c, "1", "a.go")
-	c.Apply(agent.TextEvent{Text: "now"})
-	readCall(c, "2", "b.go")
-	if len(c.items) != 3 {
-		t.Fatalf("want 3 rows, got %d", len(c.items))
-	}
-}
-
-func TestGroupSpansThinkRows(t *testing.T) {
-	c := &chat{}
-	readCall(c, "1", "a.go")
-	c.AddReasoning("hmm")
-	c.AddThink("thought 2.0s") // a request with no text: stays inside the group
-	readCall(c, "2", "b.go")
-	if len(c.items) != 1 || c.items[0].kind != itemGroup {
-		t.Fatalf("want one group, got %d items", len(c.items))
-	}
-	c.SetOpen(true)
-	if out := plain(c.View(80)); !strings.Contains(out, "thought 2.0s") {
-		t.Fatalf("think row missing from open group:\n%s", out)
-	}
-}
-
-func TestGroupSingleIsPlainRow(t *testing.T) {
-	c := &chat{}
-	readCall(c, "1", "a.go")
+	c.Apply(agent.ToolStartEvent{ID: "1", Name: "shell", Args: `{"command":"ls"}`})
+	c.Apply(agent.ToolEndEvent{ID: "1", Result: tool.Result{Title: "ls", Output: strings.Join(lines, "\n")}})
 	out := plain(c.View(80))
-	if strings.Contains(out, "▸") || !strings.Contains(out, "read  a.go") {
-		t.Fatalf("single call should be a plain row:\n%s", out)
+	if !strings.Contains(out, "✓ Shell ls") || !strings.Contains(out, "out10") || strings.Contains(out, "out11") {
+		t.Fatalf("folded output wrong:\n%s", out)
+	}
+	if !strings.Contains(out, "… (15 lines hidden)") {
+		t.Fatalf("missing hidden marker:\n%s", out)
+	}
+	if !c.collapsible(c.items[0]) {
+		t.Fatal("a long output should be collapsible")
+	}
+	c.items[0].open = true
+	if out := plain(c.View(80)); !strings.Contains(out, "out25") || strings.Contains(out, "hidden") {
+		t.Fatalf("open output wrong:\n%s", out)
 	}
 }
 
-func TestGroupExpandShowsCalls(t *testing.T) {
+// A long or multi-line command is shown in full under the header.
+func TestShellCommandShownWhenLong(t *testing.T) {
 	c := &chat{}
-	readCall(c, "1", "a.go")
-	readCall(c, "2", "b.go")
-	c.SetOpen(true)
+	cmd := "echo one &&\necho two"
+	c.Apply(agent.ToolStartEvent{ID: "1", Name: "shell", Args: `{"command":"echo one &&\necho two"}`})
+	c.Apply(agent.ToolEndEvent{ID: "1", Result: tool.Result{Title: "echo one &&"}})
 	out := plain(c.View(80))
-	if !strings.Contains(out, "▾ read 2") || !strings.Contains(out, "read  a.go") || !strings.Contains(out, "read  b.go") {
-		t.Fatalf("open group wrong:\n%s", out)
+	if !strings.Contains(out, "    echo two") {
+		t.Fatalf("command %q not shown:\n%s", cmd, out)
 	}
 }
 
-func TestGroupRunningSpinner(t *testing.T) {
+func TestToolRunningSpinner(t *testing.T) {
 	c := &chat{frame: "⠋"}
-	readCall(c, "1", "a.go")
-	c.Apply(agent.ToolStartEvent{ID: "2", Name: "read"})
-	if out := plain(c.View(80)); !strings.Contains(out, "read 2") || !strings.Contains(out, "⠋") {
-		t.Fatalf("running group wrong:\n%s", out)
+	c.Apply(agent.ToolStartEvent{ID: "2", Name: "read", Args: `{"path":"a.go"}`})
+	if out := plain(c.View(80)); !strings.Contains(out, "⠋ Read a.go") {
+		t.Fatalf("running row wrong:\n%s", out)
 	}
 	if !c.toolRunning() {
-		t.Fatal("toolRunning must see calls inside groups")
+		t.Fatal("toolRunning must see the call")
 	}
 }
 
-func TestGroupFailureVisible(t *testing.T) {
+func TestToolFailureVisible(t *testing.T) {
 	c := &chat{}
-	readCall(c, "1", "a.go")
-	c.Apply(agent.ToolStartEvent{ID: "2", Name: "read"})
+	c.Apply(agent.ToolStartEvent{ID: "2", Name: "read", Args: `{"path":"a.go"}`})
 	c.Apply(agent.ToolEndEvent{ID: "2", Err: errString("no such file")})
-	if out := plain(c.View(80)); !strings.Contains(out, "✗ 1") {
-		t.Fatalf("failure not in summary:\n%s", out)
+	if out := plain(c.View(80)); !strings.Contains(out, "✗ Read a.go") || !strings.Contains(out, "no such file") {
+		t.Fatalf("failure not shown:\n%s", out)
 	}
 }
 
@@ -200,7 +179,7 @@ func TestRelativePaths(t *testing.T) {
 	c.Apply(agent.TextEvent{Text: "x"})
 	readCall(c, "2", "/etc/hosts")
 	out := plain(c.View(100))
-	if !strings.Contains(out, "read  internal/ui/util.go") || !strings.Contains(out, "read  /etc/hosts") {
+	if !strings.Contains(out, "Read internal/ui/util.go") || !strings.Contains(out, "Read /etc/hosts") {
 		t.Fatalf("paths wrong:\n%s", out)
 	}
 }
@@ -216,24 +195,28 @@ func TestToolRowsSitUnderText(t *testing.T) {
 	if strings.Contains(out, "\n\n\n") {
 		t.Fatalf("more than one blank line between rows:\n%q", out)
 	}
-	if !strings.Contains(out, "thought 1.0s\n  read  a.go") {
-		t.Fatalf("tool row should sit directly under the think row:\n%q", out)
+	if !strings.Contains(out, "thought 1.0s\n\n  ✓ Read a.go") {
+		t.Fatalf("tool block should follow the think row:\n%q", out)
 	}
 	if !regexp.MustCompile(`go *\n\n`).MatchString(out) {
 		t.Fatalf("want a blank line after the user message:\n%q", out)
 	}
 }
 
-func TestResumeRebuildsGroups(t *testing.T) {
+func TestResumeRebuildsToolBlocks(t *testing.T) {
 	msgs := []provider.Message{
 		{Role: provider.User, Content: "hi"},
-		{Role: provider.Assistant, ToolCalls: []provider.ToolCall{{ID: "1", Name: "read"}, {ID: "2", Name: "grep"}}},
+		{Role: provider.Assistant, ToolCalls: []provider.ToolCall{{ID: "1", Name: "read", Args: `{"path":"a.go"}`}, {ID: "2", Name: "grep"}}},
 		{Role: provider.ToolRole, ToolCallID: "1", Content: "x"},
 		{Role: provider.ToolRole, ToolCallID: "2", Content: "y"},
 	}
 	items := itemsFromMessages(msgs)
-	if len(items) != 2 || items[1].kind != itemGroup {
-		t.Fatalf("want user + group, got %d items", len(items))
+	if len(items) != 3 || items[1].kind != itemTool || items[2].kind != itemTool {
+		t.Fatalf("want user + 2 tools, got %d items", len(items))
+	}
+	c := &chat{items: items}
+	if out := plain(c.View(80)); !strings.Contains(out, "✓ Read a.go") || !strings.Contains(out, " x") {
+		t.Fatalf("rebuilt block wrong:\n%s", out)
 	}
 }
 
@@ -246,7 +229,8 @@ func tidyApp(t *testing.T) *app {
 	readCall(&a.chat, "1", "a.go")
 	a.chat.Apply(agent.TextEvent{Text: "text"})
 	readCall(&a.chat, "2", "b.go")
-	readCall(&a.chat, "3", "c.go")
+	a.chat.Apply(agent.ToolStartEvent{ID: "3", Name: "read"})
+	a.chat.Apply(agent.ToolEndEvent{ID: "3", Result: tool.Result{Title: "c.go", Output: strings.Repeat("line\n", 30)}})
 	a.chat.waiting = false
 	a.refresh()
 	return a
@@ -271,11 +255,11 @@ func tap(a *app, k string) {
 
 func TestCursorMovesOverCollapsible(t *testing.T) {
 	a := tidyApp(t)
-	tap(a, "alt+up") // starts at the last collapsible row: the b/c group
-	if a.chat.Selected() < 0 || a.chat.items[a.chat.Selected()].kind != itemGroup {
-		t.Fatalf("cursor should be on the group, at %d", a.chat.Selected())
+	tap(a, "alt+up") // starts at the last collapsible row: c.go's long output
+	if a.chat.Selected() < 0 || a.chat.items[a.chat.Selected()].name != "read" {
+		t.Fatalf("cursor should be on the c.go call, at %d", a.chat.Selected())
 	}
-	tap(a, "alt+up") // the think row (single read a.go is skipped)
+	tap(a, "alt+up") // the think row (short reads are skipped)
 	if a.chat.items[a.chat.Selected()].kind != itemThink {
 		t.Fatalf("cursor should be on the think row, at %d", a.chat.Selected())
 	}
@@ -356,17 +340,12 @@ func runCommand(a *app, name string) {
 	panic("no command " + name)
 }
 
-func TestMCPToolsGroup(t *testing.T) {
+func TestMCPToolLabelKept(t *testing.T) {
 	c := &chat{}
-	readCall(c, "1", "a.go")
 	c.Apply(agent.ToolStartEvent{ID: "2", Name: "github_search"})
 	c.Apply(agent.ToolEndEvent{ID: "2", Result: tool.Result{Title: "3 results"}})
-	if len(c.items) != 1 || c.items[0].kind != itemGroup {
-		t.Fatalf("MCP call should join the group, got %d items", len(c.items))
-	}
-	c.Apply(agent.ToolStartEvent{ID: "3", Name: "shell"})
-	if len(c.items) != 2 {
-		t.Fatal("shell must get its own row")
+	if out := plain(c.View(80)); !strings.Contains(out, "✓ github_search 3 results") {
+		t.Fatalf("MCP row wrong:\n%s", out)
 	}
 }
 
@@ -381,5 +360,22 @@ func TestEscInterruptsBeforeClearingCursor(t *testing.T) {
 	}
 	if a.chat.Selected() < 0 {
 		t.Fatal("the selection should survive the interrupt")
+	}
+}
+
+func TestTurnFooter(t *testing.T) {
+	c := &chat{}
+	c.AddUser("hi")
+	c.Apply(agent.TextEvent{Text: "hello"})
+	c.Apply(agent.TurnDoneEvent{})
+	c.AddFooter("nuwacom/deepseek-v4", 134*time.Second)
+	out := plain(c.View(80))
+	if !strings.Contains(out, "hello\n\n  ◇ deepseek-v4 via nuwacom 2m 14s") {
+		t.Fatalf("footer wrong:\n%q", out)
+	}
+	for d, want := range map[time.Duration]string{850 * time.Millisecond: "850ms", 12 * time.Second: "12s", 63 * time.Minute: "1h 3m"} {
+		if got := fmtElapsed(d); got != want {
+			t.Errorf("fmtElapsed(%v) = %q, want %q", d, got, want)
+		}
 	}
 }

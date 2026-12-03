@@ -506,6 +506,7 @@ func (a *app) moveInput(m opDoneMsg) {
 func (a *app) rebuildChat() {
 	a.showSession()
 	ag := a.deps.Agent
+	var ps []agentPlacement
 	for _, s := range a.subOrder {
 		if s.step > 0 && !ag.Session.StepVisible(s.step) {
 			continue
@@ -514,10 +515,9 @@ func (a *app) rebuildChat() {
 		if it == nil {
 			continue
 		}
-		if s.callID == "" || !a.chat.placeAgent(s.callID, it) {
-			a.chat.items = append(a.chat.items, it)
-		}
+		ps = append(ps, agentPlacement{s.callID, it})
 	}
+	a.chat.placeAgentsInOrder(ps)
 }
 
 // pendingNote says once, on opening a session, that its last undo or redo

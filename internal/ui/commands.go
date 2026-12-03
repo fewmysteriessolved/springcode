@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -39,10 +40,19 @@ type exitTimeoutMsg struct{ seq int }
 // variable, because /help reads it.
 func commandList() []command {
 	return []command{
+		{Name: "fork", Desc: "fork through a user message", Run: (*app).openFork},
+		{Name: "timeline", Desc: "jump to a chat message", Run: func(a *app) tea.Cmd { return a.openMessages("") }},
+		{Name: "find", Desc: "search chat messages: /find [text]", Run: func(a *app) tea.Cmd { return a.openMessages("") }, RunArgs: (*app).openMessages},
+		{Name: "export", Desc: "export the session: /export md|json [clipboard|path]", Run: func(a *app) tea.Cmd { return a.exportSession("") }, RunArgs: (*app).exportSession},
+		{Name: "queue", Desc: "hold until turn ends", Run: func(a *app) tea.Cmd { return a.queueArgs("") }, RunArgs: (*app).queueArgs},
+		{Name: "queued", Desc: "edit or remove waiting messages", Run: func(a *app) tea.Cmd { return a.manageQueue("") }, RunArgs: (*app).manageQueue},
+		{Name: "editor", Desc: "edit the draft in VISUAL or EDITOR", Run: (*app).editDraft},
 		{Name: "model", Aliases: []string{"models"}, Desc: "switch model", Key: "ctrl+o",
 			Run: func(a *app) tea.Cmd { a.openPicker(); return nil }},
 		{Name: "sessions", Desc: "resume a session", Key: "ctrl+s",
 			Run: func(a *app) tea.Cmd { a.openSessions(); return nil }},
+		{Name: "rename", Desc: "rename the current session: /rename <title>",
+			Run: func(a *app) tea.Cmd { a.note("usage: /rename <title>"); return nil }, RunArgs: (*app).renameSession},
 		{Name: "mcp", Desc: "MCP servers",
 			Run: func(a *app) tea.Cmd { a.openMCP(); return nil }},
 		{Name: "config", Desc: "settings",
@@ -182,6 +192,86 @@ func (a *app) restorationBusy() bool {
 		return true
 	}
 	return false
+}
+
+// maxClipboardExport is the most /export sends to the clipboard in one OSC 52
+// sequence; terminals drop larger ones.
+const maxClipboardExport = 100_000
+
+func (a *app) exportSession(args string) tea.Cmd {
+	if a.deps.Agent == nil || a.deps.Agent.Session == nil {
+		a.note("no current session")
+		return nil
+	}
+	format, dest, _ := strings.Cut(strings.TrimSpace(args), " ")
+	history := a.deps.Agent.Session.History()
+	var text string
+	switch strings.ToLower(format) {
+	case "md", "markdown":
+		var b strings.Builder
+		for _, row := range history {
+			if row.Compaction != nil {
+				fmt.Fprintf(&b, "## Summary\n\n%s\n\n", row.Compaction.Summary)
+				continue
+			}
+			fmt.Fprintf(&b, "## %s\n\n%s\n\n", row.Message.Role, row.Message.Content)
+		}
+		text = b.String()
+	case "json":
+		data, err := json.MarshalIndent(history, "", "  ")
+		if err != nil {
+			a.note(err.Error())
+			return nil
+		}
+		text = string(data) + "\n"
+	default:
+		a.note("usage: /export md|json [clipboard|new file path]")
+		return nil
+	}
+	dest = strings.TrimSpace(dest)
+	if dest == "" || dest == "clipboard" {
+		if len(text) > maxClipboardExport {
+			a.note(fmt.Sprintf("session is too large to copy (%d KB; terminals drop clipboard data over %d KB): /export %s <new file path> writes a file", len(text)/1000, maxClipboardExport/1000, strings.ToLower(format)))
+			return nil
+		}
+		writeOSC52(text)
+		a.note("copied session")
+		return nil
+	}
+	f, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		a.note(err.Error())
+		return nil
+	}
+	_, writeErr := f.WriteString(text)
+	closeErr := f.Close()
+	if writeErr != nil || closeErr != nil {
+		os.Remove(dest)
+		a.note("could not finish writing " + dest)
+		return nil
+	}
+	a.note("exported to " + dest)
+	return nil
+}
+
+func (a *app) renameSession(title string) tea.Cmd {
+	ag := a.deps.Agent
+	if ag == nil || ag.Session == nil {
+		a.note("no current session")
+		return nil
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		a.note("usage: /rename <title>")
+		return nil
+	}
+	if err := ag.Session.SetTitle(title); err != nil {
+		a.note("✗ " + err.Error())
+		return nil
+	}
+	a.syncTitle()
+	a.refresh()
+	return nil
 }
 
 func (a *app) newSession() tea.Cmd {

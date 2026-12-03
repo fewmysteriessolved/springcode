@@ -324,6 +324,11 @@ func completeGroups(ms []provider.Message, nums []int) ([]provider.Message, []in
 // appendMsgLocked writes a message line of the given step and applies it.
 func (x *Session) appendMsgLocked(m provider.Message, step int) error {
 	rec := toRec(m)
+	refs, err := x.storeImages(m.Images)
+	if err != nil {
+		return err
+	}
+	rec.ImageRefs = refs
 	rec.N = x.st.lastN + 1
 	rec.Step = step
 	if err := x.appendLocked(line{Msg: &rec}); err != nil {

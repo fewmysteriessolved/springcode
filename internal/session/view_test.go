@@ -580,3 +580,17 @@ func TestPeekRedo(t *testing.T) {
 		t.Fatal("redone")
 	}
 }
+
+func TestSetTitleIf(t *testing.T) {
+	_, x := newSess(t)
+	must(t, x.SetTitle("first"))
+	ok, err := x.SetTitleIf("first", "second")
+	if err != nil || !ok || x.Meta.Title != "second" {
+		t.Fatalf("%v %v %q", ok, err, x.Meta.Title)
+	}
+	must(t, x.SetTitle("mine"))
+	ok, err = x.SetTitleIf("second", "third")
+	if err != nil || ok || x.Meta.Title != "mine" {
+		t.Fatalf("a title changed meanwhile is kept: %v %v %q", ok, err, x.Meta.Title)
+	}
+}

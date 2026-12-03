@@ -14,7 +14,7 @@ func estimate(s string) int { return (len(s) + 3) / 4 }
 
 // msgCost is a message's share of tokens.Measure.
 func msgCost(m provider.Message) int {
-	n := estimate(m.Content) + estimate(m.ToolCallID)
+	n := estimate(m.Content) + estimate(m.ToolCallID) + m.ImageTokens()
 	for _, c := range m.ToolCalls {
 		n += estimate(c.ID) + estimate(c.Name) + estimate(c.Args)
 	}

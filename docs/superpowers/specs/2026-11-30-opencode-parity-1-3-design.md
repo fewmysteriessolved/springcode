@@ -192,7 +192,61 @@ New line kinds for compaction, undo, redo and undo-made-final, next to the exist
 2. No `deny` rule is ever ignored.
 3. A session can run past its context window, survive a dropped connection, and be undone and redone file-for-file.
 4. The built-in tool definitions don't grow: none of the three projects adds a tool.
-5. At the pause: a table of opencode features done, left, or left out on purpose, with startup time and first-request tokens before and after.
+5. At the pause: a table of opencode features done, left, or left out on purpose, with startup time and first-request tokens before and after. The table is the section "Parity table" below; the measurements are in `docs/superpowers/STATUS.md` (Project 3 entry).
+
+## Parity table (goal 5)
+
+Written 2026-12-03 at the end of Project 3's implementation, from the code and its tests, not from this design. "done" means the feature exists and a test covers it; "done, untested" means it exists in code but has no test of its own (listed so the gap is visible). Project 3 is not yet reviewed, committed or merged.
+
+### Project 1: config and permissions
+
+| Feature | State |
+|---|---|
+| The nine failed opencode config cases load and mean the same | done (`cmd/spring/parity_test.go`) |
+| Ordered rules, last match wins; `permission`, `permissions`, `tools` forms; key mapping | done (`TestLastMatchWins`, `TestPermissionsListBeatsSwitch`, `TestParityConfig`) |
+| Shell command analysis with `mvdan.cc/sh` (chains, subshells, `sh -c`), unanalysable commands blocked under a `deny` | done (`internal/shellscan`) |
+| Auto and manual mode (shift+tab, `/auto`, `/manual`, flags, setting) | done (`TestShiftTabToggles`, `TestTabTogglesMode`, `cmd/spring/approval_test.go`) |
+| Saved "always" answers per project, `/permissions` | done (`TestSavedRoundTrip`, `TestSavedPerRoot`, `TestAlwaysShellPersists`) |
+| Agent keys `permissions`, `system`, `disabled`; merged definitions; `agents.build`/`agents.plan` | done (`TestAgentRules`, `TestDisabledThenRedefined`, `TestPrintBuildAgent`) |
+| `{file:path}`, parent-folder config, tolerant loading | done (`TestFileRef`, `TestParentConfig`) |
+| `model` variant (`#high`) applied to requests | left (kept with a note; Project 6) |
+| `default_agent`, system-wide and MDM-managed config | left out on purpose (Project 5 / non-goal) |
+| Sandboxing, PowerShell, Windows | left out on purpose |
+
+### Project 2: long sessions
+
+| Feature | State |
+|---|---|
+| Instruction files (global, project, configured globs and URLs) with their own breakdown row | done (`TestInstructionsInSystem`, `TestInstructionsInMeterAtStartup`) |
+| Automatic and manual compaction, overflow retry at 85/70/50/35%, collapsible compaction row | done (`TestAutoCompactsBeforeRequest`, `TestOverflowShrinks`, `TestLevels`, `TestCompactRow`) |
+| Background compaction | left out on purpose (competes with a local server) |
+| Retries with backoff and `Retry-After`, shown in chat | done (`internal/provider/retry_test.go`, `TestRetryRow`) |
+| Snapshot per step, `/undo`, `/redo` | done (`internal/ui/undo_e2e_test.go`) |
+| Usage statistics screen and append-only usage log | done (`TestStatsScreen`, `TestAppendConcurrent`, `TestRecordsServerCounts`) |
+| Session-aware reclamation of recovery refs | left (Project 2 closeout) |
+| Project 2 whole-branch sign-off | left (open; see `project-2-closeout.md`) |
+| opencode `/usage` (hosted spend), `stats` CLI subcommand | left out on purpose (non-goal; Project 5) |
+
+### Project 3: input and sessions
+
+| Feature | State |
+|---|---|
+| Prompt history: last 50, kept across restarts, owner-only file, `!` commands included, edge navigation | done (`TestPromptHistoryRestart`) |
+| Collapsed long pastes sent in full | done (`TestLongPastesCollapseAndAreSentInFull`, `TestQueuedMessageExpandsPastes`) |
+| `/editor` via `$VISUAL`/`$EDITOR` | done (`TestEditorReplacesInputWithEditedText`, `TestEditorFallsBackToEDITORAndEmptyDraft`, `TestEditorFailureRestoresDraft`) |
+| `!command` on empty input, output shown and added to the next message | done (`TestUserShellCommand`, `TestBangInsideTextIsNotAShellCommand`) |
+| Mid-turn messages (next request) and `ctrl+q` / `/queue` (after turn); `/queued` edit and remove; return to input on interrupt | done (`TestAfterTurnMessagesAreSentOneAtATimeInOrder`, `TestQueuedEditAndRemove`, `TestInterruptPutsWaitingMessagesBackOnce`, `TestInterruptRestoreKeepsImageOnce`, `TestDeliverCancelledAfterResolveRequeues`) |
+| `@file` mentions: spaces, line ranges, directories, read permissions and limits, also in queued and mid-turn messages | done (`TestSpacedFileMentionReadsRange`, `TestNextStepQueuedMentionResolved`, `TestAfterTurnQueuedMentionResolved`, `TestNextStepQueuedMentionDenied`) |
+| `@` picker honouring `.gitignore`, recent first, agents first at the start | done (`TestAtPickerGitignoreFrecencyAgentsOnlyAtStart`, `TestFrecencyScoreAndRestart`, `TestFrecencyCorruptFileIgnoredAndCapped`, `TestSubmittedMentionsAreRecorded`, `TestAtPickerFilters`, `TestInvisibleAtPickerKeepsEsc`); "recent first" is opencode's frecency: each submitted `@file` mention and each file picked scores frequency / (1 + days since last use), kept by absolute path in an owner-only `frecency.json` next to the prompt history (newest 1000, a corrupt file is ignored); files never used keep the old order |
+| Images: ctrl+v clipboard, pasted path, `@image.png`, `read` tool images, refusal for text-only models, stored beside the session, survive fork and deletion of the original | done (`TestCtrlVAttachesClipboardImage`, `TestCtrlVRefusedWhenModelTakesNoImages`, `TestMentionImageSubmissionRegression`, `TestForkImageSurvivesOriginalDeletion`, `TestLargeClipboardImageIsScaledAndSurvivesReopen`, `TestNormalizeImageScalesDown`, `TestNormalizeImageShrinksBytes`, `TestMeasureCountsImages`, `TestEstimateCountsImages`, `TestImageStoredBesideSessionLoadsAfterReopen`) |
+| Model-written titles (title agent, `small_model`, else current model; unloaded LM Studio model never started; `"titles": false`) | done (`TestModelTitle`, `TestTitleModelChain`, `TestTitleModelUnreachable`, `TestTitlesOff`); not run for `--print` (decision) |
+| `/rename`, `/fork`, `/export` (file and clipboard), `/timeline`, `/find` | done (`internal/ui/session_e2e_test.go`); `/fork` holds history before the chosen message and puts its text in the input, as opencode |
+| Session list filter, ctrl+d delete of a session and children with confirmation, images removed with it | done (`TestSessionListFilter`, `TestDeleteSessionWithConfirmation`, `TestDeleteTreeRemovesImages`) |
+| Expandable "Thinking" row, click to open and close collapsible rows | done (`TestThinkRowExpand`, `TestLiveThinkingToggle`, `TestClickLiveThinkingToggle`) |
+| Images of the forked-from message restored into the input | left (plain text only) |
+| Configurable keybinds, new CLI subcommands | left out on purpose (Projects 5 and 7) |
+| Session tabs, stash, `/btw`, moving sessions, MCP prompts and resources | left out on purpose (non-goal) |
+| Select text in chat with auto-copy, model-picker search, tool-output rows, Markdown tidy | left (Project 4 backlog, `plans/project-4-backlog.md`) |
 
 ## Non-goals
 

@@ -102,12 +102,15 @@ type dialogKind int
 const (
 	dlgModels dialogKind = iota
 	dlgSessions
+	dlgMessages
+	dlgFork
 )
 
 // listDialog is the model picker or the session list.
 type listDialog struct {
-	kind dialogKind
-	list list.Model
+	kind         dialogKind
+	list         list.Model
+	deleteTarget *session.Meta
 }
 
 // pickItem is one provider/model entry in the picker.
@@ -121,6 +124,50 @@ func (p pickItem) FilterValue() string { return p.ref }
 
 // sessionItem is one stored session.
 type sessionItem struct{ meta session.Meta }
+
+type messageItem struct {
+	index int
+	label string
+}
+
+func (m messageItem) FilterValue() string { return m.label }
+
+func (a *app) openFork() tea.Cmd {
+	ag := a.deps.Agent
+	if ag == nil || ag.Session == nil || a.running || a.restorationBusy() || a.subsBusy() {
+		return nil
+	}
+	var items []list.Item
+	for _, row := range ag.Session.History() {
+		if row.Compaction == nil && row.Message.Role == provider.User && !strings.HasPrefix(row.Message.Content, "<background-result") {
+			items = append(items, messageItem{row.N, strings.Join(strings.Fields(row.Message.Content), " ")})
+		}
+	}
+	w, h := a.dialogSize()
+	a.dlg = newListDialog(dlgFork, "Fork from message", items, w, h)
+	return nil
+}
+
+func (a *app) openMessages(query string) tea.Cmd {
+	query = strings.ToLower(strings.TrimSpace(query))
+	var items []list.Item
+	for i, it := range a.chat.items {
+		if it.kind != itemUser && it.kind != itemAssistant {
+			continue
+		}
+		if !strings.Contains(strings.ToLower(it.text), query) {
+			continue
+		}
+		role := "assistant"
+		if it.kind == itemUser {
+			role = "user"
+		}
+		items = append(items, messageItem{i, role + ": " + strings.Join(strings.Fields(it.text), " ")})
+	}
+	w, h := a.dialogSize()
+	a.dlg = newListDialog(dlgMessages, "Messages · / to filter", items, w, h)
+	return nil
+}
 
 func (s sessionItem) FilterValue() string { return s.meta.Title }
 
@@ -139,6 +186,8 @@ func (listDelegate) Update(tea.Msg, *list.Model) tea.Cmd { return nil }
 func (listDelegate) Render(w io.Writer, m list.Model, index int, it list.Item) {
 	var row string
 	switch v := it.(type) {
+	case messageItem:
+		row = ansi.Truncate(v.label, max(1, m.Width()-2), "…")
 	case pickItem:
 		if v.supported {
 			row = v.ref + "  " + styleDim.Render(v.provider)
@@ -193,7 +242,11 @@ func (a *app) dialogView() string {
 	var box string
 	switch {
 	case a.dlg != nil:
-		box = styleDialog.Render(a.dlg.list.View())
+		if target := a.dlg.deleteTarget; target != nil {
+			box = styleDialog.Render("Delete session " + target.ID + " and all its sub-agent sessions?\n[y] delete   [n/esc] cancel")
+		} else {
+			box = styleDialog.Render(a.dlg.list.View())
+		}
 	case a.mcpv != nil:
 		box = a.mcpViewBox()
 	case a.cfgv != nil:
@@ -559,7 +612,7 @@ func (a *app) openSessions() {
 		items = append(items, sessionItem{meta: m})
 	}
 	w, h := a.dialogSize()
-	a.dlg = newListDialog(dlgSessions, "Sessions", items, w, h)
+	a.dlg = newListDialog(dlgSessions, "Sessions · / filter · ctrl+d delete", items, w, h)
 }
 
 // mcpChanged follows a change of MCP servers: between turns the context
@@ -612,14 +665,43 @@ func (a *app) onMCP(m mcpMsg) tea.Cmd {
 }
 
 func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if target := a.dlg.deleteTarget; target != nil {
+		switch m.String() {
+		case "esc", "n", "ctrl+c":
+			a.dlg.deleteTarget = nil
+		case "y":
+			a.dlg.deleteTarget = nil
+			ag := a.deps.Agent
+			if a.running || a.restorationBusy() || a.subsBusy() {
+				return a, nil
+			}
+			if ag.Session != nil && ag.Session.Metadata().ID == target.ID {
+				a.newSession()
+				if ag.Session.Metadata().ID == target.ID {
+					return a, nil
+				}
+			}
+			if err := a.deps.Store.DeleteTree(ag.Dir, target.ID); err != nil {
+				a.note("✗ " + err.Error())
+			}
+			a.openSessions()
+		}
+		return a, nil
+	}
 	l := &a.dlg.list
 	filtering := l.FilterState() == list.Filtering
 	switch m.String() {
+	case "ctrl+d":
+		if selected, ok := l.SelectedItem().(sessionItem); ok && !filtering {
+			a.dlg.deleteTarget = &selected.meta
+			return a, nil
+		}
 	case "ctrl+c":
 		a.closeList()
 		return a, nil
 	case "esc":
-		if !filtering {
+		// While a filter is typed or applied, esc clears it; only then does it close.
+		if l.FilterState() == list.Unfiltered {
 			a.closeList()
 			return a, nil
 		}
@@ -644,6 +726,32 @@ func (a *app) closeList() {
 
 func (a *app) chooseListItem() (tea.Model, tea.Cmd) {
 	switch v := a.dlg.list.SelectedItem().(type) {
+	case messageItem:
+		if a.dlg.kind == dlgFork {
+			a.dlg = nil
+			text := ""
+			for _, row := range a.deps.Agent.Session.History() {
+				if row.N == v.index {
+					text = row.Message.Content
+					break
+				}
+			}
+			fork, err := a.deps.Store.Fork(a.deps.Agent.Session, v.index)
+			if err != nil {
+				a.note(err.Error())
+			} else {
+				a.resume(fork.Metadata().ID)
+				if a.deps.Agent.Session.Metadata().ID == fork.Metadata().ID {
+					a.input.SetValue(text)
+				}
+			}
+			return a, nil
+		}
+		a.dlg = nil
+		a.chat.sel = v.index + 1
+		a.follow = false
+		a.refresh()
+		a.view.SetYOffset(a.chat.cursorLine)
 	case pickItem:
 		if !v.supported {
 			return a, nil
@@ -669,7 +777,7 @@ func (a *app) switchModel(ref string) tea.Cmd {
 		return nil
 	}
 	if ag := a.deps.Agent; ag != nil {
-		ag.Provider = a.deps.Usage.Wrap(provider.NewOpenAI(p.BaseURL, p.APIKey, nil), a.deps.Config.BaseRef(ref), ag.UsageMeta("main"))
+		ag.Provider = a.deps.Usage.Wrap(provider.NewModelClient(p.BaseURL, p.APIKey, nil, m.RefusesImages), a.deps.Config.BaseRef(ref), ag.UsageMeta("main"))
 		ag.Model = m.ModelID
 		ag.Window = a.windows.For(a.deps.Config, ref)
 	}
@@ -783,12 +891,13 @@ func itemsFromHistory(h []session.Item) []*item {
 
 type itemBuilder struct {
 	names map[string]string
+	args  map[string]string
 	out   []*item
 }
 
 func (b *itemBuilder) add(m provider.Message) {
 	if b.names == nil {
-		b.names = map[string]string{}
+		b.names, b.args = map[string]string{}, map[string]string{}
 	}
 	switch m.Role {
 	case provider.User:
@@ -800,7 +909,7 @@ func (b *itemBuilder) add(m provider.Message) {
 		b.out = append(b.out, &item{kind: itemUser, text: m.Content})
 	case provider.Assistant:
 		for _, c := range m.ToolCalls {
-			b.names[c.ID] = c.Name
+			b.names[c.ID], b.args[c.ID] = c.Name, c.Args
 		}
 		if strings.TrimSpace(m.Content) != "" {
 			b.out = append(b.out, &item{kind: itemAssistant, text: m.Content, final: true})
@@ -810,9 +919,7 @@ func (b *itemBuilder) add(m provider.Message) {
 		if name == "" {
 			name = "tool"
 		}
-		c := chat{items: b.out}
-		c.addTool(&item{kind: itemTool, id: m.ToolCallID, name: name})
-		b.out = c.items
+		b.out = append(b.out, &item{kind: itemTool, id: m.ToolCallID, name: name, args: b.args[m.ToolCallID], output: m.Content})
 	}
 }
 
