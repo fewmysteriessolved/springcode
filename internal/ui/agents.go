@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/fewmysteriessolved/springcode/internal/project"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +19,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/agent"
 	"github.com/fewmysteriessolved/springcode/internal/agents"
 	"github.com/fewmysteriessolved/springcode/internal/permission"
+	"github.com/fewmysteriessolved/springcode/internal/project"
 	"github.com/fewmysteriessolved/springcode/internal/provider"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
@@ -819,7 +819,8 @@ func (a *app) setRule(action, decision string) {
 }
 
 // fileChoices uses git's exclude rules in repositories. Ripgrep also reads
-// nested ignore files outside repositories.
+// nested ignore files outside repositories. Neither may be installed, so the
+// last answer is a walk that reads the ignore files itself.
 func fileChoices(dir string) []string {
 	cmd := exec.Command("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ".")
 	cmd.Dir = dir
@@ -827,11 +828,15 @@ func fileChoices(dir string) []string {
 	if err != nil {
 		cmd = exec.Command("rg", "--files", "--hidden", "--no-require-git", "-0", "-g", "!.git")
 		cmd.Dir = dir
-		data, _ = cmd.Output()
+		data, err = cmd.Output()
+	}
+	raw := strings.Split(string(data), "\x00")
+	if err != nil {
+		raw = project.Files(dir)
 	}
 	times := map[string]int64{}
 	var names []string
-	for _, name := range strings.Split(string(data), "\x00") {
+	for _, name := range raw {
 		for name != "" && name != "." {
 			if _, ok := times[name]; ok {
 				break
