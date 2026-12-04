@@ -639,7 +639,7 @@ func (a *app) clickChat(x, y int) {
 
 func (a *app) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var cmd tea.Cmd
-	a.input, cmd = a.input.Update(msg)
+	a.input, cmd = updateTextarea(a.input, msg)
 	return a, cmd
 }
 
