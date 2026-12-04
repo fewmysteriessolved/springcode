@@ -7,9 +7,9 @@ Read this first when resuming in a new session.
 - **Execution method (chosen by the owner):** subagent-driven, using `superpowers:subagent-driven-development`. A fresh implementer works on each task, and a reviewer checks it before the next task starts.
 - **Reference:** read-only opencode clone at `~/Documents/visual_code/opencode-ref`.
 
-## Resume here: Project 4 implemented, review open (2026-12-03)
+## Resume here: Project 4 merged, fix round open (2026-12-04)
 
-**Project 3 is merged to `main`** (PR #2, `0740040`), along with Projects 1 and 2 (PR #1). **Project 4 (tools and chat polish) is implemented on branch `project-4`**, uncommitted; all 14 tasks of the plan are done and each passed its own review. Nothing is committed, pushed or merged without the owner's go-ahead.
+**Project 3 is merged to `main`** (PR #2, `0740040`), along with Projects 1 and 2 (PR #1). **Project 4 (tools and chat polish) is merged** (PR #3, `2bd1c49`; PR #4, the picker walk fallback, `456c92f`). All 14 tasks of the plan were done and each passed its own review. The final whole-branch review ran on 2026-12-04 ("with fixes", 2 Important); this fix round on branch `project-4-fixes` addresses them (plan `plans/2026-12-04-parity-4-fixes.md`). Nothing is committed, pushed or merged without the owner's go-ahead.
 
 - **Spec:** `specs/2026-12-03-opencode-parity-4-tools-design.md` (decisions, per-feature behaviour, parity table at "Parity table (goal 5)").
 - **Plan:** `plans/2026-12-03-parity-4-tools.md`. Backlog: `plans/project-4-backlog.md`.

@@ -160,7 +160,7 @@ func TestHTMLNormalPageNotTruncated(t *testing.T) {
 	for i := 0; i < 1500; i++ {
 		sb.WriteString("<p>para")
 	}
-	if got := guardDepth(sb.String()); got != sb.String() {
+	if got := guardDepth(sb.String(), htmlParseDepth); got != sb.String() {
 		t.Error("a normal page with unclosed p, li, td was cut")
 	}
 	if out := HTMLToMarkdown(sb.String()); strings.Contains(out, "truncated") {
