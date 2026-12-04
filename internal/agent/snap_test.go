@@ -261,3 +261,12 @@ func TestSnapRecordsWhenBeforeWasTaken(t *testing.T) {
 		t.Fatalf("snaps %+v, want %+v", got, want)
 	}
 }
+
+// webfetch and question never change files: a step with only those takes no snapshot.
+func TestWebfetchAndQuestionAreReadOnly(t *testing.T) {
+	a, _ := newAgent(t, testutil.NewMock(t), nil)
+	calls := []provider.ToolCall{{ID: "c1", Name: "webfetch"}, {ID: "c2", Name: "question"}}
+	if changesFiles(a.Tools, calls) {
+		t.Fatal("webfetch and question must not count as changing files")
+	}
+}

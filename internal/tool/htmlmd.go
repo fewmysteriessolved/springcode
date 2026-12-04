@@ -34,8 +34,10 @@ func isBlockElem(n *html.Node) bool {
 }
 
 // htmlParseDepth is how many elements may be open at once before the rest of
-// the page is dropped: the parser's cost grows with the square of the depth.
-const htmlParseDepth = 512
+// the page is dropped: the parser's cost grows with the square of the depth,
+// and golang.org/x/net/html (v0.38 and later) rejects a page whose stack of
+// open elements passes 512, html and body included.
+const htmlParseDepth = 400
 
 var (
 	voidElems = map[string]bool{"area": true, "base": true, "br": true, "col": true, "embed": true, "hr": true,
@@ -50,11 +52,11 @@ var (
 // stack misses.
 const htmlMaxTags = 20000
 
-// guardDepth cuts src where more than htmlParseDepth elements are open, or
+// guardDepth cuts src where more than limit elements are open, or
 // after htmlMaxTags start tags, and ends it with a note. It keeps the names of
 // the open elements: an end tag closes down to the nearest open element of its
 // name, and one that matches none is ignored, as the parser does.
-func guardDepth(src string) string {
+func guardDepth(src string, limit int) string {
 	z := html.NewTokenizer(strings.NewReader(src))
 	var open []string
 	tags, off := 0, 0
@@ -72,7 +74,7 @@ func guardDepth(src string) string {
 			}
 			name, _ := z.TagName()
 			if n := string(name); !voidElems[n] && !impliedElems[n] {
-				if open = append(open, n); len(open) > htmlParseDepth {
+				if open = append(open, n); len(open) > limit {
 					return cut()
 				}
 			}
@@ -90,11 +92,15 @@ func guardDepth(src string) string {
 }
 
 func parseHTML(src string) *html.Node {
-	doc, err := html.Parse(strings.NewReader(guardDepth(src)))
-	if err != nil { // html.Parse accepts any input; kept for safety
-		return &html.Node{Type: html.DocumentNode}
+	// Elements the parser opens on its own (tbody, li) are not counted by
+	// guardDepth, so a page can still pass the parser's stack limit: try again
+	// with a lower limit.
+	for limit := htmlParseDepth; limit >= 4; limit /= 2 {
+		if doc, err := html.Parse(strings.NewReader(guardDepth(src, limit))); err == nil {
+			return doc
+		}
 	}
-	return doc
+	return &html.Node{Type: html.DocumentNode}
 }
 
 var (

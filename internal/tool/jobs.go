@@ -3,6 +3,7 @@ package tool
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -307,12 +308,12 @@ func (js *Jobs) Start(session, command, dir string, timeout time.Duration) (*Job
 	go func() {
 		err := cmd.Wait()
 		f.Close()
-		js.finish(j, err)
+		js.finish(j, cmd, err)
 	}()
 	return j, nil
 }
 
-func (js *Jobs) finish(j *Job, err error) {
+func (js *Jobs) finish(j *Job, cmd *exec.Cmd, err error) {
 	// Whatever the command left running in its group (`sleep 30 & exit 0`)
 	// dies with it. This is the last signal ever sent to the group: the state
 	// is marked after it, and every other signal needs the state to be running.
@@ -325,7 +326,13 @@ func (js *Jobs) finish(j *Job, err error) {
 		j.state = "exited 0"
 	default:
 		j.state = "exited -1"
-		if ee, ok := err.(*exec.ExitError); ok {
+		ee, ok := err.(*exec.ExitError)
+		if !ok && errors.Is(err, exec.ErrWaitDelay) && cmd != nil && cmd.ProcessState != nil {
+			// A child kept the output open past WaitDelay: the shell itself
+			// did exit, so report its real status.
+			ee, ok = &exec.ExitError{ProcessState: cmd.ProcessState}, true
+		}
+		if ok {
 			if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 				j.state = StateSignal
 			} else {

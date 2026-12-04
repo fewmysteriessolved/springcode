@@ -304,6 +304,23 @@ func TestOrphansDieWithTheJob(t *testing.T) {
 		t.Fatalf("pid file %q", data)
 	}
 	waitFor(t, "orphan gone", func() bool { return syscall.Kill(pid, 0) != nil })
+	if st := j.List()[0].State; st != "exited 0" {
+		t.Errorf("state %q, want exited 0", st)
+	}
+}
+
+// A child that keeps the output open must not hide the shell's own exit code.
+func TestLingeringChildKeepsExitCode(t *testing.T) {
+	j := newJobs(t)
+	dir := t.TempDir()
+	b, _ := json.Marshal(m{"command": "sleep 30 & exit 3", "workdir": dir, "background": true})
+	if _, err := (shellTool{}).Run(Context{Dir: dir, Ctx: context.Background(), Jobs: j}, b); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "exit", func() bool { return j.Running() == 0 })
+	if st := j.List()[0].State; st != "exited 3" {
+		t.Errorf("state %q, want exited 3", st)
+	}
 }
 
 func TestFailedStartKeepsIDAndLimitHolds(t *testing.T) {

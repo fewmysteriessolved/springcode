@@ -75,13 +75,13 @@ const (
 
 // BackgroundResult is the user message text that reports a finished sub-agent.
 func BackgroundResult(agent, id, report string) string {
-	return "<" + TagBackgroundResult + ` agent="` + agent + `" id="` + id + `">` + report + "</" + TagBackgroundResult + ">"
+	return "<" + TagBackgroundResult + ` agent="` + agent + `" id="` + id + `">` + escapeHarness(report) + "</" + TagBackgroundResult + ">"
 }
 
 // BackgroundShell is the user message text that reports a finished
 // background shell job.
 func BackgroundShell(id, text string) string {
-	return "<" + TagBackgroundResult + ` shell="` + id + `">` + text + "</" + TagBackgroundResult + ">"
+	return "<" + TagBackgroundResult + ` shell="` + id + `">` + escapeHarness(text) + "</" + TagBackgroundResult + ">"
 }
 
 // Wrap puts text in the harness tag, one line apart.
@@ -437,7 +437,7 @@ func flatten(ex []*exchange) []provider.Message {
 // StallNote is the user message the harness adds when the stall check found
 // that a turn ended too early: the reason (one line), then the instruction.
 func StallNote(reason string) string {
-	return Wrap(TagStall, harnessTagRe.ReplaceAllStringFunc(oneLine(reason), func(tag string) string { return "&lt;" + tag[1:] })+"\nContinue with the work.")
+	return Wrap(TagStall, escapeHarness(oneLine(reason))+"\nContinue with the work.")
 }
 
 // StallReason is the reason inside a StallNote text.
@@ -453,6 +453,12 @@ func StallReason(content string) (string, bool) {
 // harnessTagRe matches any harness tag, so that text written by a model
 // cannot close or forge one.
 var harnessTagRe = regexp.MustCompile(TagPattern(HarnessTags))
+
+// escapeHarness turns the "<" of every harness tag in s into "&lt;", so text
+// from outside cannot close or forge harness framing. Other text is unchanged.
+func escapeHarness(s string) string {
+	return harnessTagRe.ReplaceAllStringFunc(s, func(tag string) string { return "&lt;" + tag[1:] })
+}
 
 // oneLine is s without line breaks, so that it stays one line of a note.
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
