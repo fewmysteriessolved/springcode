@@ -3,6 +3,7 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -182,10 +183,10 @@ func TestStopAllLeavesNoProcess(t *testing.T) {
 		pids = append(pids, in.Pid)
 	}
 	j.StopAll()
+	// SIGKILL is sent before StopAll returns, but init reaps the orphaned
+	// children on its own time: until then the group still answers kill 0.
 	for _, p := range pids {
-		if !gone(p) {
-			t.Errorf("process group %d still alive", p)
-		}
+		waitFor(t, fmt.Sprintf("process group %d gone", p), func() bool { return gone(p) })
 	}
 	if j.Running() != 0 {
 		t.Error("jobs still running")
