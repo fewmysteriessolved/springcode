@@ -1,10 +1,13 @@
 # springcode
 
-A terminal coding agent. You type a task, and the model reads your code, edits
-files and runs commands, running on its own or asking first, as you choose. The
-sidebar shows how many tokens the system prompt, the tools and the chat use. A
-Go rewrite of [opencode](https://github.com/sst/opencode) with a [Charm](https://charm.land)
-interface. It reads opencode's config files too.
+A terminal coding agent. I borrowed everything from opencode and some thing from crush i liked. that's all.
+
+Why springcode over [opencode](https://github.com/sst/opencode) and [crush](https://github.com/charmbracelet/crush):
+
+- One Go binary, no runtime to install; reads your opencode config, agents and skills as they are.
+- The sidebar shows where your tokens go: system prompt, tools, instructions and chat.
+- `/undo` and `/redo` take back the agent's file changes along with the message.
+- Compaction and retries tuned so small local models (LM Studio, Ollama) keep working.
 
 ![springcode fixing a failing test](docs/demo.gif)
 
@@ -77,6 +80,53 @@ auto / manual. `ctrl+c` twice quits.
 | `/exit` | quit |
 
 `ctrl+p` opens all commands as a menu.
+
+## Create an agent
+
+An agent is a model with its own instructions, e.g. a small model for easy jobs.
+Add a file to `~/.config/springcode/agents/` (or `<project>/.opencode/agents/`);
+the file name is the agent's name.
+
+`~/.config/springcode/agents/muse.md`:
+
+```markdown
+---
+description: "Quick, easy tasks: renames, small edits, simple questions"
+mode: subagent
+model: openrouter/qwen/qwen3-coder
+tools:
+  shell: false
+---
+Do the task you are given, briefly. Finish with a short report of what you did.
+```
+
+Run it with `@muse <task>`, or let the main model hand it work (it picks
+agents by `description`). With `mode: primary`, `tab` switches the main chat to
+it.
+
+Definitions of one agent in several files are merged, later files winning;
+their rules add up: an earlier `deny` stays unless a later file has a matching
+`allow`. `agents.build`
+and `agents.plan` in the config set the model, prompt and rules of BUILD and
+PLAN (PLAN's own limits stay on top). `disabled: true` removes an agent (not build or plan).
+
+## Create a skill
+
+A skill is instructions the model loads only when it needs them. Add a folder
+with a `SKILL.md` to `~/.config/springcode/skills/` (or `<project>/.springcode/skills/`):
+
+`~/.config/springcode/skills/release-notes/SKILL.md`:
+
+```markdown
+---
+name: release-notes
+description: Write release notes from the git log
+---
+1. Run `git log --oneline <last-tag>..HEAD`.
+2. Group the changes under Added, Fixed and Changed.
+```
+
+`name` and `description` are required. `/skills` turns skills on or off.
 
 ## Instructions
 
@@ -155,21 +205,6 @@ repositories; steps with no snapshot (old sessions) lose only their messages.
 Snapshots are kept for 30 days. If an undo or redo stops half way, new
 messages wait until `/redo` has brought the files back.
 
-## Tools
-
-The model gets these tools: `read`, `glob`, `grep`, `list`, `shell`, `edit`, `write`, `webfetch`, `question` (in the UI only), `skill` and `subagent` when you have any, and MCP tools. Each is switched in the config or an agent's `tools` map, e.g. `"tools": {"webfetch": false}`.
-
-- `todowrite` keeps a todo list for a long task (shown in the sidebar and in the chat). It is off by default: `"tools": {"todowrite": true}`. A sidebar with its own `sidebar.sections` list must add `"todo"`.
-- `question` lets the model ask you to pick from options or type an answer. It is offered in the UI, not in `--print` and not to sub-agents: `"tools": {"question": false}` turns it off.
-- `shell` takes `background: true` for a long command: its output goes to a file the model can `read`, and the model is told that it ended at its next request. `/shells` lists the jobs and stops one (enter, then `y`). At most 8 run at once; they end when springcode quits, but jobs keep running across `/new`, and `kill -9` of springcode leaves them running.
-- `apply_patch` (several edits and files in one call) is offered instead of `edit` and `write` to `gpt-5` and later models, as in opencode. `"tools": {"apply_patch": true}` gives it to every model, `false` takes it away.
-- `lsp`: after `edit`, `write` or `apply_patch` the result lists new errors from a language server. `gopls` is tried for `.go` files when it is on `PATH`; add others with `"lsp": {"name": {"command": ["pyright-langserver", "--stdio"], "extensions": [".py"]}}`, remove one with `"disabled": true`, turn all off with `"lsp": false`. `/config` shows each server. A project-level `lsp.<name>.command` starts that program on the first edit of a matching file without a prompt (as project MCP servers do). The first edit of a `.go` file can wait up to about 13 s while gopls starts.
-- `stall_check` (off): `"stall_check": {"enabled": true, "model": "provider/model", "max_retries": 1}`. After a turn that ends in text with no tool call, a short extra request asks whether the agent stalled (described an action without doing it, asked permission for an obvious step, stopped early or claimed unproven success). If so it is told to continue, at most `max_retries` (0 to 3) times per prompt. It costs one more request per turn.
-
-How tool calls show in the chat: `"tui": {"tool_output": "collapsed", "tool_output_lines": 200}`. `tool_output` is `collapsed` (a row shows a short hint such as `▸ 12 lines`; click or enter opens it), `expanded` or `errors` (only failed calls open); `tool_output_lines` (at least 10) caps an open row.
-
-Select text in the chat by dragging with the mouse; on release it is copied to the clipboard (OSC 52) as displayed, without the borders and sidebar. A click without a drag opens or closes a row; the wheel still scrolls. In the pickers (`ctrl+o`, `/sessions`, `/timeline`, `/shells`) typing filters the list, `esc` clears the filter and then closes.
-
 ## Auto and manual
 
 Auto is the default. Manual asks before edits, commands, MCP tools and folders
@@ -202,112 +237,6 @@ restarts; the prompt shows what will be saved (not offered for commands that
 set variables, write to a file, or can't be analysed). Other answers last for
 the session. `/permissions` lists and removes saved ones. An "always" only settles
 an ask; it never overrides a `deny`.
-
-## Rules
-
-Rules go in `opencode.jsonc` or `springcode.jsonc`, in the `permission` form
-of opencode or its `permissions` list. The last matching rule wins:
-
-```jsonc
-"permission": {
-  "bash": { "*": "ask", "git *": "allow", "rm *": "deny" },
-  "read": { "*.pem": "deny" }
-}
-```
-
-- A malformed rule stops startup (exit 2) and names the file and key.
-- When you have a `shell` or `external_directory` deny rule, a command
-  springcode can't analyse (for example `eval`, `source`, `... | sh`, or a
-  variable as the command name) is refused, and the model is told to rewrite it.
-  A `"*": "deny"` counts too, because it denies `external_directory` as well:
-  `{"*": "deny", "bash": "allow"}` refuses such a command, unless
-  `external_directory` is allowed again after it.
-- A `/config` row decided by a project file, an agent or a locked rule shows
-  `(set by <file>)` and can't be changed there; change it in that file. A row
-  you switch to deny does not cancel a more specific `allow` (`"git *": "allow"`)
-  in a project file, or, after a restart, in `springcode.jsonc` itself. If the
-  global `opencode.jsonc` has such a pattern, the row becomes locked after the
-  switch.
-- Config files are also found in parent folders, and `{file:path}` works where
-  `{env:NAME}` does.
-
-### What a project can change
-
-A project's config files win over your global ones, so a project you open can
-set rules, start MCP servers, point providers somewhere else and read files
-through `{file:path}`. Open only projects you trust. Approval is the exception:
-a project's `springcode.json` can set `"manual"`, but its `"auto"` is ignored
-when your global file says manual (with a note).
-
-### Upgrading from v0.1.0
-
-- Instruction files (`AGENTS.md`, `CLAUDE.md`, `instructions`) are now sent to the model.
-- Token usage is recorded from this version on (no prompt text); older sessions have none.
-- Edits, shell commands and MCP tools run without asking by default, and `--print` runs them.
-- Patterned and list rules that were ignored are now enforced.
-- Reading `.env` files asks (`--print` refuses).
-- An unset `{env:}` or an unreadable `{file:}` in a rule stops startup.
-- `write` is governed by `edit`.
-- Manual mode asks for folders outside the project.
-- Session answers end at `/new`.
-- `a` on a shell command saves its prefix.
-- Agents of the same name merge; nested files and `mode` folders are agents.
-- `temperature` is sent; `agents.build` and `agents.plan` apply.
-- Other bad values are skipped with notes.
-- Commands that can't be analysed are refused when a deny rule needs them checked.
-
-Rules guard against mistakes; they are not a sandbox. Limits to know: `grep`
-over a folder can print lines from a denied file inside it; a `read` or
-`edit` rule doesn't stop a shell command (`cat`, `>`) from reading or writing
-the file; and paths are
-compared as written, so a symlink to a denied file is not denied.
-
-## Create an agent
-
-An agent is a model with its own instructions, e.g. a small model for easy jobs.
-Add a file to `~/.config/springcode/agents/` (or `<project>/.opencode/agents/`);
-the file name is the agent's name.
-
-`~/.config/springcode/agents/muse.md`:
-
-```markdown
----
-description: "Quick, easy tasks: renames, small edits, simple questions"
-mode: subagent
-model: openrouter/qwen/qwen3-coder
-tools:
-  shell: false
----
-Do the task you are given, briefly. Finish with a short report of what you did.
-```
-
-Run it with `@muse <task>`, or let the main model hand it work (it picks
-agents by `description`). With `mode: primary`, `tab` switches the main chat to
-it.
-
-Definitions of one agent in several files are merged, later files winning;
-their rules add up: an earlier `deny` stays unless a later file has a matching
-`allow`. `agents.build`
-and `agents.plan` in the config set the model, prompt and rules of BUILD and
-PLAN (PLAN's own limits stay on top). `disabled: true` removes an agent (not build or plan).
-
-## Create a skill
-
-A skill is instructions the model loads only when it needs them. Add a folder
-with a `SKILL.md` to `~/.config/springcode/skills/` (or `<project>/.springcode/skills/`):
-
-`~/.config/springcode/skills/release-notes/SKILL.md`:
-
-```markdown
----
-name: release-notes
-description: Write release notes from the git log
----
-1. Run `git log --oneline <last-tag>..HEAD`.
-2. Group the changes under Added, Fixed and Changed.
-```
-
-`name` and `description` are required. `/skills` turns skills on or off.
 
 ## Credits
 
