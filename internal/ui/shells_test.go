@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -97,9 +98,7 @@ func TestShellsListFilterAndStop(t *testing.T) {
 	if st := one.Info().State; st != tool.StateStopped {
 		t.Errorf("state %q", st)
 	}
-	if !gone(one.Pid) {
-		t.Error("process group left")
-	}
+	waitUntil(t, "process group gone", func() bool { return gone(one.Pid) })
 }
 
 func TestShellsNConfirmKeepsJob(t *testing.T) {
@@ -137,10 +136,10 @@ func TestQuitStopsAllJobs(t *testing.T) {
 	if _, ok := cmd().(tea.QuitMsg); !ok {
 		t.Fatal("did not quit")
 	}
+	// SIGKILL is sent before quit returns, but init reaps the orphaned
+	// children on its own time: until then the group still answers kill 0.
 	for _, p := range pids {
-		if !gone(p) {
-			t.Errorf("process group %d survives quit", p)
-		}
+		waitUntil(t, fmt.Sprintf("process group %d gone after quit", p), func() bool { return gone(p) })
 	}
 }
 
