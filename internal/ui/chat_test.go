@@ -81,7 +81,12 @@ func TestChatUserAndAssistant(t *testing.T) {
 func TestStreamingDoesNotRerenderMarkdown(t *testing.T) {
 	calls := 0
 	old := renderMarkdown
-	renderMarkdown = func(text string, width int) (string, error) { calls++; return old(text, width) }
+	longest := 0
+	renderMarkdown = func(text string, width int) (string, error) {
+		calls++
+		longest = max(longest, len(text))
+		return old(text, width)
+	}
 	defer func() { renderMarkdown = old }()
 
 	c := &chat{}
@@ -89,9 +94,11 @@ func TestStreamingDoesNotRerenderMarkdown(t *testing.T) {
 		c.Apply(agent.TextEvent{Text: "word **bold** `code` "})
 		c.View(80) // what refresh does after every delta
 	}
-	if calls != 0 {
-		t.Fatalf("glamour ran %d times while streaming, want 0", calls)
+	// One unbroken line: rendered live only while short, then plain.
+	if longest > maxLiveTail || calls > maxLiveTail/20+1 {
+		t.Fatalf("glamour ran %d times while streaming, on up to %d bytes", calls, longest)
 	}
+	calls = 0
 	c.Apply(agent.ToolStartEvent{ID: "1", Name: "read"}) // the text segment is complete
 	c.View(80)
 	c.View(80)
@@ -110,6 +117,37 @@ func TestStreamingDoesNotRerenderMarkdown(t *testing.T) {
 	}
 	if out := plain(c.View(80)); !strings.Contains(out, "bold") || !strings.Contains(out, "tail") {
 		t.Errorf("rendered text missing:\n%s", out)
+	}
+}
+
+func TestStreamingRendersCompleteLines(t *testing.T) {
+	calls := 0
+	old := renderMarkdown
+	renderMarkdown = func(text string, width int) (string, error) {
+		if strings.HasPrefix(text, "Some **bold** words.") { // a completed prefix, not the partial line
+			calls++
+		}
+		return old(text, width)
+	}
+	defer func() { renderMarkdown = old }()
+
+	c := &chat{}
+	for _, d := range []string{"Some **bold", "** words.\n", "```go\nfunc ", "f() {}\n", "x := 1"} {
+		c.Apply(agent.TextEvent{Text: d})
+		c.View(80)
+		c.View(80) // a second refresh with no new line reuses the cache
+	}
+	if calls != 3 {
+		t.Fatalf("glamour re-rendered the reply %d times, want 3 (once per completed line)", calls)
+	}
+	out := plain(c.View(80))
+	if strings.Contains(out, "**") || strings.Contains(out, "```") {
+		t.Errorf("raw markdown shown while streaming:\n%s", out)
+	}
+	for _, want := range []string{"Some bold words.", "func f() {}", "x := 1"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q:\n%s", want, out)
+		}
 	}
 }
 

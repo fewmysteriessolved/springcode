@@ -1139,23 +1139,60 @@ func trimPadding(l string) string {
 	return t + "\x1b[0m"
 }
 
-// markdown renders the assistant text. While it is still streaming it is
-// plain wrapped text (glamour re-parses everything, which would make a long
-// answer quadratic); a code fence still open shows what follows it as code.
-// Once final it is rendered with glamour, falling back to plain text on
-// failure, and cached per width and text.
+// markdown renders the assistant text with glamour, falling back to plain
+// text on failure, cached per width and source. While it streams, only the
+// complete lines go through glamour (once per new line, not per delta, since
+// glamour re-parses everything); the partial last line is rendered on its own.
+// A code fence still open is closed for the render, so code shows
+// highlighted as it arrives instead of switching style at the end.
 func (it *item) markdown(width int) string {
 	if width < 10 {
 		width = 10
 	}
-	if !it.final {
-		return renderAssistant(it.text, width, false)
+	if it.final {
+		return it.cachedMarkdown(it.text, width)
 	}
-	if it.cacheOut != "" && it.cacheWidth == width && it.cacheText == it.text {
+	done, tail := "", it.text
+	if cut := strings.LastIndexByte(it.text, '\n'); cut >= 0 {
+		done, tail = it.text[:cut], it.text[cut+1:]
+	}
+	var parts []string
+	if done != "" {
+		src := done
+		if at := openFenceAt(done); at >= 0 {
+			open, _, _ := strings.Cut(done[at:], "\n")
+			open = strings.TrimRight(open, "\r")
+			k, ch, _ := fenceOpen(open)
+			closer := strings.Repeat(string(ch), k)
+			src += "\n" + closer
+			if tail != "" { // a partial code line: a one-line block in the same fence
+				tail = open + "\n" + tail + "\n" + closer
+			}
+		}
+		parts = append(parts, strings.Trim(it.cachedMarkdown(src, width), "\n"))
+	}
+	if tail != "" {
+		t := wrap(tail, width)
+		if len(tail) <= maxLiveTail { // short, so rendering it on every delta is cheap
+			t = strings.Trim(renderAssistant(tail, width, true), "\n")
+		}
+		parts = append(parts, t)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// maxLiveTail is the longest partial line rendered as markdown while
+// streaming; a longer one (a paragraph with no line breaks) stays plain
+// until it ends, so the cost per delta stays bounded.
+const maxLiveTail = 512
+
+// cachedMarkdown is renderAssistant's final form of src, cached on the item.
+func (it *item) cachedMarkdown(src string, width int) string {
+	if it.cacheOut != "" && it.cacheWidth == width && it.cacheText == src {
 		return it.cacheOut
 	}
-	out := renderAssistant(it.text, width, true)
-	it.cacheWidth, it.cacheText, it.cacheOut = width, it.text, out
+	out := renderAssistant(src, width, true)
+	it.cacheWidth, it.cacheText, it.cacheOut = width, src, out
 	return out
 }
 

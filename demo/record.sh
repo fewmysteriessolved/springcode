@@ -17,6 +17,16 @@ git -C "$work/home/greet" init -q
 git -C "$work/home/greet" add -A
 git -C "$work/home/greet" -c user.name=demo -c user.email=demo@example.com commit -qm init
 
+# The config goes in the work dir too: springcode keeps prompt history beside it.
+cp "$root/demo/springcode.jsonc" "$work/"
+
 mkdir -p "$root/docs"
 cd "$root"
 DEMO_WORK="$work" vhs demo/demo.tape
+
+# Shrink it: a 64-colour palette and lossy LZW keep the README GIF small.
+if command -v gifsicle >/dev/null; then
+	gifsicle -O3 --lossy=20 --colors 64 -b docs/demo.gif
+else
+	echo "gifsicle not found (brew install gifsicle): docs/demo.gif is unoptimised" >&2
+fi
