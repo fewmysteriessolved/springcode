@@ -19,7 +19,7 @@ var logoLetters = []string{
 	"▀▀▀▀ ▀    ▀  ▀ ▀▀▀ ▀  ▀ ▀▀▀▀",
 }
 
-var logoStops = []string{palette.HighlightHex, palette.AccentHex, palette.SecondaryHex, palette.SiennaHex, palette.BorderHex}
+var logoStops []string // built in rebuildStyles
 
 type logoSection struct{}
 

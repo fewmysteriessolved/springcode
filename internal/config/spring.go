@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/tailscale/hujson"
 
@@ -44,6 +45,7 @@ type Spring struct {
 	ToolOutput      string   // tui.tool_output: collapsed, expanded or errors
 	ToolOutputLines int      // tui.tool_output_lines: lines an open tool row shows
 	TUINotes        []string // what /config says about bad tui values
+	Theme           string   // theme: lower-cased name from springcode files, "" if unset
 }
 
 // DefaultSpringPath is $SPRINGCODE_CONFIG if set, else
@@ -297,6 +299,14 @@ func springFrom(docs []*doc) Spring {
 	s.ToolOutput, s.ToolOutputLines = tuiSettings(tree)
 	for _, d := range docs {
 		s.TUINotes = append(s.TUINotes, d.tuiNotes...)
+	}
+	for _, d := range docs {
+		if !d.spring {
+			continue // opencode has its own theme key, with other names
+		}
+		if v, ok := d.raw["theme"].(string); ok {
+			s.Theme = strings.ToLower(strings.TrimSpace(v))
+		}
 	}
 	s.StatusbarHidden = raw.Statusbar.Hidden
 	if raw.Statusbar.Items != nil {

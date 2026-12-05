@@ -222,3 +222,39 @@ func TestSkillPathsRelativeToConfigFile(t *testing.T) {
 		t.Fatalf("%v %v", s.SkillPaths, err)
 	}
 }
+
+func TestSpringTheme(t *testing.T) {
+	for _, c := range []struct{ sp, want string }{
+		{`{"theme": "Crush"}`, "crush"},
+		{`{"theme": 3}`, ""},
+		{`{"sidebar": {"minWidth": 80}}`, ""},
+	} {
+		o, _ := srcEnv(t, "", c.sp)
+		_, sp, err := LoadAll(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sp.Theme != c.want {
+			t.Errorf("%s: Theme = %q, want %q", c.sp, sp.Theme, c.want)
+		}
+	}
+}
+
+func TestOpencodeThemeIgnored(t *testing.T) {
+	for _, src := range []string{"", SourceBoth, SourceOpencode, SourceSpringcode} {
+		o, _ := srcEnv(t, `{"theme":"tokyonight"}`, `{"sidebar": {"minWidth": 80}}`)
+		o.Source = src
+		_, sp, err := LoadAll(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sp.Theme != "" {
+			t.Errorf("source %q: Theme = %q, want empty", src, sp.Theme)
+		}
+	}
+	o, _ := srcEnv(t, `{"theme":"tokyonight"}`, `{"theme":"meta"}`)
+	o.Source = SourceOpencode
+	if _, sp, err := LoadAll(o); err != nil || sp.Theme != "meta" {
+		t.Errorf("opencode source: Theme = %q, err %v", sp.Theme, err)
+	}
+}

@@ -84,6 +84,7 @@ func commandList() []command {
 		{Name: "shells", Desc: "background shell jobs: list and stop", Run: (*app).openShells},
 		{Name: "skills", Desc: "turn skills on or off",
 			Run: func(a *app) tea.Cmd { a.openSkills(); return nil }},
+		{Name: "themes", Aliases: []string{"theme"}, Desc: "switch colour theme", Run: func(a *app) tea.Cmd { a.openThemes(); return nil }},
 		{Name: "copy", Desc: "copy the last answer", Run: (*app).copyLast},
 		{Name: "expand", Desc: "open all thinking and tool groups", Key: "alt+↑↓ enter", Run: func(a *app) tea.Cmd { a.chat.SetOpen(true); a.refresh(); return nil }},
 		{Name: "collapse", Desc: "close them", Run: func(a *app) tea.Cmd { a.chat.SetOpen(false); a.refresh(); return nil }},

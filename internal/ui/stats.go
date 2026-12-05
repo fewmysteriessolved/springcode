@@ -11,7 +11,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/fewmysteriessolved/springcode/internal/config"
-	"github.com/fewmysteriessolved/springcode/internal/ui/palette"
 	"github.com/fewmysteriessolved/springcode/internal/usage"
 )
 
@@ -395,7 +394,7 @@ func bigNumber(s string, cw int) []string {
 	return rows
 }
 
-var calendarShades = []lipgloss.Color{palette.Dim, palette.Sienna, palette.Secondary, palette.Accent, palette.Highlight}
+var calendarShades []lipgloss.Color // built in rebuildStyles
 
 // calendarRows is the activity calendar, Monday first, as many weeks as fit.
 func calendarRows(st usage.Stats, cw int) []string {
