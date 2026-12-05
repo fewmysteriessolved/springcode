@@ -83,8 +83,20 @@ var script = []reply{
 	cat(words("reasoning_content", "Now run the tests to confirm. ", think),
 		tools(call{"c4", "shell", map[string]string{"command": "go test ./..."}}),
 		end("tool_calls", 5120, 22)),
-	cat(words("content", "Fixed. `Greeting` returned `Hello Ada!`, but the test expects `Hello, Ada!` "+
-		"with a comma. I added the comma in `greet.go`, and `go test ./...` now passes.", speak),
+	cat(words("content", "Fixed. The test expects `Hello, Ada!`, but `Greeting` left out the comma. "+
+		"It now reads:\n\n"+
+		"```go\n"+
+		"func Greeting(name string) string {\n"+
+		"\tname = strings.TrimSpace(name)\n"+
+		"\tif name == \"\" {\n"+
+		"\t\tname = \"world\"\n"+
+		"\t}\n"+
+		"\treturn \"Hello, \" + name + \"!\"\n"+
+		"}\n"+
+		"```\n\n"+
+		"- **Cause:** `\"Hello \"` was missing its comma\n"+
+		"- **Fix:** one-line edit in `greet.go`\n"+
+		"- **Check:** `go test ./...` passes", speak),
 		end("stop", 5260, 41)),
 }
 

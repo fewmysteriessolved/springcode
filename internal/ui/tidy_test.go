@@ -447,8 +447,10 @@ func TestStreamingOpenFenceRendersAsCode(t *testing.T) {
 	if !strings.Contains(plain(raw), "x := 1") || strings.Contains(plain(raw), "```") {
 		t.Fatalf("open fence while streaming:\n%s", plain(raw))
 	}
-	if !strings.Contains(raw, "\x1b[48") {
-		t.Fatalf("rest after the fence is not shaded: %q", raw)
+	// Highlighted as the finished reply will be, so it does not change look.
+	got := (&item{text: "see:\n```go\nx := 1\n"}).markdown(60)
+	if want := renderAssistant("see:\n```go\nx := 1\n```", 60, true); got != want {
+		t.Fatalf("open fence renders unlike the closed one:\n got %q\nwant %q", got, want)
 	}
 }
 
