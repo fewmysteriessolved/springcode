@@ -12,13 +12,24 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/ui/panel"
 )
 
-var (
-	dim       = lipgloss.NewStyle().Foreground(palette.Dim)
+// Text styles of the applied theme; rebuildStyles (re)assigns them.
+var dim, highlight, teal, red, cream lipgloss.Style
+
+func init() {
+	rebuildStyles()
+	palette.OnChange(rebuildStyles)
+}
+
+// rebuildStyles recomputes the styles and gradients from the applied theme.
+func rebuildStyles() {
+	dim = lipgloss.NewStyle().Foreground(palette.Dim)
 	highlight = lipgloss.NewStyle().Foreground(palette.Highlight)
-	teal      = lipgloss.NewStyle().Foreground(palette.Teal)
-	red       = lipgloss.NewStyle().Foreground(palette.Red)
-	cream     = lipgloss.NewStyle().Foreground(palette.Cream)
-)
+	teal = lipgloss.NewStyle().Foreground(palette.Teal)
+	red = lipgloss.NewStyle().Foreground(palette.Red)
+	cream = lipgloss.NewStyle().Foreground(palette.Cream)
+	logoStops = []string{palette.HighlightHex, palette.AccentHex, palette.SecondaryHex, palette.SiennaHex, palette.BorderHex}
+	barStops = []string{palette.HighlightHex, palette.AccentHex, palette.SiennaHex}
+}
 
 // spread puts left and right on one line, right-aligned in width.
 func spread(left, right string, width int) string {

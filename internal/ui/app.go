@@ -25,6 +25,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/snapshot"
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
+	"github.com/fewmysteriessolved/springcode/internal/ui/palette"
 	"github.com/fewmysteriessolved/springcode/internal/usage"
 )
 
@@ -215,6 +216,12 @@ type app struct {
 
 // New returns the root model.
 func New(d Deps) tea.Model {
+	// First: the spinner and input below copy styles built from the theme.
+	th, ok := palette.Lookup(d.Spring.Theme)
+	if !ok {
+		th, _ = palette.Lookup("spring")
+	}
+	palette.Apply(th)
 	sp := spinner.New(spinner.WithSpinner(spinner.MiniDot))
 	sp.Style = styleDim
 	ref := ""

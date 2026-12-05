@@ -70,6 +70,7 @@ auto / manual. `ctrl+c` twice quits.
 | `/mcp` | manage MCP servers |
 | `/shells` | background shell jobs: list, stop |
 | `/skills` | turn skills on or off |
+| `/themes`, `/theme` | switch colour theme (spring, meta, crush) with live preview |
 | `/config` | settings |
 | `/copy` | copy the last answer |
 | `/stats`, `/usage` | usage statistics: tokens per model |
@@ -80,6 +81,9 @@ auto / manual. `ctrl+c` twice quits.
 | `/exit` | quit |
 
 `ctrl+p` opens all commands as a menu.
+
+Colours: `"theme": "spring"`, `"meta"` or `"crush"` in `springcode.jsonc` (default
+`spring`); `/themes` switches live.
 
 ## Create an agent
 

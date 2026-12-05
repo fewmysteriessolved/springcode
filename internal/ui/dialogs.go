@@ -109,6 +109,7 @@ const (
 	dlgMessages
 	dlgFork
 	dlgShells
+	dlgThemes
 )
 
 // listDialog is the model picker or the session list.
@@ -120,6 +121,7 @@ type listDialog struct {
 	filter       string
 	deleteTarget *session.Meta
 	stopTarget   *tool.JobInfo // /shells: the running job the user may stop
+	origTheme    string        // /themes: the theme to restore on cancel
 }
 
 // pickItem is one provider/model entry in the picker.
@@ -206,6 +208,11 @@ func (listDelegate) Update(tea.Msg, *list.Model) tea.Cmd { return nil }
 func (listDelegate) Render(w io.Writer, m list.Model, index int, it list.Item) {
 	var row string
 	switch v := it.(type) {
+	case themeItem:
+		row = v.name
+		if v.current {
+			row += "  " + styleDim.Render("current")
+		}
 	case messageItem:
 		row = ansi.Truncate(v.label, max(1, m.Width()-2), "…")
 	case pickItem:
@@ -318,6 +325,7 @@ func (d *listDialog) rowAt(w, h, x, y int) int {
 
 // onListMouse handles the wheel and a click while the list shows.
 func (a *app) onListMouse(m tea.MouseMsg) tea.Cmd {
+	defer a.syncThemePreview()
 	d := a.dlg
 	if d.deleteTarget != nil || d.stopTarget != nil {
 		return nil
@@ -337,10 +345,8 @@ func (a *app) onListMouse(m tea.MouseMsg) tea.Cmd {
 	return nil
 }
 
-var styleDialog = lipgloss.NewStyle().
-	Border(lipgloss.RoundedBorder()).
-	BorderForeground(colBorder).
-	Padding(1, 2)
+// styleDialog frames a dialog; built in rebuildStyles.
+var styleDialog lipgloss.Style
 
 func (a *app) dialogSize() (w, h int) {
 	return max(min(a.width-8, 70), 20), max(min(a.height-8, 20), 5)
@@ -527,10 +533,8 @@ func hardwrap(s string, width int) []string { return splitLines(ansi.Hardwrap(s,
 // truncate cuts s to width columns.
 func truncate(s string, width int) string { return ansi.Truncate(s, width, "…") }
 
-var stylePermBox = lipgloss.NewStyle().
-	Border(lipgloss.RoundedBorder()).
-	BorderForeground(colBorder).
-	Padding(0, 1)
+// stylePermBox frames a permission or question box; built in rebuildStyles.
+var stylePermBox lipgloss.Style
 
 // openPermission queues the main agent's request.
 func (a *app) openPermission(ev agent.PermissionEvent) { a.queuePerm(&permDialog{ev: ev}) }
@@ -792,6 +796,7 @@ func (a *app) onMCP(m mcpMsg) tea.Cmd {
 }
 
 func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
+	defer a.syncThemePreview()
 	if target := a.dlg.stopTarget; target != nil {
 		switch m.String() {
 		case "esc", "n", "ctrl+c":
@@ -868,6 +873,9 @@ func (a *app) onListKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 // closeList closes the list dialog; a default-model pick returns to /config.
 func (a *app) closeList() {
+	if a.dlg.kind == dlgThemes {
+		a.cancelThemes()
+	}
 	a.dlg = nil
 	if a.pickDefault {
 		a.pickDefault = false
@@ -877,6 +885,8 @@ func (a *app) closeList() {
 
 func (a *app) chooseListItem() (tea.Model, tea.Cmd) {
 	switch v := a.dlg.list.SelectedItem().(type) {
+	case themeItem:
+		a.chooseTheme(v.name)
 	case messageItem:
 		if a.dlg.kind == dlgFork {
 			a.dlg = nil

@@ -8,7 +8,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
-	"github.com/fewmysteriessolved/springcode/internal/ui/palette"
 	"github.com/fewmysteriessolved/springcode/internal/ui/panel"
 )
 
@@ -83,7 +82,7 @@ func gradientBar(used, window, width int) string {
 	return sb.String()
 }
 
-var barStops = []string{palette.HighlightHex, palette.AccentHex, palette.SiennaHex}
+var barStops []string // built in rebuildStyles
 
 // gradientAt returns the colour at t (0..1) along stops, interpolating
 // between neighbouring stops.

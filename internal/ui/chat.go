@@ -78,6 +78,20 @@ type item struct {
 	wideOut   []string
 }
 
+// restyle drops every cached render so the next View draws with the
+// current palette, sub-agent transcripts included.
+func (c *chat) restyle() {
+	for _, it := range c.items {
+		it.cacheWidth, it.cacheText, it.cacheOut = 0, "", ""
+		if it.sub != nil {
+			it.sub.chat.restyle()
+		}
+	}
+	for _, it := range c.draft {
+		it.cacheWidth, it.cacheText, it.cacheOut = 0, "", ""
+	}
+}
+
 // chat is the conversation transcript.
 type chat struct {
 	items []*item
