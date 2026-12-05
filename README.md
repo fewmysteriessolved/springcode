@@ -11,13 +11,34 @@ Why springcode over [opencode](https://github.com/sst/opencode) and [crush](http
 
 ![springcode fixing a failing test](docs/demo.gif)
 
-## Install
+## One-line install
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/fewmysteriessolved/springcode/main/install.sh | bash
 ```
 
 macOS and Linux. Installs `spring` to `~/.local/bin`; run it again to update.
+
+## Manual install
+
+Download the archive for your system from the [latest release](https://github.com/fewmysteriessolved/springcode/releases/latest): `spring_darwin_arm64` (Apple silicon), `spring_darwin_amd64` (Intel Mac), `spring_linux_amd64` or `spring_linux_arm64`. Then check it, unpack it and put `spring` on your PATH:
+
+```sh
+curl -fsSLO https://github.com/fewmysteriessolved/springcode/releases/latest/download/spring_darwin_arm64.tar.gz
+curl -fsSLO https://github.com/fewmysteriessolved/springcode/releases/latest/download/checksums.txt
+shasum -a 256 --ignore-missing -c checksums.txt
+tar -xzf spring_darwin_arm64.tar.gz
+mkdir -p ~/.local/bin && mv spring ~/.local/bin/
+spring --version
+```
+
+Or build from source with Go (the version in `go.mod` or newer):
+
+```sh
+git clone https://github.com/fewmysteriessolved/springcode.git
+cd springcode
+go build -o ~/.local/bin/spring ./cmd/spring
+```
 
 ## Configure a model
 
