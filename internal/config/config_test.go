@@ -15,7 +15,7 @@ func TestLoadV2(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := cfg.Providers["lmonster"]
-	if p.APIKey != "k1" || p.BaseURL != "https://lmonster.iawiki.org/v1" || !p.Supported {
+	if p.APIKey != "k1" || p.BaseURL != "https://lm.example.com/v1" || !p.Supported {
 		t.Fatalf("bad provider: %+v", p)
 	}
 	if got := p.Models["unsloth-qwen3.8-27b"].Context; got != 32768 {

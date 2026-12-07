@@ -121,7 +121,7 @@ Steps:
   - `project.json` sets `model: "openrouter/qwen/qwen3-coder"` and has `mcp.servers.hexstrike-ai` with `disabled: true`.
   - `bad.jsonc` has an unclosed brace on line 4.
 - [ ] **Step 2: Write the failing tests.**
-  - `TestLoadV2`: with `LMONSTER_API_KEY=k1` set, `cfg.Providers["lmonster"].APIKey == "k1"`, `BaseURL == "https://lmonster.iawiki.org/v1"`, `Supported == true`, and `Models["unsloth-qwen3.8-27b"].Context == 32768`.
+  - `TestLoadV2`: with `LMONSTER_API_KEY=k1` set, `cfg.Providers["lmonster"].APIKey == "k1"`, `BaseURL == "https://lm.example.com/v1"`, `Supported == true`, and `Models["unsloth-qwen3.8-27b"].Context == 32768`.
   - `TestLoadV1`: `Providers["openrouter"].Supported == true`, and `Providers["claude"].Supported == false`.
   - `TestProjectOverrides`: global `v2.jsonc` plus project dir with `project.json` gives `cfg.Model == "openrouter/qwen/qwen3-coder"`, and `cfg.MCP["hexstrike-ai"].Disabled == true`.
   - `TestResolve`: `Resolve("lmonster/muse-glimmer")` returns `ModelID == "meta/muse-glimmer"`. `Resolve("openrouter/qwen/qwen3-coder")` splits only on the **first** `/`. `Resolve("nope/x")` returns an error containing `unknown provider "nope"`.
