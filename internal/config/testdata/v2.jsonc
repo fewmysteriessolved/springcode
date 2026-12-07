@@ -7,7 +7,7 @@
       "env": ["LMONSTER_API_KEY"],
       "package": "@ai-sdk/openai-compatible",
       "settings": {
-        "baseURL": "https://lmonster.iawiki.org/v1",
+        "baseURL": "https://lm.example.com/v1",
         "apiKey": "{env:LMONSTER_API_KEY}", /* resolved from env */
       },
       "models": {
