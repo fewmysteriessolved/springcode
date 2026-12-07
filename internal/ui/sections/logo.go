@@ -9,9 +9,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/ui/panel"
 )
 
-const logoWidth = 29
-
-var logoRule = strings.Repeat("╱", logoWidth)
+const logoWidth = 27
 
 var logoLetters = []string{
 	"█▀▀▀ █▀▀█ █▀▀█ ▀█▀ █▄ █ █▀▀▀",
@@ -31,13 +29,11 @@ func (logoSection) View(s panel.State, width int) string {
 		return lipgloss.NewStyle().Foreground(palette.Accent).Render("spring")
 	}
 	rows := []string{
-		logoGradient(logoRule),
 		highlight.Bold(true).Render(" code"),
 	}
 	for _, l := range logoLetters {
 		rows = append(rows, logoGradient(l))
 	}
-	rows = append(rows, logoGradient(logoRule))
 	return strings.Join(rows, "\n")
 }
 

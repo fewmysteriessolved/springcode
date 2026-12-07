@@ -103,12 +103,10 @@ func TestSectionOrder(t *testing.T) {
 	}
 }
 
-const wantLogo = `╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱
- code
+const wantLogo = ` code
 █▀▀▀ █▀▀█ █▀▀█ ▀█▀ █▄ █ █▀▀▀
 ▀▀▀█ █▀▀▀ █▀█▀  █  █ ▀█ █ ▀█
-▀▀▀▀ ▀    ▀  ▀ ▀▀▀ ▀  ▀ ▀▀▀▀
-╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱╱`
+▀▀▀▀ ▀    ▀  ▀ ▀▀▀ ▀  ▀ ▀▀▀▀`
 
 func TestLogoArt(t *testing.T) {
 	if got := view("logo", panel.State{}, 32); got != wantLogo {
@@ -136,7 +134,7 @@ func TestLogoGradient(t *testing.T) {
 		raw = sec.View(panel.State{}, 32)
 	}
 	rows := strings.Split(raw, "\n")
-	row := rows[2]
+	row := rows[1]
 	i := strings.Index(row, "█")     // first letter column
 	j := strings.LastIndex(row, "▀") // last letter column
 	// The escape sequence just before each glyph carries its colour.
