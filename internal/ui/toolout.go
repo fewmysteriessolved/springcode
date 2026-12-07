@@ -155,6 +155,8 @@ func toolFailed(it *item) bool {
 // when they made one, else what tui.tool_output says.
 func (c *chat) toolOpen(it *item) bool {
 	switch {
+	case it.name == "todowrite":
+		return true // the list is the call's whole point: never folded
 	case it.expanded:
 		return true
 	case it.toggled:
@@ -186,7 +188,10 @@ func toolHint(it *item) string {
 			return "▸ " + strconv.Itoa(n) + " lines"
 		}
 	default:
-		if n := len(outputLines(shownOutput(it))); n > toolFoldAt {
+		switch n := len(outputLines(shownOutput(it))); {
+		case n == 1:
+			return "▸ 1 line"
+		case n > 1:
 			return "▸ " + strconv.Itoa(n) + " lines"
 		}
 	}

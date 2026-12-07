@@ -74,7 +74,7 @@ func TestWrappedParagraphCopiesAsOneLine(t *testing.T) {
 func TestDragAcrossReplyToolAndCode(t *testing.T) {
 	got := captureCopy(t)
 	code := "Here:\n\n```go\nfunc main() {\n\treturn\n}\n```\n\ndone"
-	a := selApp(t, 120, reply("first reply"), &item{kind: itemTool, name: "read", id: "x", text: "a.go", output: "one\ntwo"}, reply(code))
+	a := selApp(t, 120, reply("first reply"), &item{kind: itemTool, name: "read", id: "x", text: "a.go", output: "one\ntwo", open: true}, reply(code))
 	y0, y1 := screenRow(t, a, "first reply"), screenRow(t, a, "done")
 	drag(a, 0, y0, 80, y1)
 	if len(*got) != 1 {

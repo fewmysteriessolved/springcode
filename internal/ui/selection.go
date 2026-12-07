@@ -263,6 +263,12 @@ func (c *chat) itemRecs(idx int, it *item, row string, box int) []lineRec {
 				}
 				start += runeCells(rs[0]) + 1
 			}
+			// and the trailing "▸ N lines" a closed tool row ends with
+			if hint := toolHint(it); it.kind == itemTool && strings.HasPrefix(hint, "▸ ") {
+				if t := strings.TrimRight(p, " "); strings.HasSuffix(t, " "+hint) {
+					end = textCells(strings.TrimSuffix(t, " "+hint))
+				}
+			}
 		}
 		recs[k] = lineRec{item: idx, off: k, text: p, start: min(start, end), end: end}
 	}

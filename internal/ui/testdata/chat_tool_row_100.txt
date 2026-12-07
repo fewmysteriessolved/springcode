@@ -1,10 +1,6 @@
 ▌ read it                                                                                           
 
-  ✓ Read main.go
-
-     package main                                                                                   
-                                                                                                    
-     func main() {}                                                                                 
+  ✓ Read main.go ▸ 3 lines
 
   It is empty.
 

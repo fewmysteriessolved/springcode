@@ -124,11 +124,9 @@ func TestToolOutputBoxFolds(t *testing.T) {
 	c.Apply(agent.ToolStartEvent{ID: "1", Name: "shell", Args: `{"command":"ls"}`})
 	c.Apply(agent.ToolEndEvent{ID: "1", Result: tool.Result{Title: "ls", Output: strings.Join(lines, "\n")}})
 	out := plain(c.View(80))
-	if !strings.Contains(out, "✓ Shell ls") || !strings.Contains(out, "out10") || strings.Contains(out, "out11") {
+	// A closed row is its header alone, with the line count.
+	if !strings.Contains(out, "✓ Shell ls ▸ 25 lines") || strings.Contains(out, "out1") {
 		t.Fatalf("folded output wrong:\n%s", out)
-	}
-	if !strings.Contains(out, "… (15 lines hidden)") {
-		t.Fatalf("missing hidden marker:\n%s", out)
 	}
 	if !c.collapsible(c.items[0]) {
 		t.Fatal("a long output should be collapsible")
@@ -139,12 +137,20 @@ func TestToolOutputBoxFolds(t *testing.T) {
 	}
 }
 
-// A long or multi-line command is shown in full under the header.
+// A long or multi-line command is shown in full under the header once the
+// row is open; a closed row is the header alone, and can be opened.
 func TestShellCommandShownWhenLong(t *testing.T) {
 	c := &chat{}
 	cmd := "echo one &&\necho two"
 	c.Apply(agent.ToolStartEvent{ID: "1", Name: "shell", Args: `{"command":"echo one &&\necho two"}`})
 	c.Apply(agent.ToolEndEvent{ID: "1", Result: tool.Result{Title: "echo one &&"}})
+	if out := plain(c.View(80)); strings.Contains(out, "echo two") {
+		t.Fatalf("closed row shows the command:\n%s", out)
+	}
+	if !c.collapsible(c.items[0]) {
+		t.Fatal("a cut-short command should be openable")
+	}
+	c.items[0].open = true
 	out := plain(c.View(80))
 	if !strings.Contains(out, "    echo two") {
 		t.Fatalf("command %q not shown:\n%s", cmd, out)
@@ -217,6 +223,7 @@ func TestResumeRebuildsToolBlocks(t *testing.T) {
 		t.Fatalf("want user + 2 tools, got %d items", len(items))
 	}
 	c := &chat{items: items}
+	c.SetOpen(true)
 	if out := plain(c.View(80)); !strings.Contains(out, "✓ Read a.go") || !strings.Contains(out, " x") {
 		t.Fatalf("rebuilt block wrong:\n%s", out)
 	}

@@ -41,8 +41,7 @@ const (
 // thinkMaxLines caps an expanded reasoning text.
 const thinkMaxLines = 200
 
-// toolFoldAt is how many output lines a tool block shows before folding the
-// rest behind "… (N lines hidden)".
+// toolFoldAt is how many log lines a running background job shows.
 const toolFoldAt = 10
 
 type item struct {
@@ -889,6 +888,9 @@ func outputLines(out string) []string {
 
 // toolFoldable reports whether a tool block hides lines until opened.
 func (c *chat) toolFoldable(it *item) bool {
+	if it.name == "todowrite" {
+		return false // always open: see toolOpen
+	}
 	if it.running {
 		return true // the toggle is kept for when the output arrives
 	}
@@ -909,12 +911,26 @@ func (c *chat) toolFoldable(it *item) bool {
 	if it.diff != "" {
 		return len(splitLines(strings.TrimRight(it.diff, "\n"))) > diffFoldAt
 	}
-	return len(outputLines(shownOutput(it))) > toolFoldAt
+	// A closed row is its header alone, so any output, or a command the
+	// header cuts short, is something to open.
+	return len(outputLines(shownOutput(it))) > 0 || c.cmdCut(it)
+}
+
+// cmdCut reports whether the header row cannot hold the call's whole
+// command: it has several lines or is wider than the room left.
+func (c *chat) cmdCut(it *item) bool {
+	w := c.viewW
+	if w == 0 {
+		w = 80
+	}
+	cmd := cleanOutput(toolCommand(it))
+	room := max(w-lipgloss.Width(toolLabel(it.name))-4, 10)
+	return cmd != "" && (strings.Contains(cmd, "\n") || lipgloss.Width(cmd) > room)
 }
 
 // renderTool is one tool block: "✓ Shell  title", the full command when the
-// header can't hold it, then the output (or diff) in a shaded box that
-// folds after toolFoldAt lines.
+// header can't hold it, then the output (or diff) in a shaded box. A closed
+// row shows the header alone; a diff shows its first diffFoldAt lines.
 func (c *chat) renderTool(it *item, width int, indent string) string {
 	var icon string
 	job := c.backgroundJob(it)
@@ -942,6 +958,8 @@ func (c *chat) renderTool(it *item, width int, indent string) string {
 	room := max(width-len(indent)-lipgloss.Width(name)-4, 10)
 	cmd := cleanOutput(toolCommand(it))
 	showCmd := cmd != "" && (strings.Contains(cmd, "\n") || lipgloss.Width(cmd) > room)
+	open := c.toolOpen(it)
+	showCmd = showCmd && (open || it.running)
 	row := indent + icon + " " + styleToolName.Render(name)
 	if param != "" {
 		row += " " + truncate(param, room)
@@ -949,7 +967,6 @@ func (c *chat) renderTool(it *item, width int, indent string) string {
 	if job != nil {
 		row += " " + styleDim.Render(info.State+" · "+fmtElapsed(info.Elapsed))
 	}
-	open := c.toolOpen(it)
 	body := indent + "  "
 	bodyW := max(width-len(body), 10)
 	var hintLine string
@@ -1014,12 +1031,12 @@ func (c *chat) renderTool(it *item, width int, indent string) string {
 	if len(lines) == 0 {
 		return joinLines(out)
 	}
+	if !open {
+		return joinLines(out) // the header's hint says how many lines wait
+	}
 	tail := ""
 	switch {
-	case !open && len(lines) > toolFoldAt:
-		tail = "… (" + itoa(len(lines)-toolFoldAt) + " lines hidden) [enter to expand]"
-		lines = lines[:toolFoldAt]
-	case open && len(lines) > c.toolOut.capLines():
+	case len(lines) > c.toolOut.capLines():
 		tail = "+" + itoa(len(lines)-c.toolOut.capLines()) + " more lines"
 		lines = lines[:c.toolOut.capLines()]
 	}

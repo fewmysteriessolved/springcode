@@ -80,7 +80,7 @@ func TestClickRequiresReleaseAtPress(t *testing.T) {
 
 func TestClickFoldedToolAndNoOps(t *testing.T) {
 	a := tidyApp(t)
-	hidden := screenRow(t, a, "lines hidden")
+	hidden := screenRow(t, a, "▸ 30 lines")
 	if strings.Count(plain(a.View()), "line\n") > 12 {
 		t.Fatal("setup")
 	}
@@ -92,7 +92,7 @@ func TestClickFoldedToolAndNoOps(t *testing.T) {
 		t.Fatal("no-op click changed something")
 	}
 	click(a, 3, hidden)
-	if strings.Contains(plain(a.View()), "lines hidden") {
+	if strings.Contains(plain(a.View()), "▸ 30 lines") {
 		t.Fatalf("hidden lines still hidden:\n%s", plain(a.View()))
 	}
 }
