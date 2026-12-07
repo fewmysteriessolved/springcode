@@ -303,7 +303,7 @@ func TestTrackerTooLargeReleasesQueuedSend(t *testing.T) {
 func TestSidebarLogoHasNoHeading(t *testing.T) {
 	a := sized(t, Deps{Spring: spring()}, 140, 40)
 	lines := strings.Split(plain(a.sidebarView(40)), "\n")
-	if !strings.Contains(lines[0], "╱╱╱") {
+	if !strings.Contains(lines[0], "code") {
 		t.Errorf("sidebar should open with the logo, got %q", lines[0])
 	}
 }

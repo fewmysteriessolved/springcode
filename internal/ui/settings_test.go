@@ -390,13 +390,13 @@ func selectConfig(t *testing.T, a *app, label string) {
 func TestConfigToggleLogo(t *testing.T) {
 	path := springFile(t, "")
 	a, _ := configApp(t)
-	if first := strings.Split(plain(a.sidebarView(40)), "\n")[0]; !strings.Contains(first, "╱") {
+	if first := strings.Split(plain(a.sidebarView(40)), "\n")[0]; !strings.Contains(first, "code") {
 		t.Fatalf("setup: no logo: %q", first)
 	}
 	a.openConfig()
 	selectConfig(t, a, "Show logo")
 	a.Update(kp("enter"))
-	if first := strings.Split(plain(a.sidebarView(40)), "\n")[0]; strings.Contains(first, "╱") {
+	if first := strings.Split(plain(a.sidebarView(40)), "\n")[0]; strings.Contains(first, "code") {
 		t.Errorf("logo still shown: %q", first)
 	}
 	if got := at(readJSON(t, path), "sidebar", "logo"); got != false {
