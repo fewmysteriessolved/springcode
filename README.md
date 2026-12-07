@@ -4,6 +4,7 @@ A terminal coding agent. I borrowed everything from opencode and some thing from
 
 Why springcode over [opencode](https://github.com/sst/opencode) and [crush](https://github.com/charmbracelet/crush):
 
+- Zero bloat: a system prompt of under 1 KB and 8 tools (about 6 KB), against opencode's 16 KB prompt and 12 tools. No built-in sub-agents, skill lists or Code Mode: `subagent`, `skill` and `question` are only sent once you set them up and they can be used.
 - One Go binary, no runtime to install; reads your opencode config, agents and skills as they are.
 - The sidebar shows where your tokens go: system prompt, tools, instructions and chat.
 - `/undo` and `/redo` take back the agent's file changes along with the message.
