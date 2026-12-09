@@ -169,3 +169,20 @@ func TestRunSlashArgs(t *testing.T) {
 		t.Error("plain message was handled as a command")
 	}
 }
+
+func TestEffortCommand(t *testing.T) {
+	m := New(Deps{Agent: &agent.Agent{}})
+	a := m.(*app)
+	for _, c := range []struct{ in, want string }{
+		{"/effort High", "high"}, {"/effort bad value", "high"}, {"/effort off", ""}, {"/effort xhigh", "xhigh"},
+	} {
+		if _, ok := a.runSlashArgs(c.in); !ok || a.deps.Agent.Effort != c.want {
+			t.Errorf("%s: handled %v, effort %q, want %q", c.in, ok, a.deps.Agent.Effort, c.want)
+		}
+	}
+	a.running = true
+	a.runSlashArgs("/effort low")
+	if a.deps.Agent.Effort != "xhigh" {
+		t.Errorf("changed during a turn: %q", a.deps.Agent.Effort)
+	}
+}

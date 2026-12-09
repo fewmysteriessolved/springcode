@@ -84,7 +84,7 @@ func TestModelObject(t *testing.T) {
 	if cfg.Model != "a/b/c" || cfg.Variant != "old" {
 		t.Errorf("%q %q", cfg.Model, cfg.Variant)
 	}
-	wantNotes(t, cfg.Notes, `model variant "old" is not applied yet`)
+	wantNotes(t, cfg.Notes)
 	// Nothing of it is left once another file names a model.
 	writeFile(t, o.SpringGlobal, `{"model": {"providerID": "x", "model": "y"}}`)
 	if cfg, _ = load(t, o); cfg.Model != "x/y" || cfg.Variant != "" || len(cfg.Notes) != 0 {
@@ -94,7 +94,7 @@ func TestModelObject(t *testing.T) {
 		`{"providerID": "a", "model": "c", "variant": 1}`, `"noslash"`, `"/x"`, `"x/"`, `""`, `null`, `["a/b"]`, `true`} {
 		writeFile(t, o.SpringGlobal, `{"model": `+bad+`}`)
 		cfg, _ := load(t, o)
-		if cfg.Model != "a/b/c" || len(cfg.Notes) != 2 || !strings.HasPrefix(cfg.Notes[0], o.SpringGlobal+": skipped model: ") {
+		if cfg.Model != "a/b/c" || len(cfg.Notes) != 1 || !strings.HasPrefix(cfg.Notes[0], o.SpringGlobal+": skipped model: ") {
 			t.Errorf("%s: %q %q", bad, cfg.Model, cfg.Notes)
 		}
 	}
@@ -114,7 +114,7 @@ func TestModelVariant(t *testing.T) {
 	if cfg.Model != "a/b" || cfg.Variant != "high" {
 		t.Errorf("%q %q", cfg.Model, cfg.Variant)
 	}
-	wantNotes(t, cfg.Notes, `model variant "high" is not applied yet`)
+	wantNotes(t, cfg.Notes)
 	if _, m, err := cfg.Resolve("a/b#low"); err != nil || m.ModelID != "b" {
 		t.Errorf("%+v %v", m, err)
 	}

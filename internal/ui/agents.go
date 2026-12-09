@@ -662,6 +662,7 @@ type baseAgent struct {
 	prompt      string
 	steps       int
 	temperature *float64
+	effort      string
 	prov        provider.Provider
 	model       string
 	ref         string
@@ -673,7 +674,7 @@ type baseAgent struct {
 func (a *app) capture() baseAgent {
 	ag := a.deps.Agent
 	return baseAgent{tools: ag.Tools, extra: ag.Extra, rules: ag.Rules, prompt: ag.Prompt, steps: ag.Steps,
-		temperature: ag.Temperature, prov: ag.Provider, model: ag.Model, ref: a.modelRef, window: a.deps.Window, winFn: ag.Window}
+		temperature: ag.Temperature, effort: ag.Effort, prov: ag.Provider, model: ag.Model, ref: a.modelRef, window: a.deps.Window, winFn: ag.Window}
 }
 
 // ApplyDef puts the settings of agent d on the main agent: its prompt, its
@@ -755,6 +756,7 @@ func (a *app) enterAgent(d agents.Def) tea.Cmd {
 	cmd := a.switchModel(d.Model)
 	if a.modelRef == d.Model {
 		a.agentRef = d.Model
+		ag.Effort = d.Variant
 	}
 	return cmd
 }
@@ -767,7 +769,7 @@ func (a *app) leaveAgent() {
 	ag.Tools, ag.Extra, ag.Rules, ag.Prompt = b.tools, b.extra, b.rules, b.prompt
 	ag.Steps, ag.Temperature = b.steps, b.temperature
 	if a.agentRef != "" && a.modelRef == a.agentRef {
-		ag.Provider, ag.Model = b.prov, b.model
+		ag.Provider, ag.Model, ag.Effort = b.prov, b.model, b.effort
 		a.modelRef, a.deps.Window = b.ref, b.window
 		ag.Window = b.winFn
 	}

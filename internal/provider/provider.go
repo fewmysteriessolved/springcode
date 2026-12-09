@@ -41,6 +41,9 @@ type Request struct {
 	Tools    []ToolDef
 	// Temperature is sent as "temperature" when not nil, 0 included.
 	Temperature *float64
+	// ReasoningEffort is sent as "reasoning_effort" when not "": the model
+	// variant, such as low, medium or high.
+	ReasoningEffort string
 }
 
 type EventKind int

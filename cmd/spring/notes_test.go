@@ -65,10 +65,10 @@ func TestVariantFlag(t *testing.T) {
 	bin := build(t)
 	mock := okMock(t)
 	_, stderr, code := runSpring(t, bin, t.TempDir(), writeCfg(t, mock.URL), "-m", "mock/m#high", "--print", "hi")
-	if code != 0 || stderr != "model variant \"high\" is not applied yet\n" {
+	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d, %q", code, stderr)
 	}
-	if r := string(mock.Requests()[0]); !strings.Contains(r, `"model":"m"`) || strings.Contains(r, "high") {
+	if r := string(mock.Requests()[0]); !strings.Contains(r, `"model":"m"`) || !strings.Contains(r, `"reasoning_effort":"high"`) {
 		t.Errorf("request %s", r)
 	}
 }

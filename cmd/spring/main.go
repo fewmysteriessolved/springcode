@@ -166,10 +166,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	// The model: -m, then the build agent's, then the config's.
-	ref := cfg.Model
+	ref, effort := cfg.Model, cfg.Variant
 	fromBuild := false
 	if buildDef != nil && modelRef == "" && buildDef.Model != "" {
-		ref, fromBuild = buildDef.Model, true
+		ref, effort, fromBuild = buildDef.Model, buildDef.Variant, true
 	}
 	ref = firstNonEmpty(ref, firstSupported(cfg))
 	if ref == "" {
@@ -243,9 +243,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	ag := &agent.Agent{
-		Model: model.ModelID,
-		Extra: mgr.Tools,
-		Rules: permission.NewRules(mode, cfg.Permissions, saved),
+		Model:  model.ModelID,
+		Effort: effort,
+		Extra:  mgr.Tools,
+		Rules:  permission.NewRules(mode, cfg.Permissions, saved),
 		// tools: {apply_patch: ...} picks the file tools whatever the model.
 		ToolSwitches: cfg.Permissions.ToolSwitches,
 		Session:      sess,

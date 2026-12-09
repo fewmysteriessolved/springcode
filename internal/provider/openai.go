@@ -107,9 +107,10 @@ func buildBody(req Request) ([]byte, error) {
 		Messages      []wireMessage   `json:"messages"`
 		Tools         []tool          `json:"tools,omitempty"`
 		Temperature   *float64        `json:"temperature,omitempty"`
+		Effort        string          `json:"reasoning_effort,omitempty"`
 		Stream        bool            `json:"stream"`
 		StreamOptions map[string]bool `json:"stream_options"`
-	}{req.Model, msgs, tools, req.Temperature, true, map[string]bool{"include_usage": true}})
+	}{req.Model, msgs, tools, req.Temperature, req.ReasoningEffort, true, map[string]bool{"include_usage": true}})
 }
 
 func (o *openAI) Stream(ctx context.Context, req Request) (<-chan Event, error) {

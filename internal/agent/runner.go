@@ -256,6 +256,12 @@ func (r *Runner) StartWith(ctx context.Context, def, description, prompt, sessio
 		// Own session and window, the same settings and summarizer.
 		Compaction: p.Compaction, Summarizer: p.Summarizer, SummarizerWindow: p.SummarizerWindow,
 	}
+	// A variant comes with the agent's own model; without one it runs the
+	// parent's model and effort.
+	ag.Effort = d.Variant
+	if d.Model == "" {
+		ag.Effort = p.Effort
+	}
 	switch {
 	case d.Model == "":
 		ag.Window = p.Window

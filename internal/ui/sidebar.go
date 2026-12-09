@@ -91,6 +91,9 @@ func (a *app) state() panel.State {
 		OtherRequests: a.otherReq,
 	}
 	s.ProviderName, s.ModelName = a.modelNames()
+	if ag := a.deps.Agent; ag != nil && ag.Effort != "" {
+		s.ModelName += " · " + ag.Effort
+	}
 	s.SessionTitle = a.sessionTitle
 	if a.deps.Agent != nil && a.deps.Agent.Session != nil {
 		for _, t := range a.deps.Agent.Session.Todos() {
