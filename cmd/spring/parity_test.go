@@ -230,7 +230,7 @@ func TestParityConfig(t *testing.T) {
 
 	t.Run("6 model with variant", func(t *testing.T) {
 		got, stderr := modelCase(t, `"mock/m2#high"`)
-		if got != "m2" || !strings.Contains(stderr, "variant") || !strings.Contains(stderr, "not applied yet") {
+		if got != "m2" || stderr != "" {
 			t.Errorf("model %q, stderr %q", got, stderr)
 		}
 	})

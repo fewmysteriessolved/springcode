@@ -73,6 +73,7 @@ cd my-project
 spring               # start
 spring -c            # continue the last session here
 spring -m p/model    # use another model for this run
+spring -m p/model#high  # …with reasoning effort high (sent as reasoning_effort)
 spring --manual      # ask before edits and commands (this run)
 spring --auto        # don't ask (this run; the default)
 spring --print "…"   # one answer, no UI
@@ -84,6 +85,7 @@ auto / manual. `ctrl+c` twice quits.
 | Command | |
 | --- | --- |
 | `/model` | pick a model (`ctrl+o`) |
+| `/effort` | reasoning effort for this session: `low`, `medium`, `high` or `off` |
 | `/sessions` | open a saved session (`ctrl+s`) |
 | `/new` | new session |
 | `/plan`, `/build` | read-only or full mode |

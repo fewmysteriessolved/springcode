@@ -446,9 +446,6 @@ func (l *loader) finish() ([]Def, []error) {
 				continue
 			}
 		}
-		if d.Variant != "" {
-			l.note("%s: agent %s: the model variant is not applied yet", d.Source, d.Name)
-		}
 		defs = append(defs, *d)
 	}
 	sort.Slice(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })

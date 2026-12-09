@@ -51,6 +51,8 @@ func commandList() []command {
 		{Name: "editor", Desc: "edit the draft in VISUAL or EDITOR", Run: (*app).editDraft},
 		{Name: "model", Aliases: []string{"models"}, Desc: "switch model", Key: "ctrl+o",
 			Run: func(a *app) tea.Cmd { a.openPicker(); return nil }},
+		{Name: "effort", Desc: "reasoning effort: /effort low|medium|high|off",
+			Run: func(a *app) tea.Cmd { return a.setEffort("") }, RunArgs: (*app).setEffort},
 		{Name: "sessions", Desc: "resume a session", Key: "ctrl+s",
 			Run: func(a *app) tea.Cmd { a.openSessions(); return nil }},
 		{Name: "rename", Desc: "rename the current session: /rename <title>",
@@ -536,4 +538,41 @@ func (a *app) menuView() string {
 		rows = append(rows, styleDim.Render("no matching command"))
 	}
 	return styleDialog.Width(inner + 6).Render(strings.Join(rows, "\n"))
+}
+
+// setEffort sets the reasoning effort sent with the main agent's requests
+// for this session; "" shows it, "off" stops sending it. Any value passes,
+// as servers name their levels differently (minimal, xhigh, ...).
+func (a *app) setEffort(args string) tea.Cmd {
+	ag := a.deps.Agent
+	if ag == nil {
+		return nil
+	}
+	v := strings.ToLower(strings.TrimSpace(args))
+	switch {
+	case v == "":
+		cur := ag.Effort
+		if cur == "" {
+			cur = "off (model default)"
+		}
+		a.note("effort: " + cur + "  (/effort low|medium|high|off)")
+		return nil
+	case a.running:
+		a.note("busy: wait for the turn to finish before changing effort")
+		return nil
+	case v == "off" || v == "none" || v == "default":
+		ag.Effort = ""
+	case strings.ContainsAny(v, " \t#/"):
+		a.note("usage: /effort low|medium|high|off")
+		return nil
+	default:
+		ag.Effort = v
+	}
+	if ag.Effort == "" {
+		a.note("effort: off")
+	} else {
+		a.note("effort: " + ag.Effort)
+	}
+	a.refresh()
+	return nil
 }

@@ -153,6 +153,9 @@ type Agent struct {
 	Steps int
 	// Temperature is sent with each request when not nil.
 	Temperature *float64
+	// Effort is the model variant, sent as reasoning_effort when not "".
+	// Set between turns.
+	Effort string
 	// Runner owns this agent's background sub-agents. Their finished
 	// reports join the history at the start of every request. nil means
 	// none.
@@ -633,7 +636,8 @@ func (a *Agent) loop(ctx context.Context, userText string, out chan<- Event) (er
 				Messages: append([]provider.Message{{Role: provider.System, Content: system}}, chat...),
 				Tools:    defs,
 
-				Temperature: a.Temperature,
+				Temperature:     a.Temperature,
+				ReasoningEffort: a.Effort,
 			}
 		}
 		r, err, intr := a.request(ctx, out, build, system)

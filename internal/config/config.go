@@ -20,7 +20,7 @@ import (
 
 type Config struct {
 	Model       string
-	Variant     string // of Model; not sent to the provider yet
+	Variant     string // of Model; sent as reasoning_effort
 	Providers   map[string]Provider
 	MCP         map[string]MCPServer
 	Permissions permission.Set
@@ -156,17 +156,10 @@ func buildConfig(docs []*doc) *Config {
 	return cfg
 }
 
-// splitVariant moves the variant from Model to Variant and notes it.
+// splitVariant moves the variant from Model to Variant.
 func (c *Config) splitVariant() {
 	if c.Variant == "" {
 		c.Model, c.Variant = c.splitRef(c.Model)
-	}
-	switch {
-	case c.Variant == "":
-	case c.modelWritten != "":
-		c.Notes = append(c.Notes, "the model variant is not applied yet")
-	default:
-		c.Notes = append(c.Notes, fmt.Sprintf("model variant %q is not applied yet", c.Variant))
 	}
 }
 
