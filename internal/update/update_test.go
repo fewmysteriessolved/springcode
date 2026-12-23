@@ -111,6 +111,14 @@ func TestInstall(t *testing.T) {
 	if err := install(context.Background(), "v0.7.0", exe); err != nil || read() != binary {
 		t.Fatalf("install: %v, binary %q", err, read())
 	}
+	// The same version again: nothing is downloaded or replaced.
+	const current = "#!/bin/sh\necho spring v0.7.0 # kept\n"
+	if err := os.WriteFile(exe, []byte(current), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := install(context.Background(), "v0.7.0", exe); err != nil || read() != current {
+		t.Fatalf("already current: %v, binary %q", err, read())
+	}
 	write()
 	sum = strings.Repeat("0", 64)
 	if err := install(context.Background(), "v0.7.0", exe); err == nil || !strings.Contains(err.Error(), "checksum mismatch") || read() != "old" {
