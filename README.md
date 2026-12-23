@@ -18,7 +18,8 @@ Why springcode over [opencode](https://github.com/sst/opencode) and [crush](http
 curl -fsSL https://raw.githubusercontent.com/fewmysteriessolved/springcode/main/install.sh | bash
 ```
 
-macOS and Linux. Installs `spring` to `~/.local/bin`; run it again to update.
+macOS and Linux. Installs `spring` to `~/.local/bin`; run it again, or
+type `/update` in springcode, to update.
 
 ## Manual install
 
@@ -105,6 +106,7 @@ typing replaces the selection, `backspace` deletes it, `ctrl+c` copies it.
 | `/compact` | summarize the conversation to free context |
 | `/undo`, `/redo` | take back the last message and its file changes, or bring it back |
 | `/expand`, `/collapse` | open or close folded rows |
+| `/update` | check for a newer release and install it |
 | `/help` | all keys and commands |
 | `/exit` | quit |
 
@@ -112,6 +114,10 @@ typing replaces the selection, `backspace` deletes it, `ctrl+c` copies it.
 
 Colours: `"theme": "spring"`, `"meta"` or `"crush"` in `springcode.jsonc` (default
 `spring`); `/themes` switches live.
+
+At start springcode asks GitHub whether there is a newer release and, if so,
+says so in a line above the input. Turn that off in `/config` or with
+`"updateCheck": false` in `springcode.jsonc`.
 
 ## Create an agent
 

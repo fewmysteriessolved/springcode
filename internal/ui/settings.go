@@ -415,6 +415,7 @@ func (a *app) configRows() []cfgRow {
 	rows = append(rows,
 		cfgRow{"Sidebar min width", fmt.Sprint(a.deps.Spring.SidebarMinWidth), (*app).cycleMinWidth},
 		cfgRow{"Bottom bar", bar, (*app).toggleBar},
+		cfgRow{"Check for updates", onOff(a.deps.Spring.UpdateCheck), (*app).toggleUpdateCheck},
 	)
 	rows = append(rows, cfgRow{"Tool todowrite", a.todoState(), (*app).todoHelp})
 	for _, action := range config.SwitchActions {

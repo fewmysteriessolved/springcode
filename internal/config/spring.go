@@ -46,6 +46,7 @@ type Spring struct {
 	ToolOutputLines int      // tui.tool_output_lines: lines an open tool row shows
 	TUINotes        []string // what /config says about bad tui values
 	Theme           string   // theme: lower-cased name from springcode files, "" if unset
+	UpdateCheck     bool     // updateCheck: look for a newer release at start
 }
 
 // DefaultSpringPath is $SPRINGCODE_CONFIG if set, else
@@ -73,6 +74,7 @@ func defaultSpring() Spring {
 		SkillsSource:    SourceBoth,
 		ToolOutput:      ToolOutputCollapsed,
 		ToolOutputLines: DefaultToolOutputLines,
+		UpdateCheck:     true,
 	}
 }
 
@@ -272,6 +274,7 @@ func springFrom(docs []*doc) Spring {
 			Source   *string  `json:"source"`
 			Disabled []string `json:"disabled"`
 		} `json:"skills"`
+		UpdateCheck *bool `json:"updateCheck"`
 	}
 	tree := mergeDocs(docs)
 	for _, key := range uiKeys {
@@ -307,6 +310,9 @@ func springFrom(docs []*doc) Spring {
 		if v, ok := d.raw["theme"].(string); ok {
 			s.Theme = strings.ToLower(strings.TrimSpace(v))
 		}
+	}
+	if raw.UpdateCheck != nil {
+		s.UpdateCheck = *raw.UpdateCheck
 	}
 	s.StatusbarHidden = raw.Statusbar.Hidden
 	if raw.Statusbar.Items != nil {
