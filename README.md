@@ -82,6 +82,10 @@ spring --print "…"   # one answer, no UI
 `esc` stops a turn. `tab` switches BUILD / PLAN mode. `shift+tab` switches
 auto / manual. `ctrl+c` twice quits.
 
+Drag with the mouse to select text in the chat or the input; releasing copies
+it. In the input, `shift` with the arrow keys, `home` or `end` selects too:
+typing replaces the selection, `backspace` deletes it, `ctrl+c` copies it.
+
 | Command | |
 | --- | --- |
 | `/model` | pick a model (`ctrl+o`) |

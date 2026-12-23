@@ -390,6 +390,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 		StartInstructions: func() { loader.Start(context.Background()) },
 		Windows:           wins,
+		Version:           version,
 	}
 	// Cell motion is enough: the chat viewport only needs wheel events.
 	uiModel := ui.New(deps)

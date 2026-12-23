@@ -486,6 +486,11 @@ func (a *app) selRelease(x, y int) tea.Cmd {
 		return nil
 	}
 	a.refresh()
+	return a.copyText(text)
+}
+
+// copyText puts text on the clipboard and says so above the input.
+func (a *app) copyText(text string) tea.Cmd {
 	if len(text) > copyMax {
 		return a.setCopyNote(fmt.Sprintf("selection too large to copy (%d KB; limit %d KB)", len(text)/1000, copyMax/1000))
 	}
