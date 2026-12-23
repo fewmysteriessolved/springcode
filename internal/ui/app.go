@@ -78,6 +78,8 @@ type Deps struct {
 	// Compact runs a manual /compact. When nil, Agent.Compact is used. Tests
 	// fake it.
 	Compact func(ctx context.Context, out chan<- agent.Event) error
+	// Version is shown at the right end of the status bar; "" shows none.
+	Version string
 }
 
 // StopTurn cancels the turn m is running, if any. main calls it when the
@@ -127,6 +129,9 @@ type app struct {
 	copyNote      string // "copied N characters", shown for a moment
 	copySeq       int    // counts notes, so a stale timer is ignored
 	pressY        int
+	inputSel      *inputSelection // selected text in the prompt box
+	inputDrag     bool            // a left press in the prompt box is down
+	inputPress    inputSelection  // where, and on what text
 
 	running   bool
 	cancelled bool
@@ -398,7 +403,7 @@ func (a *app) mainView() string {
 	if p := a.exitHint(); p != "" {
 		parts = append(parts, p)
 	}
-	parts = append(parts, styleInputBox.Render(a.input.View()))
+	parts = append(parts, styleInputBox.Render(a.inputView()))
 	return lipgloss.JoinVertical(lipgloss.Left, parts...)
 }
 
@@ -411,7 +416,7 @@ func (a *app) View() string {
 		body = lipgloss.JoinHorizontal(lipgloss.Top, body, a.sidebarView(lipgloss.Height(body)))
 	}
 	if a.statusbarVisible() {
-		body = lipgloss.JoinVertical(lipgloss.Left, body, renderStatusbar(a.state(), a.statusItems(), a.width))
+		body = lipgloss.JoinVertical(lipgloss.Left, body, a.statusbarView())
 	}
 	return body
 }
@@ -588,7 +593,10 @@ func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
 		case tea.MouseActionPress:
 			a.pressed, a.pressX, a.pressY = true, m.X, m.Y
 			a.selPress(m.X, m.Y)
+			a.pressInput(m.X, m.Y)
 		case tea.MouseActionRelease:
+			inputDrag := a.inputDrag
+			a.inputDrag = false
 			// a click is a release where the press happened
 			if a.pressed && m.X == a.pressX && m.Y == a.pressY {
 				a.clearSelection()
@@ -601,13 +609,19 @@ func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
 			if a.selDown {
 				return a, a.selRelease(m.X, m.Y)
 			}
+			if text := a.inputSelected(); inputDrag && text != "" {
+				return a, a.copyText(a.expandPastes(text))
+			}
 		default:
-			if m.X == a.pressX && m.Y == a.pressY && !a.selDrag {
+			if m.X == a.pressX && m.Y == a.pressY && a.pressed {
 				return a, nil // still on the press cell
 			}
 			a.pressed = false // motion: a drag, not a click
 			if a.selDown {
 				return a, a.selMove(m.X, m.Y)
+			}
+			if a.inputDrag {
+				a.dragInput(m.X, m.Y)
 			}
 		}
 		return a, nil
@@ -685,6 +699,9 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.onStatsKey(m)
 	case a.menu != nil:
 		return a.onMenuKey(m)
+	}
+	if cmd, handled := a.onInputSelKey(m); handled {
+		return a, cmd
 	}
 	if key == "shift+tab" {
 		return a, a.setManual(!a.manual())
@@ -814,17 +831,23 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 	before := a.input.Value()
 	a.lastKey = a.now()
 	_, cmd := a.updateInput(m)
-	if v := a.input.Value(); v != before {
-		a.slashSel, a.atSel = 0, 0
-		if v != a.slashOff {
-			a.slashOff = ""
-		}
-		if v != a.atOff {
-			a.atOff = ""
-		}
-		a.layout()
+	if a.input.Value() != before {
+		a.inputChanged()
 	}
 	return a, cmd
+}
+
+// inputChanged resets what depends on the prompt text after the user edits it.
+func (a *app) inputChanged() {
+	v := a.input.Value()
+	a.slashSel, a.atSel = 0, 0
+	if v != a.slashOff {
+		a.slashOff = ""
+	}
+	if v != a.atOff {
+		a.atOff = ""
+	}
+	a.layout()
 }
 
 func (a *app) submit() (tea.Model, tea.Cmd) {

@@ -186,3 +186,17 @@ func TestEffortCommand(t *testing.T) {
 		t.Errorf("changed during a turn: %q", a.deps.Agent.Effort)
 	}
 }
+
+func TestVersionInBottomRightCorner(t *testing.T) {
+	last := func(width int) string {
+		a := sized(t, Deps{Spring: spring(), Agent: agentWithDir("/proj"), Version: "v1.2.3", Run: noTurn}, width, 30)
+		lines := strings.Split(plain(a.View()), "\n")
+		return lines[len(lines)-1]
+	}
+	if l := last(140); !strings.HasSuffix(l, " v1.2.3") || textCells(l) != 140 {
+		t.Errorf("bottom row = %q", l)
+	}
+	if l := last(30); strings.Contains(l, "v1.2.3") || textCells(l) > 30 {
+		t.Errorf("narrow bottom row = %q", l)
+	}
+}

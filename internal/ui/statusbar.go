@@ -116,6 +116,17 @@ func renderStatusbar(s panel.State, order []string, width int) string {
 	return lipgloss.NewStyle().MaxWidth(width).Render(strings.Join(parts, sep))
 }
 
+// statusbarView is the bottom row: the items, and the version at the right
+// end when there is room for it.
+func (a *app) statusbarView() string {
+	bar := renderStatusbar(a.state(), a.statusItems(), a.width)
+	gap := a.width - lipgloss.Width(bar) - lipgloss.Width(a.deps.Version)
+	if a.deps.Version == "" || gap < 1 {
+		return bar
+	}
+	return bar + strings.Repeat(" ", gap) + styleDim.Render(a.deps.Version)
+}
+
 // statusItems is the configured order of status bar items: the springcode
 // setting when present, else the default. Unknown IDs are dropped by panel.Items.
 func (a *app) statusItems() []string {
