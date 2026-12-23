@@ -56,6 +56,12 @@ main() {
 		base="https://github.com/$REPO/releases/download/$version"
 	fi
 
+	if [ "$("$dir/spring" -version 2>/dev/null </dev/null)" = "spring $version" ]; then
+		printf "springcode %s ${MUTED}is already installed at ${NC}%s${MUTED}. No update necessary.${NC}\n" "$version" "$dir/spring"
+		path_hint "$dir"
+		exit 0
+	fi
+
 	tmp=$(mktemp -d 2>/dev/null || mktemp -d -t spring)
 	trap 'cleanup' EXIT
 	trap 'exit 130' INT TERM
