@@ -17,7 +17,7 @@ import (
 )
 
 // uiKeys are the top-level keys that count whatever the config source is.
-var uiKeys = []string{"sidebar", "statusbar", "subagents", "skills", "tui", "theme"}
+var uiKeys = []string{"sidebar", "statusbar", "subagents", "skills", "tui", "theme", "updateCheck"}
 
 // parse reads d.data. A value of the wrong type is left out with a note; bad
 // syntax is an error.

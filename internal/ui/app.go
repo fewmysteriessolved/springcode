@@ -80,6 +80,10 @@ type Deps struct {
 	Compact func(ctx context.Context, out chan<- agent.Event) error
 	// Version is shown at the right end of the status bar; "" shows none.
 	Version string
+	// CheckUpdate returns the tag of a newer release, "" when there is none;
+	// nil means no updates. InstallUpdate installs one; set both or neither.
+	CheckUpdate   func(ctx context.Context) (string, error)
+	InstallUpdate func(ctx context.Context, tag string) error
 }
 
 // StopTurn cancels the turn m is running, if any. main calls it when the
@@ -184,6 +188,10 @@ type app struct {
 	pmv          *permissionsView  // open /permissions box
 	stv          *statsView        // open /stats screen
 	statsSeq     int               // counts stats reads for the whole run, so no old result matches a new screen
+	updv         *updateView       // open /update box
+	newVersion   string            // a newer release exists: the hint shows
+	updated      string            // the release installed this session
+	updating     bool              // a /update check or install is running
 	skillsDirty  bool              // a /skills change waits for the turn to end
 
 	subs         map[string]*item  // sub-agent rows by ID
@@ -296,7 +304,7 @@ func (a *app) Init() tea.Cmd {
 		a.deps.MCP.StartAll()
 		cmds = append(cmds, a.waitMCP())
 	}
-	cmds = append(cmds, a.waitSub(), a.waitLoad(), a.loadInstructions(), a.waitJobs())
+	cmds = append(cmds, a.waitSub(), a.waitLoad(), a.loadInstructions(), a.waitJobs(), a.startUpdateCheck())
 	if a.deps.Window == 0 && a.deps.Config != nil {
 		if p, m, err := a.deps.Config.Resolve(a.modelRef); err == nil {
 			cmds = append(cmds, a.windowCmd(a.modelRef, m, p))
@@ -539,6 +547,12 @@ func (a *app) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, a.waitLoad()
 	case mcpMsg:
 		return a, a.onMCP(m)
+	case updateMsg:
+		a.onUpdateMsg(m)
+		return a, nil
+	case updatedMsg:
+		a.onUpdatedMsg(m)
+		return a, nil
 	case selTickMsg:
 		return a, a.onSelTick()
 	case copyNoteMsg:
@@ -585,7 +599,7 @@ func (a *app) onMouse(m tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if a.perm == nil && a.dlg != nil {
 		return a, a.onListMouse(m)
 	}
-	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.pmv != nil || a.stv != nil || a.menu != nil {
+	if a.perm != nil || a.dlg != nil || a.mcpv != nil || a.cfgv != nil || a.skv != nil || a.pmv != nil || a.stv != nil || a.menu != nil || a.updv != nil {
 		return a, nil // an open box owns the screen; the chat is not visible
 	}
 	if m.Button == tea.MouseButtonLeft {
@@ -664,11 +678,15 @@ func (a *app) updateInput(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return a, cmd
 }
 
-// exitHint is the dim line above the input after the first idle ctrl+c.
+// exitHint is the dim line above the input: after the first idle ctrl+c, a
+// copy, or when a newer release exists.
 func (a *app) exitHint() string {
 	if !a.exitArmed {
 		if a.copyNote != "" {
 			return styleDim.Render(a.copyNote)
+		}
+		if a.newVersion != "" {
+			return styleDim.Render(truncate(updateHint, a.chatWidth()))
 		}
 		return ""
 	}
@@ -699,6 +717,8 @@ func (a *app) onKey(m tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a.onStatsKey(m)
 	case a.menu != nil:
 		return a.onMenuKey(m)
+	case a.updv != nil:
+		return a.onUpdateKey(m)
 	}
 	if cmd, handled := a.onInputSelKey(m); handled {
 		return a, cmd

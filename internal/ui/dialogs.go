@@ -384,6 +384,8 @@ func (a *app) dialogView() string {
 		box = a.permissionsViewBox()
 	case a.menu != nil:
 		box = a.menuView()
+	case a.updv != nil:
+		box = a.updateViewBox()
 	default:
 		return ""
 	}
@@ -551,7 +553,7 @@ func (a *app) queuePerm(p *permDialog) {
 // showPerm shows p and makes room for it.
 func (a *app) showPerm(p *permDialog) {
 	// Someone is waiting: close anything else that would hide the box.
-	a.menu, a.mcpv, a.cfgv, a.skv, a.pmv, a.stv = nil, nil, nil, nil, nil, nil
+	a.menu, a.mcpv, a.cfgv, a.skv, a.pmv, a.stv, a.updv = nil, nil, nil, nil, nil, nil, nil
 	a.slashOff, a.atOff = a.input.Value(), a.input.Value()
 	a.exitArmed = false
 	p.armed = a.typingIdle()

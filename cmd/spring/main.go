@@ -35,6 +35,7 @@ import (
 	"github.com/fewmysteriessolved/springcode/internal/tokens"
 	"github.com/fewmysteriessolved/springcode/internal/tool"
 	"github.com/fewmysteriessolved/springcode/internal/ui"
+	"github.com/fewmysteriessolved/springcode/internal/update"
 	"github.com/fewmysteriessolved/springcode/internal/usage"
 )
 
@@ -391,6 +392,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		StartInstructions: func() { loader.Start(context.Background()) },
 		Windows:           wins,
 		Version:           version,
+		CheckUpdate:       func(ctx context.Context) (string, error) { return update.Check(ctx, version) },
+		InstallUpdate:     update.Install,
 	}
 	// Cell motion is enough: the chat viewport only needs wheel events.
 	uiModel := ui.New(deps)

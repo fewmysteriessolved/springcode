@@ -116,6 +116,17 @@ func TestSidebarLogo(t *testing.T) {
 	}
 }
 
+func TestUpdateCheck(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "springcode.jsonc")
+	if s, _ := LoadSpring(path); !s.UpdateCheck {
+		t.Error("updateCheck should default to on")
+	}
+	writeFile(t, path, `{"updateCheck": false}`)
+	if s, _ := LoadSpring(path); s.UpdateCheck {
+		t.Error("updateCheck false not read")
+	}
+}
+
 // A springcode entry {"enabled": false} overrides a server defined in the
 // opencode config, whatever shape either file uses.
 func TestMCPOverrideMerge(t *testing.T) {
